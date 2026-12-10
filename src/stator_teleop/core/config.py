@@ -25,6 +25,16 @@ class ArmMappingConfig:
 
 
 @dataclass(frozen=True, slots=True)
+class JointArmMappingConfig:
+    start_align_tol_rad: float = 0.25
+    slew_rate_rad_s: float = 0.0
+    input_timeout_s: float = 0.2
+    one_euro: OneEuroConfig = field(
+        default_factory=lambda: OneEuroConfig(min_cutoff=2.0, beta=0.3, d_cutoff=1.0)
+    )
+
+
+@dataclass(frozen=True, slots=True)
 class RecordingConfig:
     enabled: bool = False
     run_id: str | None = None
@@ -49,3 +59,7 @@ class SessionConfig:
     require_grip: bool = True
     arm_mapping: ArmMappingConfig = field(default_factory=ArmMappingConfig)
     recording: RecordingConfig = field(default_factory=RecordingConfig)
+    joint_arm_mapping: JointArmMappingConfig = field(
+        default_factory=JointArmMappingConfig
+    )
+    hand_retargeter: str = "auto"

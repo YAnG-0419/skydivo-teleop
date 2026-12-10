@@ -1,0 +1,894 @@
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+import importlib
+import json
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pytest
+
+from stator.core.control import (
+    JointVector,
+    LeaseInfo,
+    ServoCommand,
+    ToolCallResult,
+    ToolSpec,
+)
+from stator.core.embodiment import (
+    CommandCapability,
+    EmbodimentSpec,
+    JointSpec,
+    MotionGroupSpec,
+)
+from stator.core.geometry import Stamp
+from stator.core.state import JointGroupSample, StateSnapshot
+from stator_teleop.cli import main as cli_main
+from stator_teleop.core import (
+    FRANKA_LSHARPA_RG20_PROFILE,
+    FRANKA_SHARPA_PROFILE,
+    FRANKA_WUJI_PROFILE,
+    LINKER_G20_UNPREFIXED_JOINTS,
+    MANUS_25_KEYPOINT_NAMES,
+    PROFILES,
+    SHARPA_UNPREFIXED_JOINTS,
+    UR6_JOINT_PROFILE,
+    WUJI_UNPREFIXED_JOINTS,
+    AcquireMode,
+    ArmControlSpace,
+    ArmGroupProfile,
+    ArmJointSample,
+    ArmSide,
+    EmbodimentProfile,
+    EpisodeOutcome,
+    HandGroupProfile,
+    HandInputFrame,
+    HandInputSample,
+    HumanHandFrame,
+    JointArmMappingConfig,
+    OneEuroConfig,
+    RecordingConfig,
+    RobotStateSnapshot,
+    SessionConfig,
+    TeleopCommand,
+    get_profile,
+    register_profile,
+)
+from stator_teleop.mapping import (
+    DirectJointHandRetargeter,
+    HandRetargeter,
+    JointArmMapper,
+    SharpaDirectRetargeter,
+    get_hand_retargeter,
+    list_hand_retargeters,
+    register_hand_retargeter,
+    resolve_hand_retargeter,
+)
+from stator_teleop.session import TeleopSession
+from stator_teleop.sink import JsonlInputSidecar, StatorControlSink
+
+cli_main_module = importlib.import_module("stator_teleop.cli.main")
+
+
+def _recorder_tools() -> tuple[ToolSpec, ...]:
+    return tuple(
+        ToolSpec(name=n, description=n, input_schema={}, output_schema={})
+        for n in ("recorder.start", "recorder.mark", "recorder.stop")
+    )
+
+
+class _FakeToolClient:
+    def __init__(self, tools: Sequence[ToolSpec] = ()) -> None:
+        self._tools = tuple(tools)
+
+    def list(self) -> tuple[ToolSpec, ...]:
+        return self._tools
+
+    def call(
+        self,
+        name: str,
+        arguments: Mapping[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> ToolCallResult:
+        return ToolCallResult(
+            ok=True, result={"tool": name, **dict(arguments or {}), **kwargs}
+        )
+
+
+class _FakeServo:
+    def __init__(self) -> None:
+        self.sent: list[ServoCommand] = []
+        self.closed = False
+
+    def __enter__(self) -> _FakeServo:
+        return self
+
+    def send(self, command: ServoCommand) -> None:
+        self.sent.append(command)
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class _FakeRobotClient:
+    def __init__(
+        self,
+        *,
+        spec: EmbodimentSpec,
+        tools: Sequence[ToolSpec] = (),
+        snapshot: StateSnapshot | None = None,
+    ) -> None:
+        self.spec = spec
+        self.tools = _FakeToolClient(tools)
+        self._snapshot = snapshot
+        self.servo_sessions: list[_FakeServo] = []
+        self.lease: LeaseInfo | None = None
+
+    def __call__(self, **_kwargs: Any) -> _FakeRobotClient:
+        return self
+
+    def describe(self) -> EmbodimentSpec:
+        return self.spec
+
+    def observe(
+        self,
+        groups: Sequence[str] | None = None,
+        *,
+        include_image_manifest: bool = True,
+    ) -> StateSnapshot:
+        assert self._snapshot is not None
+        return self._snapshot
+
+    def servo_session(
+        self,
+        groups: Sequence[str],
+        *,
+        ttl_s: float = 0.1,
+        stop_on_exit: bool = True,
+    ) -> _FakeServo:
+        sess = _FakeServo()
+        self.servo_sessions.append(sess)
+        return sess
+
+    def release_lease(self) -> None:
+        self.lease = None
+
+    def close(self) -> None:
+        pass
+
+
+class _JointCapableFakeSink:
+    def __init__(
+        self,
+        arm_joints: dict[str, tuple[float, ...]] | None = None,
+        capabilities_report: dict[str, Any] | None = None,
+    ) -> None:
+        self.arm_joints = dict(arm_joints or {})
+        self._capabilities_report = dict(
+            capabilities_report or {"ok": True, "issues": []}
+        )
+        self.observe_calls: list[tuple[tuple[str, ...], tuple[str, ...]]] = []
+        self.sent_commands: list[TeleopCommand] = []
+        self.closed = False
+
+    def __enter__(self) -> _JointCapableFakeSink:
+        self.connect()
+        return self
+
+    def __exit__(self, *_: Any) -> None:
+        self.close()
+
+    def connect(self) -> None:
+        pass
+
+    def check_capabilities(
+        self,
+        arm_groups: Sequence[str],
+        hand_groups: Sequence[str],
+        *,
+        arm_spaces: Mapping[str, ArmControlSpace] | None = None,
+    ) -> dict[str, Any]:
+        return {
+            **self._capabilities_report,
+            "checked_arm_groups": list(arm_groups),
+            "checked_hand_groups": list(hand_groups),
+            "checked_arm_spaces": dict(arm_spaces) if arm_spaces is not None else None,
+        }
+
+    def acquire_lease(
+        self,
+        *,
+        mode: AcquireMode = "exclusive",
+        stop_on_takeover: bool = True,
+    ) -> int:
+        return 1
+
+    def release_lease(self) -> None:
+        pass
+
+    def observe(
+        self, arm_groups: Sequence[str], hand_groups: Sequence[str]
+    ) -> RobotStateSnapshot:
+        self.observe_calls.append((tuple(arm_groups), tuple(hand_groups)))
+        return RobotStateSnapshot(
+            arm_poses={},
+            hand_positions={},
+            stamp_s=1.0,
+            arm_joints={
+                g: self.arm_joints[g] for g in arm_groups if g in self.arm_joints
+            },
+        )
+
+    def start_servo(self, groups: Sequence[str], *, ttl_s: float) -> None:
+        pass
+
+    def send_servo(self, command: TeleopCommand) -> None:
+        self.sent_commands.append(command)
+
+    def stop(
+        self, level: str = "controlled_stop", groups: Sequence[str] | None = None
+    ) -> None:
+        pass
+
+    def start_recording(
+        self,
+        *,
+        run_id: str | None = None,
+        collection_mode: str = "teleop",
+        tags: Mapping[str, str] | None = None,
+        metadata: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        return {"run_id": run_id or "run_1", "status": "recording"}
+
+    def mark_recording(
+        self, kind: str, payload: Mapping[str, Any] | None = None
+    ) -> dict[str, Any]:
+        return {"ok": True}
+
+    def stop_recording(
+        self,
+        *,
+        outcome: EpisodeOutcome | None = None,
+        outcome_reason: str | None = None,
+        tags_update: Mapping[str, str] | None = None,
+        metadata_update: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        return {"status": "stopped", "outcome": outcome}
+
+    def close(self) -> None:
+        self.closed = True
+
+
+def _make_valid_human_hand(
+    side: ArmSide = "left",
+    *,
+    stamp_s: float = 1.0,
+    with_orientations: bool = True,
+) -> HumanHandFrame:
+    positions = np.arange(25 * 3, dtype=np.float64).reshape(25, 3) * 0.001
+    orientations = (
+        np.tile(np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float64), (25, 1))
+        if with_orientations
+        else None
+    )
+    return HumanHandFrame(
+        side=side,
+        positions=positions,
+        stamp_s=stamp_s,
+        orientations_xyzw=orientations,
+    )
+
+
+def test_manus_schema_and_human_hand_frame_validation_and_immutability() -> None:
+    assert len(MANUS_25_KEYPOINT_NAMES) == 25
+    assert MANUS_25_KEYPOINT_NAMES[0] == "wrist"
+    assert MANUS_25_KEYPOINT_NAMES[4] == "thumb_tip"
+    assert MANUS_25_KEYPOINT_NAMES[-1] == "pinky_tip"
+
+    src_pos = np.zeros((25, 3), dtype=np.float32)
+    src_ori = np.tile(np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float32), (25, 1))
+    frame = HumanHandFrame(
+        side="right",
+        positions=src_pos,
+        stamp_s=10.5,
+        orientations_xyzw=src_ori,
+    )
+    assert frame.is_valid()
+    assert frame.positions.dtype == np.float64
+    assert frame.positions.flags.writeable is False
+    assert frame.orientations_xyzw is not None
+    assert frame.orientations_xyzw.dtype == np.float64
+    assert frame.orientations_xyzw.flags.writeable is False
+
+    # Mutating caller buffer must not affect the frozen frame.
+    src_pos[0, 0] = 99.0
+    assert frame.positions[0, 0] == pytest.approx(0.0)
+    with pytest.raises(ValueError, match="read-only"):
+        frame.positions[0, 0] = 1.0
+
+    # Invalid shapes / NaN / mismatched names.
+    bad_shape = HumanHandFrame("left", np.zeros((24, 3)), stamp_s=1.0)
+    assert not bad_shape.is_valid()
+
+    nan_pos = np.zeros((25, 3))
+    nan_pos[3, 1] = float("nan")
+    assert not HumanHandFrame("left", nan_pos, stamp_s=1.0).is_valid()
+
+    bad_ori = HumanHandFrame(
+        "left",
+        np.zeros((25, 3)),
+        stamp_s=1.0,
+        orientations_xyzw=np.zeros((25, 3)),
+    )
+    assert not bad_ori.is_valid()
+
+    nan_ori = np.zeros((25, 4))
+    nan_ori[0, 3] = float("inf")
+    assert not HumanHandFrame(
+        "left", np.zeros((25, 3)), stamp_s=1.0, orientations_xyzw=nan_ori
+    ).is_valid()
+
+    # ArmJointSample validation.
+    assert ArmJointSample("left", (0.1, 0.2), True, 1.0).is_valid()
+    assert not ArmJointSample("left", (), True, 1.0).is_valid()
+    assert not ArmJointSample("left", (0.1, float("nan")), True, 1.0).is_valid()
+    assert not ArmJointSample(
+        "left", (0.1, 0.2), True, 1.0, joint_names=("j1",)
+    ).is_valid()
+
+
+def test_v02_profiles_and_register_profile() -> None:
+    assert get_profile("franka-sharpa") is FRANKA_SHARPA_PROFILE
+    assert get_profile("franka-wuji") is FRANKA_WUJI_PROFILE
+    assert get_profile("franka-lsharpa-rg20") is FRANKA_LSHARPA_RG20_PROFILE
+    assert get_profile("ur6-joint") is UR6_JOINT_PROFILE
+
+    assert FRANKA_SHARPA_PROFILE.arms["left"].control_space == "joint"
+    assert len(FRANKA_SHARPA_PROFILE.arms["left"].joint_names) == 7
+    assert FRANKA_SHARPA_PROFILE.arms["left"].joint_names[0] == "left_fr3v2_joint1"
+    assert len(FRANKA_SHARPA_PROFILE.hands["right"].canonical_joints) == 22
+
+    assert len(WUJI_UNPREFIXED_JOINTS) == 20
+    assert FRANKA_WUJI_PROFILE.hands["left"].hand_model == "wuji"
+    assert FRANKA_WUJI_PROFILE.hands["left"].unit == "rad"
+    assert FRANKA_WUJI_PROFILE.hands["left"].canonical_joints[0] == "l_thumb_cmc_flex"
+    assert FRANKA_WUJI_PROFILE.hands["right"].canonical_joints[-1] == "r_pinky_dip"
+
+    assert len(LINKER_G20_UNPREFIXED_JOINTS) == 16
+    assert FRANKA_LSHARPA_RG20_PROFILE.hands["left"].hand_model == "sharpa"
+    assert FRANKA_LSHARPA_RG20_PROFILE.hands["right"].hand_model == "linker_g20"
+    assert FRANKA_LSHARPA_RG20_PROFILE.hands["right"].unit == "normalized"
+    assert (
+        FRANKA_LSHARPA_RG20_PROFILE.hands["right"].canonical_joints[0]
+        == "right_thumb_base"
+    )
+    assert len(FRANKA_LSHARPA_RG20_PROFILE.hands["right"].joint_limits) == 16
+    assert FRANKA_LSHARPA_RG20_PROFILE.hands["right"].joint_limits[0] == (0.0, 1.0)
+
+    assert UR6_JOINT_PROFILE.arms["left"].control_space == "joint"
+    assert UR6_JOINT_PROFILE.arms["left"].joint_names == (
+        "ur_joint1",
+        "ur_joint2",
+        "ur_joint3",
+        "ur_joint4",
+        "ur_joint5",
+        "ur_joint6",
+    )
+    assert UR6_JOINT_PROFILE.hands == {}
+
+    custom = EmbodimentProfile(
+        name="test-custom-joint",
+        arms={
+            "left": ArmGroupProfile(
+                side="left",
+                group="left_arm",
+                base_frame="base",
+                tip_frame="tip",
+                control_space="joint",
+                joint_names=("j1", "j2"),
+            )
+        },
+        hands={},
+    )
+    try:
+        register_profile(custom)
+        assert get_profile("test-custom-joint") is custom
+    finally:
+        PROFILES.pop("test-custom-joint", None)
+
+
+def test_joint_arm_mapper_alignment_gate_slew_limits_and_timeout() -> None:
+    # 1. Strict alignment gate (slew_rate_rad_s == 0): refuses jump when misaligned.
+    strict_cfg = JointArmMappingConfig(
+        start_align_tol_rad=0.2,
+        slew_rate_rad_s=0.0,
+        input_timeout_s=0.2,
+        one_euro=OneEuroConfig(min_cutoff=0.0),
+    )
+    mapper = JointArmMapper(
+        strict_cfg,
+        dof=3,
+        joint_limits=((-1.0, 1.0), (-1.0, 1.0), (-1.0, 1.0)),
+    )
+    assert mapper.state == "clutched"
+    assert mapper.last_align_error_rad is None
+
+    mapper.begin_align()
+    misaligned = ArmJointSample("left", (0.5, 0.0, 0.0), True, stamp_s=1.0)
+    assert mapper.step(misaligned, (0.0, 0.0, 0.0), now_s=1.0) is None
+    assert mapper.state == "aligning"
+    assert mapper.last_align_error_rad == pytest.approx(0.5)
+
+    # Once leader moves within tolerance, engages cleanly.
+    aligned = ArmJointSample("left", (0.15, -0.1, 0.05), True, stamp_s=1.05)
+    out = mapper.step(aligned, (0.0, 0.0, 0.0), now_s=1.05)
+    assert mapper.state == "engaged"
+    assert mapper.last_align_error_rad == pytest.approx(0.15)
+    assert out == pytest.approx((0.15, -0.1, 0.05))
+
+    # Joint limits clamp in engaged state.
+    over_limit = ArmJointSample("left", (1.8, -1.5, 0.2), True, stamp_s=1.10)
+    clamped = mapper.step(over_limit, None, now_s=1.10)
+    assert clamped == pytest.approx((1.0, -1.0, 0.2))
+
+    # Stale sample pauses mapper.
+    assert mapper.step(over_limit, None, now_s=1.50) is None
+    assert mapper.state == "paused"
+
+    # 2. Bounded slew mode (slew_rate_rad_s > 0): converges safely without jumping.
+    slew_cfg = JointArmMappingConfig(
+        start_align_tol_rad=0.1,
+        slew_rate_rad_s=2.0,
+        input_timeout_s=0.2,
+        one_euro=OneEuroConfig(min_cutoff=2.0, beta=0.3, d_cutoff=1.0),
+    )
+    slew_mapper = JointArmMapper(slew_cfg, dof=2)
+    slew_mapper.begin_align()
+
+    # Tick 1: starts at robot_joints with zero jump.
+    q1 = slew_mapper.step(
+        ArmJointSample("left", (0.5, -0.5), True, stamp_s=2.0),
+        (0.0, 0.0),
+        now_s=2.0,
+    )
+    assert slew_mapper.state == "aligning"
+    assert q1 == pytest.approx((0.0, 0.0))
+
+    # Tick 2 (dt=0.1): advances by at most 2.0 * 0.1 = 0.2 rad.
+    q2 = slew_mapper.step(
+        ArmJointSample("left", (0.5, -0.5), True, stamp_s=2.1),
+        (0.0, 0.0),
+        now_s=2.1,
+    )
+    assert slew_mapper.state == "aligning"
+    assert q2 == pytest.approx((0.2, -0.2))
+    assert slew_mapper.last_align_error_rad == pytest.approx(0.3)
+
+    # Tick 3 (dt=0.1): reaches (0.4, -0.4), within 0.1 tol -> engages!
+    q3 = slew_mapper.step(
+        ArmJointSample("left", (0.5, -0.5), True, stamp_s=2.2),
+        (0.2, -0.2),
+        now_s=2.2,
+    )
+    assert slew_mapper.state == "engaged"
+    assert q3 == pytest.approx((0.4, -0.4))
+
+    # Tick 4: One-Euro tracks smoothly toward (0.5, -0.5).
+    q4 = slew_mapper.step(
+        ArmJointSample("left", (0.5, -0.5), True, stamp_s=2.25),
+        None,
+        now_s=2.25,
+    )
+    assert q4 is not None
+    assert 0.4 < q4[0] <= 0.5
+    assert -0.5 <= q4[1] < -0.4
+
+
+def test_hand_retargeter_registry_and_direct_mappers() -> None:
+    assert "sharpa-direct" in list_hand_retargeters()
+    assert "direct-joint" in list_hand_retargeters()
+
+    sharpa_prof = FRANKA_SHARPA_PROFILE.hands["left"]
+    wuji_prof = FRANKA_WUJI_PROFILE.hands["left"]
+    g20_prof = FRANKA_LSHARPA_RG20_PROFILE.hands["right"]
+
+    sharpa_sample = HandInputSample(
+        side="left",
+        joint_names=tuple(reversed(SHARPA_UNPREFIXED_JOINTS)),
+        positions=tuple(reversed([0.01 * i for i in range(22)])),
+        stamp_s=1.0,
+    )
+    ret_sharpa = resolve_hand_retargeter("auto", sharpa_sample, sharpa_prof)
+    assert isinstance(ret_sharpa, SharpaDirectRetargeter)
+    assert ret_sharpa.retarget(sharpa_sample, sharpa_prof) == pytest.approx(
+        tuple(0.01 * i for i in range(22))
+    )
+    assert ret_sharpa.retarget(_make_valid_human_hand("left"), sharpa_prof) is None
+
+    # DirectJointHandRetargeter handles Wuji unprefixed & clamps Linker G20 [0, 1].
+    wuji_sample = HandInputSample(
+        side="left",
+        joint_names=tuple(reversed(WUJI_UNPREFIXED_JOINTS)),
+        positions=tuple(reversed([0.02 * i for i in range(20)])),
+        stamp_s=1.0,
+    )
+    ret_wuji = resolve_hand_retargeter("auto", wuji_sample, wuji_prof)
+    assert isinstance(ret_wuji, DirectJointHandRetargeter)
+    assert ret_wuji.retarget(wuji_sample, wuji_prof) == pytest.approx(
+        tuple(0.02 * i for i in range(20))
+    )
+
+    g20_sample = HandInputSample(
+        side="right",
+        joint_names=LINKER_G20_UNPREFIXED_JOINTS,
+        positions=(-0.5, 1.5, *([0.5] * 14)),
+        stamp_s=1.0,
+    )
+    g20_out = get_hand_retargeter("direct-joint").retarget(g20_sample, g20_prof)
+    assert g20_out is not None
+    assert g20_out[0] == pytest.approx(0.0)
+    assert g20_out[1] == pytest.approx(1.0)
+    assert g20_out[2] == pytest.approx(0.5)
+
+    # HumanHandFrame auto-resolves to "<hand_model>-skeleton".
+    class _FakeWujiSkeletonRetargeter:
+        name = "wuji-skeleton"
+        supported_models = ("wuji",)
+
+        def retarget(
+            self, sample: HandInputFrame, profile: HandGroupProfile
+        ) -> tuple[float, ...] | None:
+            if not isinstance(sample, HumanHandFrame):
+                return None
+            return (0.25,) * len(profile.canonical_joints)
+
+    from stator_teleop.mapping import registry as retarget_registry
+
+    try:
+        register_hand_retargeter("wuji-skeleton", _FakeWujiSkeletonRetargeter)
+        resolved = resolve_hand_retargeter(
+            "auto", _make_valid_human_hand("left"), wuji_prof
+        )
+        assert isinstance(resolved, HandRetargeter)
+        assert resolved.name == "wuji-skeleton"
+        out = resolved.retarget(_make_valid_human_hand("left"), wuji_prof)
+        assert out == (0.25,) * 20
+    finally:
+        retarget_registry._HAND_RETARGETERS.pop("wuji-skeleton", None)
+
+
+def _make_joint_arm_spec(
+    *,
+    arm_caps: tuple[CommandCapability, ...] = ("servo_joint",),
+) -> EmbodimentSpec:
+    def _j(prefix: str, names: Sequence[str]) -> tuple[JointSpec, ...]:
+        return tuple(JointSpec(name=f"{prefix}{n}", unit="rad") for n in names)
+
+    return EmbodimentSpec(
+        robot_type="franka_wuji",
+        robot_id="franka-01",
+        spec_version="1.0",
+        use_sim_time=False,
+        groups=(
+            MotionGroupSpec(
+                name="left_arm",
+                joints=_j("left_fr3v2_joint", tuple(str(i) for i in range(1, 8))),
+                allowed_modes=("servo_joint",),
+                base_frame="robot_root",
+                tip_frame="left_fr3v2_link8",
+                supported_spaces=("joint",),
+                capabilities=arm_caps,
+            ),
+            MotionGroupSpec(
+                name="right_arm",
+                joints=_j("right_fr3v2_joint", tuple(str(i) for i in range(1, 8))),
+                allowed_modes=("servo_joint",),
+                base_frame="robot_root",
+                tip_frame="right_fr3v2_link8",
+                supported_spaces=("joint",),
+                capabilities=arm_caps,
+            ),
+            MotionGroupSpec(
+                name="left_hand",
+                joints=_j("l_", WUJI_UNPREFIXED_JOINTS),
+                allowed_modes=("servo_joint",),
+                supported_spaces=("joint",),
+                capabilities=("servo_joint",),
+            ),
+            MotionGroupSpec(
+                name="right_hand",
+                joints=_j("r_", WUJI_UNPREFIXED_JOINTS),
+                allowed_modes=("servo_joint",),
+                supported_spaces=("joint",),
+                capabilities=("servo_joint",),
+            ),
+        ),
+        sensors=(),
+    )
+
+
+def test_stator_control_sink_dual_space_capabilities_observe_and_send_servo() -> None:
+    stamp = Stamp(source_ns=2_000_000, clock_domain="monotonic")
+    left_arm_names = FRANKA_WUJI_PROFILE.arms["left"].joint_names
+    left_arm_q = {n: 0.1 * i for i, n in enumerate(left_arm_names)}
+    snap = StateSnapshot(
+        session_id="sess-joint",
+        server_monotonic_s=42.5,
+        groups={
+            "left_arm": JointGroupSample(
+                group="left_arm",
+                stamp=stamp,
+                positions=left_arm_q,
+                velocities={},
+                efforts={},
+                units={n: "rad" for n in left_arm_names},
+                control_mode="servo_joint",
+                holding=False,
+                tcp_pose=None,
+                joint_order=left_arm_names,
+            )
+        },
+    )
+
+    fake = _FakeRobotClient(
+        spec=_make_joint_arm_spec(arm_caps=("servo_joint",)),
+        tools=_recorder_tools(),
+        snapshot=snap,
+    )
+    sink = StatorControlSink(target="localhost:50051", client_factory=fake)
+    sink.connect()
+
+    # Joint-space capability check succeeds with servo_joint and fails without it.
+    caps_ok = sink.check_capabilities(
+        ("left_arm", "right_arm"),
+        ("left_hand", "right_hand"),
+        arm_spaces={"left_arm": "joint", "right_arm": "joint"},
+    )
+    assert caps_ok["ok"] is True
+    assert caps_ok["arms"]["left_arm"]["control_space"] == "joint"
+    assert caps_ok["arms"]["left_arm"]["supports_servo_joint"] is True
+
+    # Checking same spec in default cartesian space reports missing servo_pose.
+    caps_cart_fail = sink.check_capabilities(
+        ("left_arm",),
+        ("left_hand",),
+    )
+    assert caps_cart_fail["ok"] is False
+    assert any("servo_pose" in issue for issue in caps_cart_fail["issues"])
+
+    # Missing servo_joint in joint space reports servo_joint issue.
+    fake_no_joint = _FakeRobotClient(
+        spec=_make_joint_arm_spec(arm_caps=("move_ptp",)),
+        tools=_recorder_tools(),
+    )
+    sink_no_joint = StatorControlSink(
+        target="localhost:50051", client_factory=fake_no_joint
+    )
+    sink_no_joint.connect()
+    caps_joint_fail = sink_no_joint.check_capabilities(
+        ("left_arm",),
+        (),
+        arm_spaces={"left_arm": "joint"},
+    )
+    assert caps_joint_fail["ok"] is False
+    assert any("servo_joint" in issue for issue in caps_joint_fail["issues"])
+
+    # observe() populates arm_joints even when tcp_pose is None.
+    obs = sink.observe(("left_arm",), ())
+    assert obs.arm_poses == {}
+    assert obs.arm_joints["left_arm"] == pytest.approx(tuple(0.1 * i for i in range(7)))
+
+    # send_servo() packs arm_joints + hand_joints into one ServoCommand.
+    cmd = TeleopCommand(
+        arm_joints={"left_arm": (0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7)},
+        hand_joints={"left_hand": (0.05,) * 20},
+        ttl_s=0.12,
+        max_joint_step_rad=0.2,
+    )
+    assert not cmd.is_empty()
+    assert not TeleopCommand(arm_joints={"left_arm": (0.0,) * 7}).is_empty()
+
+    sink.start_servo(("left_arm", "left_hand"), ttl_s=0.12)
+    sink.send_servo(cmd)
+    assert len(fake.servo_sessions[0].sent) == 1
+    sent: ServoCommand = fake.servo_sessions[0].sent[0]
+    assert sent.setpoint is not None
+    by_group = {t.group: t for t in sent.setpoint.targets}
+    assert set(by_group) == {"left_arm", "left_hand"}
+    assert isinstance(by_group["left_arm"].joints, JointVector)
+    assert by_group["left_arm"].joints.positions == pytest.approx(
+        (0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7)
+    )
+    assert by_group["left_arm"].max_joint_step_rad == pytest.approx(0.2)
+    assert isinstance(by_group["left_hand"].joints, JointVector)
+    assert len(by_group["left_hand"].joints.positions) == 20
+
+
+class _FakeJointArmInput:
+    name = "fake_gello"
+
+    def __init__(self) -> None:
+        self.samples: dict[ArmSide, ArmJointSample] = {}
+
+    def start(self) -> None:
+        pass
+
+    def poll(self, now_s: float) -> dict[ArmSide, ArmJointSample]:
+        return {
+            side: ArmJointSample(
+                side=s.side,
+                positions=s.positions,
+                gripped=s.gripped,
+                stamp_s=now_s,
+                joint_names=s.joint_names,
+            )
+            for side, s in self.samples.items()
+        }
+
+    def close(self) -> None:
+        pass
+
+
+class _FakeSkeletonHandInput:
+    name = "fake_manus"
+
+    def __init__(self) -> None:
+        self.samples: dict[ArmSide, HumanHandFrame] = {}
+
+    def start(self) -> None:
+        pass
+
+    def poll(self, now_s: float) -> dict[ArmSide, HumanHandFrame]:
+        return {
+            side: HumanHandFrame(
+                side=f.side,
+                positions=f.positions,
+                stamp_s=now_s,
+                keypoint_names=f.keypoint_names,
+                orientations_xyzw=f.orientations_xyzw,
+            )
+            for side, f in self.samples.items()
+        }
+
+    def close(self) -> None:
+        pass
+
+
+class _ConstantWujiRetargeter:
+    name = "const-wuji"
+    supported_models = ("wuji",)
+
+    def __init__(self, value: float = 0.3) -> None:
+        self._value = value
+        self.calls = 0
+
+    def retarget(
+        self, sample: HandInputFrame, profile: HandGroupProfile
+    ) -> tuple[float, ...] | None:
+        if not isinstance(sample, HumanHandFrame):
+            return None
+        self.calls += 1
+        return (self._value,) * len(profile.canonical_joints)
+
+
+def test_session_joint_arm_retargeted_hand_and_sidecar_v02(tmp_path: Path) -> None:
+    sidecar_dir = tmp_path / "sidecars"
+    robot_q = (0.0, -0.2, 0.0, -1.5, 0.0, 1.5, 0.7)
+    sink = _JointCapableFakeSink(arm_joints={"left_arm": robot_q, "right_arm": robot_q})
+    arm_in = _FakeJointArmInput()
+    hand_in = _FakeSkeletonHandInput()
+    retargeter = _ConstantWujiRetargeter(value=0.42)
+
+    config = SessionConfig(
+        require_grip=True,
+        joint_arm_mapping=JointArmMappingConfig(
+            start_align_tol_rad=0.2,
+            slew_rate_rad_s=0.0,
+            one_euro=OneEuroConfig(min_cutoff=0.0),
+        ),
+        recording=RecordingConfig(
+            enabled=True,
+            run_id="franka_wuji_ep1",
+            sidecar_dir=sidecar_dir,
+        ),
+    )
+    session = TeleopSession(
+        FRANKA_WUJI_PROFILE,
+        config,
+        sink,
+        arm_input=arm_in,
+        hand_input=hand_in,
+        hand_retargeter=retargeter,
+    )
+    session.start()
+
+    # Tick 1: misaligned leader arm (> 0.2 rad) refuses engagement; hand stays inactive.
+    arm_in.samples = {
+        "left": ArmJointSample(
+            "left",
+            (0.6, -0.2, 0.0, -1.5, 0.0, 1.5, 0.7),
+            gripped=True,
+            stamp_s=1.0,
+            joint_names=FRANKA_WUJI_PROFILE.arms["left"].joint_names,
+        )
+    }
+    hand_in.samples = {"left": _make_valid_human_hand("left", stamp_s=1.0)}
+    assert session.step(1.0) is None
+    assert session.arm_states["left"] == "aligning"
+    assert retargeter.calls == 0
+
+    # Tick 2: aligned leader arm engages and dispatches arm_joints + retargeted Wuji hand.
+    aligned_q = (0.05, -0.2, 0.0, -1.5, 0.0, 1.5, 0.7)
+    arm_in.samples["left"] = ArmJointSample(
+        "left",
+        aligned_q,
+        gripped=True,
+        stamp_s=1.02,
+        joint_names=FRANKA_WUJI_PROFILE.arms["left"].joint_names,
+    )
+    cmd = session.step(1.02)
+    assert cmd is not None
+    assert session.arm_states["left"] == "engaged"
+    assert cmd.arm_poses == {}
+    assert cmd.arm_joints["left_arm"] == pytest.approx(aligned_q)
+    assert cmd.hand_joints["left_hand"] == pytest.approx((0.42,) * 20)
+    assert retargeter.calls == 1
+
+    session.stop_episode(outcome="success")
+    session.close()
+
+    # Verify JSONL sidecar recorded both arm_joint and human_hand frames cleanly.
+    sidecar_path = sidecar_dir / "franka_wuji_ep1.jsonl"
+    records = [
+        json.loads(line)
+        for line in sidecar_path.read_text(encoding="utf-8").splitlines()
+    ]
+    arm_recs = [r for r in records if r["kind"] == "arm_joint"]
+    hand_recs = [r for r in records if r["kind"] == "human_hand"]
+    assert len(arm_recs) == 2
+    assert arm_recs[-1]["positions"] == pytest.approx(list(aligned_q))
+    assert len(hand_recs) == 2
+    assert hand_recs[0]["schema_id"] == "manus_sharpa_25_v1"
+    assert len(hand_recs[0]["positions"]) == 25
+    assert len(hand_recs[0]["positions"][0]) == 3
+    assert len(hand_recs[0]["orientations_xyzw"]) == 25
+
+
+def test_sidecar_direct_v02_frames_and_cli_check_station_passes_arm_spaces(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    sidecar_path = tmp_path / "direct_v02.jsonl"
+    with JsonlInputSidecar(sidecar_path, run_id="v02") as sc:
+        sc.write_arm(
+            ArmJointSample(
+                "right",
+                (0.1, 0.2, 0.3),
+                True,
+                5.0,
+                joint_names=("j1", "j2", "j3"),
+            )
+        )
+        sc.write_hand(
+            _make_valid_human_hand("right", stamp_s=5.0, with_orientations=False)
+        )
+
+    lines = [
+        json.loads(line)
+        for line in sidecar_path.read_text(encoding="utf-8").splitlines()
+    ]
+    assert lines[1]["kind"] == "arm_joint"
+    assert lines[1]["joint_names"] == ["j1", "j2", "j3"]
+    assert lines[2]["kind"] == "human_hand"
+    assert lines[2]["orientations_xyzw"] is None
+
+    fake_sink = _JointCapableFakeSink(capabilities_report={"ok": True, "issues": []})
+    monkeypatch.setattr(cli_main_module, "StatorControlSink", lambda **_kw: fake_sink)
+    rc = cli_main(
+        ["check-station", "--profile", "franka-wuji", "--target", "sim:50051"]
+    )
+    assert rc == 0
+    report: Mapping[str, Any] = json.loads(capsys.readouterr().out)
+    assert report["checked_arm_spaces"] == {"left_arm": "joint", "right_arm": "joint"}

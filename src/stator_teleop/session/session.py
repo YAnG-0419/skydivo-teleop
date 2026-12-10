@@ -7,10 +7,14 @@ import time
 from typing import Any
 
 from stator_teleop.core import (
+    ArmInputSample,
+    ArmJointSample,
     ArmSide,
     ArmState,
     EmbodimentProfile,
     EpisodeOutcome,
+    HandGroupProfile,
+    HandInputFrame,
     Pose,
     SessionConfig,
     SessionPhase,
@@ -18,7 +22,12 @@ from stator_teleop.core import (
     TriggerEvent,
 )
 from stator_teleop.inputs.base import ArmInputAdapter, HandInputAdapter, TriggerSource
-from stator_teleop.mapping import IncrementalArmMapper, ordered_sharpa_positions
+from stator_teleop.mapping import (
+    HandRetargeter,
+    IncrementalArmMapper,
+    JointArmMapper,
+    resolve_hand_retargeter,
+)
 from stator_teleop.sink import ControlSink, JsonlInputSidecar
 
 
@@ -48,6 +57,7 @@ class TeleopSession:
         arm_input: ArmInputAdapter | None = None,
         hand_input: HandInputAdapter | None = None,
         triggers: Sequence[TriggerSource] = (),
+        hand_retargeter: HandRetargeter | None = None,
     ) -> None:
         if config.rate_hz <= 0.0:
             raise ValueError("SessionConfig.rate_hz must be > 0")
@@ -57,11 +67,27 @@ class TeleopSession:
         self._arm_input = arm_input
         self._hand_input = hand_input
         self._triggers: tuple[TriggerSource, ...] = tuple(triggers)
+        self._explicit_hand_retargeter: HandRetargeter | None = hand_retargeter
+        self._hand_retargeters: dict[tuple[ArmSide, type], HandRetargeter] = {}
 
-        self._arm_mappers: dict[ArmSide, IncrementalArmMapper] = {
-            side: IncrementalArmMapper(config.arm_mapping, arm_prof.base_frame)
-            for side, arm_prof in profile.arms.items()
-        }
+        self._arm_mappers: dict[ArmSide, IncrementalArmMapper | JointArmMapper] = {}
+        for side, arm_prof in profile.arms.items():
+            if arm_prof.control_space == "joint":
+                dof = len(arm_prof.joint_names)
+                if dof <= 0:
+                    raise ValueError(
+                        f"Joint-space arm profile {arm_prof.group!r} must declare joint_names"
+                    )
+                self._arm_mappers[side] = JointArmMapper(
+                    config.joint_arm_mapping,
+                    dof=dof,
+                    joint_limits=arm_prof.joint_limits,
+                )
+            else:
+                self._arm_mappers[side] = IncrementalArmMapper(
+                    config.arm_mapping,
+                    arm_prof.base_frame,
+                )
         self.grip_released: dict[ArmSide, bool] = {side: True for side in profile.arms}
         self._clutch_override: dict[ArmSide, bool] = {
             side: False for side in profile.arms
@@ -290,6 +316,25 @@ class TeleopSession:
 
         return True
 
+    def _get_hand_retargeter(
+        self,
+        side: ArmSide,
+        sample: HandInputFrame,
+        hand_prof: HandGroupProfile,
+    ) -> HandRetargeter:
+        if self._explicit_hand_retargeter is not None:
+            return self._explicit_hand_retargeter
+        key = (side, type(sample))
+        retargeter = self._hand_retargeters.get(key)
+        if retargeter is None:
+            retargeter = resolve_hand_retargeter(
+                self.config.hand_retargeter,
+                sample,
+                hand_prof,
+            )
+            self._hand_retargeters[key] = retargeter
+        return retargeter
+
     def step(self, now_s: float | None = None) -> TeleopCommand | None:
         if self.phase != "running":
             return None
@@ -303,6 +348,7 @@ class TeleopSession:
                     return None
 
         arm_targets: dict[str, Pose] = {}
+        arm_joint_targets: dict[str, tuple[float, ...]] = {}
         hand_targets: dict[str, tuple[float, ...]] = {}
 
         if self._arm_input is not None:
@@ -353,15 +399,31 @@ class TeleopSession:
             for side, arm_prof in self.profile.arms.items():
                 mapper = self._arm_mappers[side]
                 prev_state = mapper.state
-                robot_pose = (
-                    snapshot.arm_poses.get(arm_prof.group)
-                    if snapshot is not None
-                    else None
-                )
-                target_pose = mapper.step(arm_samples.get(side), robot_pose, tick_s)
-                if target_pose is not None:
-                    arm_targets[arm_prof.group] = target_pose
-                elif prev_state in ("aligning", "engaged") and mapper.state == "paused":
+                sample = arm_samples.get(side)
+                if isinstance(mapper, JointArmMapper):
+                    joint_sample = (
+                        sample if isinstance(sample, ArmJointSample) else None
+                    )
+                    robot_joints = (
+                        snapshot.arm_joints.get(arm_prof.group)
+                        if snapshot is not None
+                        else None
+                    )
+                    target_q = mapper.step(joint_sample, robot_joints, tick_s)
+                    if target_q is not None:
+                        arm_joint_targets[arm_prof.group] = target_q
+                else:
+                    pose_sample = sample if isinstance(sample, ArmInputSample) else None
+                    robot_pose = (
+                        snapshot.arm_poses.get(arm_prof.group)
+                        if snapshot is not None
+                        else None
+                    )
+                    target_pose = mapper.step(pose_sample, robot_pose, tick_s)
+                    if target_pose is not None:
+                        arm_targets[arm_prof.group] = target_pose
+
+                if prev_state in ("aligning", "engaged") and mapper.state == "paused":
                     paused_groups.append(arm_prof.group)
 
             if paused_groups:
@@ -381,14 +443,14 @@ class TeleopSession:
                     hand_prof = self.profile.hands.get(side)
                     if hand_prof is None:
                         continue
-                    hand_targets[hand_prof.group] = ordered_sharpa_positions(
-                        sample.joint_names,
-                        sample.positions,
-                        side=side,
-                    )
+                    retargeter = self._get_hand_retargeter(side, sample, hand_prof)
+                    positions = retargeter.retarget(sample, hand_prof)
+                    if positions is not None:
+                        hand_targets[hand_prof.group] = positions
 
         cmd = TeleopCommand(
             arm_poses=arm_targets,
+            arm_joints=arm_joint_targets,
             hand_joints=hand_targets,
             ttl_s=self.config.servo_ttl_s,
             max_linear_step_m=self.config.max_linear_step_m,

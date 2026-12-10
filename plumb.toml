@@ -102,6 +102,9 @@ forbidden_prefixes = [
     "zenoh",
     "evdev",
     "xrobotoolkit_sdk",
+    "litchi_hardware",
+    "dynamixel_sdk",
+    "serial",
 ]
 description = "Layer 1 (core/) must stay pure domain types/config with zero I/O or gRPC imports."
 fix_hint = "Move math to stator_teleop.mapping, device I/O to stator_teleop.inputs, or gRPC calls to stator_teleop.sink."
@@ -121,6 +124,9 @@ forbidden_prefixes = [
     "zenoh",
     "evdev",
     "xrobotoolkit_sdk",
+    "litchi_hardware",
+    "dynamixel_sdk",
+    "serial",
 ]
 description = "Layer 2 (mapping/) must stay pure math/retargeting depending only on core and numpy."
 fix_hint = "Move device adapters to stator_teleop.inputs or gRPC control calls to stator_teleop.sink."

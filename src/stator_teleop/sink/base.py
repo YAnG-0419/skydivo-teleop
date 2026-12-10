@@ -5,6 +5,7 @@ from typing import Any, Protocol
 
 from stator_teleop.core import (
     AcquireMode,
+    ArmControlSpace,
     EpisodeOutcome,
     RobotStateSnapshot,
     TeleopCommand,
@@ -17,7 +18,11 @@ class ControlSink(Protocol):
     def connect(self) -> None: ...
 
     def check_capabilities(
-        self, arm_groups: Sequence[str], hand_groups: Sequence[str]
+        self,
+        arm_groups: Sequence[str],
+        hand_groups: Sequence[str],
+        *,
+        arm_spaces: Mapping[str, ArmControlSpace] | None = None,
     ) -> dict[str, Any]: ...
 
     def acquire_lease(

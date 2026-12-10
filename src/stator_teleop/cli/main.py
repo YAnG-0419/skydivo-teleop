@@ -74,12 +74,15 @@ def _cmd_list_profiles(_args: argparse.Namespace) -> int:
                         "group": arm.group,
                         "base_frame": arm.base_frame,
                         "tip_frame": arm.tip_frame,
+                        "control_space": arm.control_space,
                     }
                     for side, arm in profile.arms.items()
                 },
                 "hands": {
                     side: {
                         "group": hand.group,
+                        "hand_model": hand.hand_model,
+                        "unit": hand.unit,
                         "dof": len(hand.canonical_joints),
                     }
                     for side, hand in profile.hands.items()
@@ -92,12 +95,17 @@ def _cmd_list_profiles(_args: argparse.Namespace) -> int:
 
 def _cmd_check_station(args: argparse.Namespace) -> int:
     profile = get_profile(args.profile)
+    arm_spaces = {arm.group: arm.control_space for arm in profile.arms.values()}
     with StatorControlSink(
         target=args.target,
         client_id=args.client_id,
         rpc_timeout_s=args.rpc_timeout_s,
     ) as sink:
-        report = sink.check_capabilities(profile.arm_groups(), profile.hand_groups())
+        report = sink.check_capabilities(
+            profile.arm_groups(),
+            profile.hand_groups(),
+            arm_spaces=arm_spaces,
+        )
     print(json.dumps(report, indent=2))
     return 0 if report.get("ok") else 1
 

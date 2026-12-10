@@ -84,3 +84,57 @@ class OneEuroPoseFilter:
         self._pos = new_p
         self._quat = new_q
         return Pose.from_arrays(pose.frame_id, new_p, new_q)
+
+
+class OneEuroVectorFilter:
+    """Vectorized per-joint One-Euro low-pass filter."""
+
+    def __init__(self, config: OneEuroConfig, dim: int) -> None:
+        if dim <= 0:
+            raise ValueError("OneEuroVectorFilter requires dim > 0")
+        if (
+            not math.isfinite(config.min_cutoff)
+            or not math.isfinite(config.beta)
+            or not math.isfinite(config.d_cutoff)
+        ):
+            raise ValueError("OneEuroConfig parameters must be finite")
+        if config.min_cutoff > 0.0 and (config.beta < 0.0 or config.d_cutoff <= 0.0):
+            raise ValueError(
+                "OneEuroVectorFilter requires beta >= 0 and d_cutoff > 0 when enabled"
+            )
+        self.config = config
+        self.dim = dim
+        self._x: np.ndarray | None = None
+        self._dx: np.ndarray = np.zeros(dim, dtype=np.float64)
+
+    def reset(self) -> None:
+        self._x = None
+        self._dx = np.zeros(self.dim, dtype=np.float64)
+
+    def seed(self, values: np.ndarray) -> np.ndarray:
+        arr = np.asarray(values, dtype=np.float64)
+        if arr.shape != (self.dim,):
+            raise ValueError(f"Expected vector of shape ({self.dim},), got {arr.shape}")
+        self._x = arr.copy()
+        self._dx = np.zeros(self.dim, dtype=np.float64)
+        return self._x.copy()
+
+    def filter(self, values: np.ndarray, dt: float) -> np.ndarray:
+        arr = np.asarray(values, dtype=np.float64)
+        if arr.shape != (self.dim,):
+            raise ValueError(f"Expected vector of shape ({self.dim},), got {arr.shape}")
+        if self.config.min_cutoff <= 0.0:
+            return arr.copy()
+
+        if self._x is None or not math.isfinite(dt) or dt <= 0.0:
+            return self.seed(arr)
+
+        dt_f = float(dt)
+        d_alpha = OneEuroPoseFilter._alpha(self.config.d_cutoff, dt_f)
+        dx = (arr - self._x) / dt_f
+        self._dx = self._dx + d_alpha * (dx - self._dx)
+
+        cutoff = self.config.min_cutoff + self.config.beta * np.abs(self._dx)
+        alpha = 1.0 / (1.0 + 1.0 / (2.0 * math.pi * cutoff * dt_f))
+        self._x = self._x + alpha * (arr - self._x)
+        return self._x.copy()

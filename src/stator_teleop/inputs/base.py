@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Protocol
 
-from stator_teleop.core import ArmInputSample, ArmSide, HandInputSample, TriggerEvent
+from stator_teleop.core import ArmInputFrame, ArmSide, HandInputFrame, TriggerEvent
 
 
 class ArmInputAdapter(Protocol):
@@ -13,7 +13,7 @@ class ArmInputAdapter(Protocol):
 
     def start(self) -> None: ...
 
-    def poll(self, now_s: float) -> dict[ArmSide, ArmInputSample]: ...
+    def poll(self, now_s: float) -> dict[ArmSide, ArmInputFrame]: ...
 
     def close(self) -> None: ...
 
@@ -26,7 +26,7 @@ class HandInputAdapter(Protocol):
 
     def start(self) -> None: ...
 
-    def poll(self, now_s: float) -> dict[ArmSide, HandInputSample]: ...
+    def poll(self, now_s: float) -> dict[ArmSide, HandInputFrame]: ...
 
     def close(self) -> None: ...
 

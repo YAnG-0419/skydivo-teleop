@@ -9,6 +9,7 @@ from stator.core.errors import StatorValidationError
 from stator.core.geometry import Pose3D as StatorPose3D
 from stator_teleop.core import (
     AcquireMode,
+    ArmControlSpace,
     EpisodeOutcome,
     Pose,
     RobotStateSnapshot,
@@ -100,7 +101,11 @@ class StatorControlSink:
         self._client = client
 
     def check_capabilities(
-        self, arm_groups: Sequence[str], hand_groups: Sequence[str]
+        self,
+        arm_groups: Sequence[str],
+        hand_groups: Sequence[str],
+        *,
+        arm_spaces: Mapping[str, ArmControlSpace] | None = None,
     ) -> dict[str, Any]:
         client = self._require_client()
         spec = client.spec
@@ -111,11 +116,19 @@ class StatorControlSink:
         hands_info: dict[str, dict[str, Any]] = {}
 
         for name in arm_groups:
+            space: ArmControlSpace = (
+                arm_spaces.get(name, "cartesian")
+                if arm_spaces is not None
+                else "cartesian"
+            )
+            required_cap = "servo_joint" if space == "joint" else "servo_pose"
             grp = groups_by_name.get(name)
             if grp is None:
                 arms_info[name] = {
                     "exists": False,
+                    "control_space": space,
                     "supports_servo_pose": False,
+                    "supports_servo_joint": False,
                     "capabilities": [],
                     "allowed_modes": [],
                     "base_frame": None,
@@ -132,18 +145,26 @@ class StatorControlSink:
                 if hasattr(grp, "supports")
                 else "servo_pose" in caps
             )
+            supports_joint = (
+                bool(grp.supports("servo_joint"))
+                if hasattr(grp, "supports")
+                else "servo_joint" in caps
+            )
             arms_info[name] = {
                 "exists": True,
+                "control_space": space,
                 "supports_servo_pose": supports_pose,
+                "supports_servo_joint": supports_joint,
                 "capabilities": caps,
                 "allowed_modes": modes,
                 "base_frame": grp.base_frame,
                 "tip_frame": grp.tip_frame,
                 "dof": len(grp.joints),
             }
-            if not supports_pose:
+            has_required = supports_joint if space == "joint" else supports_pose
+            if not has_required:
                 issues.append(
-                    f"arm group {name!r} missing required capability 'servo_pose' "
+                    f"arm group {name!r} missing required capability {required_cap!r} "
                     f"(capabilities={caps}, allowed_modes={modes})"
                 )
 
@@ -234,8 +255,16 @@ class StatorControlSink:
         snap = client.observe(groups=requested_groups, include_image_manifest=False)
 
         arm_poses: dict[str, Pose] = {}
+        arm_joints: dict[str, tuple[float, ...]] = {}
         snap_groups = getattr(snap, "groups", None)
         for group in arm_groups:
+            try:
+                q_arm = snap.q(group)
+            except StatorValidationError:
+                q_arm = None
+            if q_arm is not None and len(q_arm) > 0:
+                arm_joints[group] = tuple(float(v) for v in q_arm)
+
             if isinstance(snap_groups, Mapping):
                 sample = snap_groups.get(group)
                 if sample is None or sample.tcp_pose is None:
@@ -270,6 +299,7 @@ class StatorControlSink:
             arm_poses=arm_poses,
             hand_positions=hand_positions,
             stamp_s=stamp_s,
+            arm_joints=arm_joints,
         )
 
     def start_servo(self, groups: Sequence[str], *, ttl_s: float) -> None:
@@ -306,6 +336,14 @@ class StatorControlSink:
                     ),
                     max_linear_step_m=command.max_linear_step_m,
                     max_angular_step_rad=command.max_angular_step_rad,
+                )
+            )
+        for group, joints in command.arm_joints.items():
+            targets.append(
+                ServoTarget(
+                    group=group,
+                    joints=list(joints),
+                    max_joint_step_rad=command.max_joint_step_rad,
                 )
             )
         for group, joints in command.hand_joints.items():

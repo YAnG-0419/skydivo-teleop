@@ -9,6 +9,8 @@ from typing import Any, Literal
 import numpy as np
 
 ArmSide = Literal["left", "right"]
+ArmControlSpace = Literal["cartesian", "joint"]
+HandUnit = Literal["rad", "normalized"]
 ArmState = Literal["idle", "clutched", "aligning", "engaged", "paused"]
 SessionPhase = Literal["idle", "running", "paused", "stopped"]
 AcquireMode = Literal["exclusive", "handoff", "takeover"]
@@ -24,6 +26,34 @@ TriggerKind = Literal[
     "stop",
     "mode_next",
 ]
+
+MANUS_25_KEYPOINT_NAMES: tuple[str, ...] = (
+    "wrist",
+    "thumb_metacarpal",
+    "thumb_proximal",
+    "thumb_distal",
+    "thumb_tip",
+    "index_metacarpal",
+    "index_proximal",
+    "index_intermediate",
+    "index_distal",
+    "index_tip",
+    "middle_metacarpal",
+    "middle_proximal",
+    "middle_intermediate",
+    "middle_distal",
+    "middle_tip",
+    "ring_metacarpal",
+    "ring_proximal",
+    "ring_intermediate",
+    "ring_distal",
+    "ring_tip",
+    "pinky_metacarpal",
+    "pinky_proximal",
+    "pinky_intermediate",
+    "pinky_distal",
+    "pinky_tip",
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -83,13 +113,77 @@ class ArmInputSample:
 
 
 @dataclass(frozen=True, slots=True)
+class ArmJointSample:
+    """Single read-only joint-space leader arm reading in radians."""
+
+    side: ArmSide
+    positions: tuple[float, ...]
+    gripped: bool
+    stamp_s: float
+    joint_names: tuple[str, ...] = ()
+
+    def is_valid(self) -> bool:
+        if not self.positions or not math.isfinite(self.stamp_s):
+            return False
+        if self.joint_names and len(self.joint_names) != len(self.positions):
+            return False
+        return all(math.isfinite(v) for v in self.positions)
+
+
+ArmInputFrame = ArmInputSample | ArmJointSample
+
+
+@dataclass(frozen=True, slots=True)
 class HandInputSample:
-    """Single read-only dexterous hand reading in radians."""
+    """Single read-only dexterous hand reading in radians or normalized units."""
 
     side: ArmSide
     joint_names: tuple[str, ...]
     positions: tuple[float, ...]
     stamp_s: float
+
+
+@dataclass(frozen=True, slots=True)
+class HumanHandFrame:
+    """Read-only 3D human hand skeleton frame aligned to MANUS_SHARPA_25_SCHEMA."""
+
+    side: ArmSide
+    positions: np.ndarray
+    stamp_s: float
+    keypoint_names: tuple[str, ...] = MANUS_25_KEYPOINT_NAMES
+    orientations_xyzw: np.ndarray | None = None
+    schema_id: str = "manus_sharpa_25_v1"
+    frame_id: str = "wrist"
+
+    def __post_init__(self) -> None:
+        pos = np.array(self.positions, dtype=np.float64, copy=True)
+        pos.flags.writeable = False
+        object.__setattr__(self, "positions", pos)
+        object.__setattr__(self, "keypoint_names", tuple(self.keypoint_names))
+        if self.orientations_xyzw is not None:
+            ori = np.array(self.orientations_xyzw, dtype=np.float64, copy=True)
+            ori.flags.writeable = False
+            object.__setattr__(self, "orientations_xyzw", ori)
+
+    def is_valid(self) -> bool:
+        if not math.isfinite(self.stamp_s):
+            return False
+        if self.positions.ndim != 2 or self.positions.shape[1] != 3:
+            return False
+        n = self.positions.shape[0]
+        if n == 0 or n != len(self.keypoint_names):
+            return False
+        if not bool(np.all(np.isfinite(self.positions))):
+            return False
+        if self.orientations_xyzw is not None:
+            if self.orientations_xyzw.shape != (n, 4):
+                return False
+            if not bool(np.all(np.isfinite(self.orientations_xyzw))):
+                return False
+        return True
+
+
+HandInputFrame = HandInputSample | HumanHandFrame
 
 
 @dataclass(frozen=True, slots=True)
@@ -113,6 +207,7 @@ class RobotStateSnapshot:
     arm_poses: Mapping[str, Pose] = field(default_factory=dict)
     hand_positions: Mapping[str, tuple[float, ...]] = field(default_factory=dict)
     stamp_s: float = 0.0
+    arm_joints: Mapping[str, tuple[float, ...]] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True)
@@ -125,6 +220,7 @@ class TeleopCommand:
     max_linear_step_m: float | None = None
     max_angular_step_rad: float | None = None
     max_joint_step_rad: float | None = None
+    arm_joints: Mapping[str, tuple[float, ...]] = field(default_factory=dict)
 
     def is_empty(self) -> bool:
-        return not self.arm_poses and not self.hand_joints
+        return not self.arm_poses and not self.arm_joints and not self.hand_joints

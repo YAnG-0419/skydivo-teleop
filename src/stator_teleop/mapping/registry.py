@@ -1,0 +1,62 @@
+from __future__ import annotations
+
+from collections.abc import Callable
+
+from stator_teleop.core.profiles import HandGroupProfile
+from stator_teleop.core.types import HandInputFrame, HandInputSample, HumanHandFrame
+
+from .retarget import (
+    DirectJointHandRetargeter,
+    HandRetargeter,
+    SharpaDirectRetargeter,
+)
+
+_HAND_RETARGETERS: dict[str, Callable[[], HandRetargeter]] = {}
+
+
+def register_hand_retargeter(
+    name: str,
+    factory: Callable[[], HandRetargeter],
+) -> None:
+    """Register a Layer 2 HandRetargeter factory under a unique name."""
+    if not name or name == "auto":
+        raise ValueError(f"Invalid hand retargeter name: {name!r}")
+    _HAND_RETARGETERS[name] = factory
+
+
+def get_hand_retargeter(name: str) -> HandRetargeter:
+    """Instantiate a registered HandRetargeter by name."""
+    if name not in _HAND_RETARGETERS:
+        supported = ", ".join(sorted(_HAND_RETARGETERS))
+        raise KeyError(f"Unknown hand retargeter {name!r}; registered: {supported}")
+    return _HAND_RETARGETERS[name]()
+
+
+def list_hand_retargeters() -> tuple[str, ...]:
+    """Return sorted registered HandRetargeter names."""
+    return tuple(sorted(_HAND_RETARGETERS))
+
+
+def resolve_hand_retargeter(
+    name: str,
+    sample: HandInputFrame,
+    profile: HandGroupProfile,
+) -> HandRetargeter:
+    """Resolve an explicit retargeter name or auto-select by sample type and hand model."""
+    if name != "auto":
+        return get_hand_retargeter(name)
+
+    if isinstance(sample, HandInputSample):
+        if profile.hand_model == "sharpa" and "sharpa-direct" in _HAND_RETARGETERS:
+            return get_hand_retargeter("sharpa-direct")
+        return get_hand_retargeter("direct-joint")
+
+    if isinstance(sample, HumanHandFrame):
+        candidate = f"{profile.hand_model}-skeleton"
+        return get_hand_retargeter(candidate)
+
+    raise TypeError(f"Unsupported HandInputFrame type: {type(sample).__name__}")
+
+
+register_hand_retargeter("sharpa-direct", SharpaDirectRetargeter)
+register_hand_retargeter("direct-joint", DirectJointHandRetargeter)

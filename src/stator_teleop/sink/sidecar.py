@@ -7,7 +7,15 @@ import threading
 import time
 from typing import Any, TextIO
 
-from stator_teleop.core import ArmInputSample, HandInputSample, TriggerEvent
+from stator_teleop.core import (
+    ArmInputFrame,
+    ArmInputSample,
+    ArmJointSample,
+    HandInputFrame,
+    HandInputSample,
+    HumanHandFrame,
+    TriggerEvent,
+)
 
 
 class JsonlInputSidecar:
@@ -61,39 +69,73 @@ class JsonlInputSidecar:
             self._fh.write(line)
             self._fh.flush()
 
-    def write_arm(self, sample: ArmInputSample) -> None:
-        self._write_record(
-            {
-                "kind": "arm",
-                "side": sample.side,
-                "stamp_s": float(sample.stamp_s),
-                "gripped": bool(sample.gripped),
-                "raw_grip": (
-                    None if sample.raw_grip is None else float(sample.raw_grip)
-                ),
-                "pose": {
-                    "frame_id": sample.pose.frame_id,
-                    "x": float(sample.pose.x),
-                    "y": float(sample.pose.y),
-                    "z": float(sample.pose.z),
-                    "qx": float(sample.pose.qx),
-                    "qy": float(sample.pose.qy),
-                    "qz": float(sample.pose.qz),
-                    "qw": float(sample.pose.qw),
-                },
-            }
-        )
+    def write_arm(self, sample: ArmInputFrame) -> None:
+        if isinstance(sample, ArmInputSample):
+            self._write_record(
+                {
+                    "kind": "arm",
+                    "side": sample.side,
+                    "stamp_s": float(sample.stamp_s),
+                    "gripped": bool(sample.gripped),
+                    "raw_grip": (
+                        None if sample.raw_grip is None else float(sample.raw_grip)
+                    ),
+                    "pose": {
+                        "frame_id": sample.pose.frame_id,
+                        "x": float(sample.pose.x),
+                        "y": float(sample.pose.y),
+                        "z": float(sample.pose.z),
+                        "qx": float(sample.pose.qx),
+                        "qy": float(sample.pose.qy),
+                        "qz": float(sample.pose.qz),
+                        "qw": float(sample.pose.qw),
+                    },
+                }
+            )
+        elif isinstance(sample, ArmJointSample):
+            self._write_record(
+                {
+                    "kind": "arm_joint",
+                    "side": sample.side,
+                    "stamp_s": float(sample.stamp_s),
+                    "gripped": bool(sample.gripped),
+                    "joint_names": list(sample.joint_names),
+                    "positions": [float(v) for v in sample.positions],
+                }
+            )
+        else:
+            raise TypeError(f"Unsupported ArmInputFrame type: {type(sample).__name__}")
 
-    def write_hand(self, sample: HandInputSample) -> None:
-        self._write_record(
-            {
-                "kind": "hand",
-                "side": sample.side,
-                "stamp_s": float(sample.stamp_s),
-                "joint_names": list(sample.joint_names),
-                "positions": [float(v) for v in sample.positions],
-            }
-        )
+    def write_hand(self, sample: HandInputFrame) -> None:
+        if isinstance(sample, HandInputSample):
+            self._write_record(
+                {
+                    "kind": "hand",
+                    "side": sample.side,
+                    "stamp_s": float(sample.stamp_s),
+                    "joint_names": list(sample.joint_names),
+                    "positions": [float(v) for v in sample.positions],
+                }
+            )
+        elif isinstance(sample, HumanHandFrame):
+            self._write_record(
+                {
+                    "kind": "human_hand",
+                    "side": sample.side,
+                    "stamp_s": float(sample.stamp_s),
+                    "schema_id": sample.schema_id,
+                    "frame_id": sample.frame_id,
+                    "keypoint_names": list(sample.keypoint_names),
+                    "positions": sample.positions.tolist(),
+                    "orientations_xyzw": (
+                        None
+                        if sample.orientations_xyzw is None
+                        else sample.orientations_xyzw.tolist()
+                    ),
+                }
+            )
+        else:
+            raise TypeError(f"Unsupported HandInputFrame type: {type(sample).__name__}")
 
     def write_trigger(self, event: TriggerEvent) -> None:
         self._write_record(

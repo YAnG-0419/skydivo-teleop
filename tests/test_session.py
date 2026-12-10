@@ -13,6 +13,7 @@ from stator_teleop.core import (
     SHARPA_UNPREFIXED_JOINTS,
     TIANJI_SHARPA_PROFILE,
     AcquireMode,
+    ArmControlSpace,
     ArmInputSample,
     ArmMappingConfig,
     ArmSide,
@@ -77,12 +78,17 @@ class FakeControlSink:
         self.connected = True
 
     def check_capabilities(
-        self, arm_groups: Sequence[str], hand_groups: Sequence[str]
+        self,
+        arm_groups: Sequence[str],
+        hand_groups: Sequence[str],
+        *,
+        arm_spaces: Mapping[str, ArmControlSpace] | None = None,
     ) -> dict[str, Any]:
         return {
             **self._capabilities_report,
             "checked_arm_groups": list(arm_groups),
             "checked_hand_groups": list(hand_groups),
+            "checked_arm_spaces": dict(arm_spaces) if arm_spaces is not None else None,
         }
 
     def acquire_lease(
