@@ -545,6 +545,7 @@ def test_hand_retargeter_registry_and_direct_mappers() -> None:
 
     from stator_teleop.mapping import registry as retarget_registry
 
+    prev_wuji = retarget_registry._HAND_RETARGETERS.get("wuji-skeleton")
     try:
         register_hand_retargeter("wuji-skeleton", _FakeWujiSkeletonRetargeter)
         resolved = resolve_hand_retargeter(
@@ -555,7 +556,10 @@ def test_hand_retargeter_registry_and_direct_mappers() -> None:
         out = resolved.retarget(_make_valid_human_hand("left"), wuji_prof)
         assert out == (0.25,) * 20
     finally:
-        retarget_registry._HAND_RETARGETERS.pop("wuji-skeleton", None)
+        if prev_wuji is None:
+            retarget_registry._HAND_RETARGETERS.pop("wuji-skeleton", None)
+        else:
+            retarget_registry._HAND_RETARGETERS["wuji-skeleton"] = prev_wuji
 
 
 def _make_joint_arm_spec(
@@ -892,3 +896,61 @@ def test_sidecar_direct_v02_frames_and_cli_check_station_passes_arm_spaces(
     assert rc == 0
     report: Mapping[str, Any] = json.loads(capsys.readouterr().out)
     assert report["checked_arm_spaces"] == {"left_arm": "joint", "right_arm": "joint"}
+
+
+def test_v02_registries_cli_list_devices_and_synthetic_skeleton(
+    capsys: Any,
+) -> None:
+    import json
+
+    from stator_teleop.cli import main as cli_main
+    from stator_teleop.inputs import (
+        SyntheticSkeletonHandInput,
+        list_arm_inputs,
+        list_hand_inputs,
+        list_trigger_sources,
+    )
+    from stator_teleop.mapping import list_hand_retargeters, resolve_hand_retargeter
+
+    assert {"synthetic", "pico", "gello-franka", "gello-ur"}.issubset(
+        set(list_arm_inputs())
+    )
+    assert {
+        "synthetic",
+        "synthetic-skeleton",
+        "avatar-exo",
+        "manus",
+        "litchi-glove",
+    }.issubset(set(list_hand_inputs()))
+    assert {"keyboard", "pedal"}.issubset(set(list_trigger_sources()))
+    assert {
+        "sharpa-direct",
+        "direct-joint",
+        "sharpa-skeleton",
+        "wuji-skeleton",
+        "linker_g20-skeleton",
+    }.issubset(set(list_hand_retargeters()))
+
+    rc = cli_main(["list-devices"])
+    assert rc == 0
+    out = json.loads(capsys.readouterr().out)
+    assert "gello-franka" in out["arm_inputs"]
+    assert "manus" in out["hand_inputs"]
+    assert "wuji-skeleton" in out["hand_retargeters"]
+
+    skel = SyntheticSkeletonHandInput(max_curl=0.8, period_s=2.0)
+    skel.start()
+    frames_open = skel.poll(10.0)
+    frames_closed = skel.poll(11.0)
+    assert frames_open["left"].is_valid()
+    wuji_ret = resolve_hand_retargeter(
+        "auto", frames_closed["left"], FRANKA_WUJI_PROFILE.hands["left"]
+    )
+    assert wuji_ret.name == "wuji-skeleton"
+    q_open = wuji_ret.retarget(frames_open["left"], FRANKA_WUJI_PROFILE.hands["left"])
+    q_closed = wuji_ret.retarget(
+        frames_closed["left"], FRANKA_WUJI_PROFILE.hands["left"]
+    )
+    assert q_open is not None and q_closed is not None
+    assert len(q_closed) == 20
+    assert max(q_closed) > max(q_open) + 0.4

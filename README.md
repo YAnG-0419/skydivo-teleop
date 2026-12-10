@@ -31,11 +31,17 @@ L1  core/       Pure immutable domain types, configs, Tianji-Sharpa profile
 L0  _version.py Package version constant
 ```
 
-## Supported v0.1 Devices & Embodiment
+## Supported Devices & Embodiments
 
-- **Embodiment**: `tianji-sharpa` (`left_arm`, `right_arm` 7-DOF Cartesian `servo_pose` in `torso` + `left_hand`, `right_hand` 22-DOF Sharpa `servo_joint`).
-- **Arm Inputs**: Pico VR (`xrobotoolkit_sdk` with OpenXR→`torso` transform and 0.35/0.65 grip hysteresis), Synthetic XZ-circle operator.
-- **Hand Inputs**: AvatarEXO wireless exoskeleton glove (`glove/robot/{left,right}` over Zenoh), Synthetic 22-DOF hand wave.
+- **Embodiments (`stator-teleop list-profiles`)**:
+  - `tianji-sharpa`: Tianji dual-arm Cartesian (`servo_pose` in `torso`) + dual 22-DOF Sharpa hands (`servo_joint`).
+  - `franka-sharpa`: Dual FR3 7-DOF joint-space (`servo_joint`) + dual 22-DOF Sharpa hands.
+  - `franka-wuji`: Dual FR3 7-DOF joint-space (`servo_joint`) + dual 20-DOF Wuji hands (`rad`).
+  - `franka-lsharpa-rg20`: Dual FR3 7-DOF joint-space (`servo_joint`) + left 22-DOF Sharpa (`rad`) + right 16-DOF Linker G20 (`normalized [0,1]`).
+  - `ur6-joint`: Dual UR 6-DOF joint-space (`servo_joint`).
+- **Arm Inputs**: Pico VR (`xrobotoolkit_sdk`), GELLO (`gello-franka` 7-DOF & `gello-ur` 6-DOF read-only Dynamixel Protocol 2.0 with leader/follower alignment gate), Synthetic Cartesian & Joint operators.
+- **Hand Inputs**: AvatarEXO wireless Sharpa glove (`zenoh`), Manus MetaGlove (`litchi-hardware-manus` → 25-keypoint `HumanHandFrame`), Litchi self-developed glove (`litchi_glove_sdk` 21/25-keypoint → `HumanHandFrame`), Synthetic Sharpa & Synthetic Skeleton hands.
+- **Hand Retargeters (`stator-teleop list-devices`)**: `auto`, `sharpa-direct`, `direct-joint`, `sharpa-skeleton` (22-DOF rad), `wuji-skeleton` (20-DOF rad), `linker_g20-skeleton` (16-DOF `[0,1]`).
 - **Trigger Sources**: USB foot pedal (`evdev`), Keyboard, Scripted triggers (`CLUTCH_HOLD`, `CLUTCH_RELEASE`, `EPISODE_START`, `EPISODE_SUCCESS`, `EPISODE_DISCARD`, `TAKEOVER`, `STOP`, `MODE_NEXT`).
 
 ## Quickstart

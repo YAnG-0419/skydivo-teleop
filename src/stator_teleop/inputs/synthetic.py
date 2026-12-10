@@ -8,8 +8,10 @@ from stator_teleop.core import (
     ArmInputSample,
     ArmSide,
     HandInputSample,
+    HumanHandFrame,
     Pose,
 )
+from stator_teleop.mapping import make_synthetic_human_hand_frame
 
 _VALID_SIDES: tuple[ArmSide, ...] = ("left", "right")
 _SHARPA_FLEX_MASK: tuple[float, ...] = tuple(
@@ -146,6 +148,52 @@ class SyntheticHandInput:
                 positions=positions,
                 stamp_s=now_f,
             )
+            for side in self._sides
+        }
+
+    def close(self) -> None:
+        self._t0 = None
+
+
+class SyntheticSkeletonHandInput:
+    """Deterministic read-only 25-keypoint HumanHandFrame wave for skeleton retargeters."""
+
+    def __init__(
+        self,
+        sides: Sequence[ArmSide] = ("left", "right"),
+        max_curl: float = 0.75,
+        period_s: float = 4.0,
+    ) -> None:
+        if not math.isfinite(max_curl) or not (0.0 <= max_curl <= 1.0):
+            raise ValueError("max_curl must be finite and in [0.0, 1.0]")
+        if not math.isfinite(period_s) or period_s <= 0.0:
+            raise ValueError("period_s must be finite and > 0.0")
+        self._sides = _validate_sides(sides)
+        self._max_curl = float(max_curl)
+        self._period_s = float(period_s)
+        self._t0: float | None = None
+
+    @property
+    def name(self) -> str:
+        return "synthetic_skeleton_hand"
+
+    def start(self) -> None:
+        self._t0 = None
+
+    def poll(self, now_s: float) -> dict[ArmSide, HumanHandFrame]:
+        if not math.isfinite(now_s):
+            return {}
+        now_f = float(now_s)
+        if self._t0 is None:
+            self._t0 = now_f
+        elapsed = max(0.0, now_f - self._t0)
+        curl = (
+            0.5
+            * self._max_curl
+            * (1.0 - math.cos(2.0 * math.pi * elapsed / self._period_s))
+        )
+        return {
+            side: make_synthetic_human_hand_frame(side, curl=curl, stamp_s=now_f)
             for side in self._sides
         }
 

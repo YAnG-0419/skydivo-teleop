@@ -10,55 +10,56 @@ from typing import Any
 from stator_teleop.core import (
     PROFILES,
     ArmMappingConfig,
+    JointArmMappingConfig,
     RecordingConfig,
     SessionConfig,
     get_profile,
 )
+from stator_teleop.inputs import (
+    create_arm_input,
+    create_hand_input,
+    create_trigger_source,
+    list_arm_inputs,
+    list_hand_inputs,
+    list_trigger_sources,
+)
 from stator_teleop.inputs.base import ArmInputAdapter, HandInputAdapter, TriggerSource
+from stator_teleop.mapping import list_hand_retargeters
 from stator_teleop.session import TeleopSession
 from stator_teleop.sink import StatorControlSink
 
 
 def _build_arm_input(kind: str) -> ArmInputAdapter | None:
-    if kind == "none":
-        return None
-    if kind == "synthetic":
-        from stator_teleop.inputs import SyntheticArmInput
-
-        return SyntheticArmInput()
-    if kind == "pico":
-        from stator_teleop.inputs import PicoArmInput
-
-        return PicoArmInput()
-    raise ValueError(f"Unsupported arm input: {kind!r}")
+    try:
+        return create_arm_input(kind)
+    except KeyError as exc:
+        raise ValueError(str(exc)) from exc
 
 
 def _build_hand_input(kind: str) -> HandInputAdapter | None:
-    if kind == "none":
-        return None
-    if kind == "synthetic":
-        from stator_teleop.inputs import SyntheticHandInput
-
-        return SyntheticHandInput()
-    if kind == "avatar-exo":
-        from stator_teleop.inputs import AvatarExoHandInput
-
-        return AvatarExoHandInput()
-    raise ValueError(f"Unsupported hand input: {kind!r}")
+    try:
+        return create_hand_input(kind)
+    except KeyError as exc:
+        raise ValueError(str(exc)) from exc
 
 
 def _build_triggers(kind: str) -> tuple[TriggerSource, ...]:
-    if kind == "none":
-        return ()
-    if kind == "keyboard":
-        from stator_teleop.inputs import KeyboardTriggerSource
+    try:
+        src = create_trigger_source(kind)
+    except KeyError as exc:
+        raise ValueError(str(exc)) from exc
+    return () if src is None else (src,)
 
-        return (KeyboardTriggerSource(),)
-    if kind == "pedal":
-        from stator_teleop.inputs import UsbPedalTriggerSource
 
-        return (UsbPedalTriggerSource(),)
-    raise ValueError(f"Unsupported trigger source: {kind!r}")
+def _cmd_list_devices(_args: argparse.Namespace) -> int:
+    payload = {
+        "arm_inputs": list(list_arm_inputs()),
+        "hand_inputs": list(list_hand_inputs()),
+        "trigger_sources": list(list_trigger_sources()),
+        "hand_retargeters": ["auto", *list_hand_retargeters()],
+    }
+    print(json.dumps(payload, indent=2))
+    return 0
 
 
 def _cmd_list_profiles(_args: argparse.Namespace) -> int:
@@ -124,6 +125,11 @@ def _cmd_run(args: argparse.Namespace) -> int:
             operator_frame=profile.operator_frame,
             position_scale=args.position_scale,
         ),
+        joint_arm_mapping=JointArmMappingConfig(
+            start_align_tol_rad=args.align_tol_rad,
+            slew_rate_rad_s=args.slew_rate_rad_s,
+        ),
+        hand_retargeter=args.retargeter,
         recording=RecordingConfig(
             enabled=args.record,
             run_id=args.run_id,
@@ -165,6 +171,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="List available embodiment profiles and their groups/frames.",
     )
     list_parser.set_defaults(handler=_cmd_list_profiles)
+
+    devices_parser = subparsers.add_parser(
+        "list-devices",
+        help="List registered arm inputs, hand inputs, trigger sources, and hand retargeters.",
+    )
+    devices_parser.set_defaults(handler=_cmd_list_devices)
 
     check_parser = subparsers.add_parser(
         "check-station",
@@ -214,19 +226,25 @@ def build_parser() -> argparse.ArgumentParser:
     )
     run_parser.add_argument(
         "--arm-input",
-        choices=("synthetic", "pico", "none"),
+        choices=("none", *list_arm_inputs()),
         default="synthetic",
         help="Arm input adapter (default: synthetic).",
     )
     run_parser.add_argument(
         "--hand-input",
-        choices=("synthetic", "avatar-exo", "none"),
+        choices=("none", *list_hand_inputs()),
         default="none",
         help="Hand input adapter (default: none).",
     )
     run_parser.add_argument(
+        "--retargeter",
+        choices=("auto", *list_hand_retargeters()),
+        default="auto",
+        help="Hand retargeter (default: auto).",
+    )
+    run_parser.add_argument(
         "--trigger",
-        choices=("none", "keyboard", "pedal"),
+        choices=("none", *list_trigger_sources()),
         default="none",
         help="Operator discrete trigger source (default: none).",
     )
@@ -299,6 +317,18 @@ def build_parser() -> argparse.ArgumentParser:
         type=float,
         default=1.0,
         help="Operator-to-robot linear displacement scale (default: 1.0).",
+    )
+    run_parser.add_argument(
+        "--align-tol-rad",
+        type=float,
+        default=0.25,
+        help="Max joint-space leader/follower alignment error on engage in rad (default: 0.25).",
+    )
+    run_parser.add_argument(
+        "--slew-rate-rad-s",
+        type=float,
+        default=0.0,
+        help="Optional joint-space slew rate in rad/s when leader exceeds align tolerance (default: 0.0 = strict gate).",
     )
     run_parser.set_defaults(handler=_cmd_run)
 
