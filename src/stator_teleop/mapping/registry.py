@@ -10,6 +10,11 @@ from .retarget import (
     HandRetargeter,
     SharpaDirectRetargeter,
 )
+from .retarget_hands import (
+    LinkerG20Retargeter,
+    SharpaSkeletonRetargeter,
+    WujiHandRetargeter,
+)
 
 _HAND_RETARGETERS: dict[str, Callable[[], HandRetargeter]] = {}
 
@@ -60,3 +65,6 @@ def resolve_hand_retargeter(
 
 register_hand_retargeter("sharpa-direct", SharpaDirectRetargeter)
 register_hand_retargeter("direct-joint", DirectJointHandRetargeter)
+register_hand_retargeter("sharpa-skeleton", SharpaSkeletonRetargeter)
+register_hand_retargeter("wuji-skeleton", WujiHandRetargeter)
+register_hand_retargeter("linker_g20-skeleton", LinkerG20Retargeter)
