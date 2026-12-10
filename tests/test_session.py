@@ -1,0 +1,841 @@
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+import importlib
+import json
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from stator_teleop.cli import main as cli_main
+from stator_teleop.core import (
+    SHARPA_UNPREFIXED_JOINTS,
+    TIANJI_SHARPA_PROFILE,
+    AcquireMode,
+    ArmInputSample,
+    ArmMappingConfig,
+    ArmSide,
+    EpisodeOutcome,
+    HandInputSample,
+    Pose,
+    RecordingConfig,
+    RobotStateSnapshot,
+    SessionConfig,
+    TeleopCommand,
+    TriggerEvent,
+)
+from stator_teleop.session import SessionStats, TeleopSession
+
+cli_main_module = importlib.import_module("stator_teleop.cli.main")
+
+
+class FakeControlSink:
+    """In-memory ControlSink recording all calls for behavioral verification."""
+
+    def __init__(
+        self,
+        *,
+        arm_poses: dict[str, Pose] | None = None,
+        capabilities_report: dict[str, Any] | None = None,
+    ) -> None:
+        self.connected = False
+        self.closed = False
+        self.lease_held = False
+        self.lease_epoch = 0
+        self.acquire_calls: list[dict[str, Any]] = []
+        self.servo_starts: list[dict[str, Any]] = []
+        self.sent_commands: list[TeleopCommand] = []
+        self.stop_calls: list[dict[str, Any]] = []
+        self.observe_calls: list[tuple[tuple[str, ...], tuple[str, ...]]] = []
+        self.recording_starts: list[dict[str, Any]] = []
+        self.recording_marks: list[dict[str, Any]] = []
+        self.recording_stops: list[dict[str, Any]] = []
+        self._run_counter = 0
+        self.arm_poses: dict[str, Pose] = arm_poses or {
+            "left_arm": Pose("torso", 0.3, 0.25, 0.1, 0.0, 0.0, 0.0, 1.0),
+            "right_arm": Pose("torso", 0.3, -0.25, 0.1, 0.0, 0.0, 0.0, 1.0),
+        }
+        self._capabilities_report = capabilities_report or {
+            "ok": True,
+            "robot_type": "tianji_sharpa",
+            "robot_id": "sim_01",
+            "arms": {},
+            "hands": {},
+            "recorder_available": True,
+            "issues": [],
+        }
+
+    def __enter__(self) -> FakeControlSink:
+        self.connect()
+        return self
+
+    def __exit__(self, *_: Any) -> None:
+        self.close()
+
+    def connect(self) -> None:
+        self.connected = True
+
+    def check_capabilities(
+        self, arm_groups: Sequence[str], hand_groups: Sequence[str]
+    ) -> dict[str, Any]:
+        return {
+            **self._capabilities_report,
+            "checked_arm_groups": list(arm_groups),
+            "checked_hand_groups": list(hand_groups),
+        }
+
+    def acquire_lease(
+        self,
+        *,
+        mode: AcquireMode = "exclusive",
+        stop_on_takeover: bool = True,
+    ) -> int:
+        self.lease_epoch += 1
+        self.lease_held = True
+        self.acquire_calls.append(
+            {
+                "mode": mode,
+                "stop_on_takeover": stop_on_takeover,
+                "epoch": self.lease_epoch,
+            }
+        )
+        return self.lease_epoch
+
+    def release_lease(self) -> None:
+        self.lease_held = False
+
+    def observe(
+        self, arm_groups: Sequence[str], hand_groups: Sequence[str]
+    ) -> RobotStateSnapshot:
+        self.observe_calls.append((tuple(arm_groups), tuple(hand_groups)))
+        return RobotStateSnapshot(
+            arm_poses={g: self.arm_poses[g] for g in arm_groups if g in self.arm_poses},
+            hand_positions={},
+            stamp_s=1.0,
+        )
+
+    def start_servo(self, groups: Sequence[str], *, ttl_s: float) -> None:
+        self.servo_starts.append({"groups": tuple(groups), "ttl_s": ttl_s})
+
+    def send_servo(self, command: TeleopCommand) -> None:
+        self.sent_commands.append(command)
+
+    def stop(
+        self, level: str = "controlled_stop", groups: Sequence[str] | None = None
+    ) -> None:
+        self.stop_calls.append(
+            {
+                "level": level,
+                "groups": tuple(groups) if groups is not None else None,
+            }
+        )
+
+    def start_recording(
+        self,
+        *,
+        run_id: str | None = None,
+        collection_mode: str = "teleop",
+        tags: Mapping[str, str] | None = None,
+        metadata: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        self._run_counter += 1
+        effective_id = run_id or f"run_{self._run_counter:03d}"
+        entry = {
+            "run_id": effective_id,
+            "collection_mode": collection_mode,
+            "tags": dict(tags or {}),
+            "metadata": dict(metadata or {}),
+        }
+        self.recording_starts.append(entry)
+        return {"run_id": effective_id, "status": "recording"}
+
+    def mark_recording(
+        self, kind: str, payload: Mapping[str, Any] | None = None
+    ) -> dict[str, Any]:
+        entry = {"kind": kind, "payload": dict(payload or {})}
+        self.recording_marks.append(entry)
+        return {"ok": True}
+
+    def stop_recording(
+        self,
+        *,
+        outcome: EpisodeOutcome | None = None,
+        outcome_reason: str | None = None,
+        tags_update: Mapping[str, str] | None = None,
+        metadata_update: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        entry = {
+            "outcome": outcome,
+            "outcome_reason": outcome_reason,
+            "tags_update": dict(tags_update) if tags_update is not None else None,
+            "metadata_update": (
+                dict(metadata_update) if metadata_update is not None else None
+            ),
+        }
+        self.recording_stops.append(entry)
+        return {"status": "stopped", "outcome": outcome}
+
+    def close(self) -> None:
+        self.release_lease()
+        self.closed = True
+
+
+class FakeArmInput:
+    def __init__(self, *, name: str = "fake_arm", raise_on_close: bool = False) -> None:
+        self._name = name
+        self._raise_on_close = raise_on_close
+        self.started = False
+        self.closed = False
+        self.samples: dict[ArmSide, ArmInputSample] = {}
+
+    @property
+    def name(self) -> str:
+        return self._name
+
+    def start(self) -> None:
+        self.started = True
+
+    def poll(self, now_s: float) -> dict[ArmSide, ArmInputSample]:
+        return {
+            side: ArmInputSample(
+                side=sample.side,
+                pose=sample.pose,
+                gripped=sample.gripped,
+                stamp_s=now_s if sample.stamp_s < 0 else sample.stamp_s,
+                raw_grip=sample.raw_grip,
+            )
+            for side, sample in self.samples.items()
+        }
+
+    def close(self) -> None:
+        self.closed = True
+        if self._raise_on_close:
+            raise RuntimeError("simulated close failure")
+
+
+class FakeHandInput:
+    def __init__(self, *, name: str = "fake_hand") -> None:
+        self._name = name
+        self.started = False
+        self.closed = False
+        self.samples: dict[ArmSide, HandInputSample] = {}
+
+    @property
+    def name(self) -> str:
+        return self._name
+
+    def start(self) -> None:
+        self.started = True
+
+    def poll(self, now_s: float) -> dict[ArmSide, HandInputSample]:
+        return {
+            side: HandInputSample(
+                side=sample.side,
+                joint_names=sample.joint_names,
+                positions=sample.positions,
+                stamp_s=now_s if sample.stamp_s < 0 else sample.stamp_s,
+            )
+            for side, sample in self.samples.items()
+        }
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class FakeTriggerSource:
+    def __init__(self, *, name: str = "fake_trigger") -> None:
+        self._name = name
+        self.started = False
+        self.closed = False
+        self._queue: list[TriggerEvent] = []
+
+    @property
+    def name(self) -> str:
+        return self._name
+
+    def start(self) -> None:
+        self.started = True
+
+    def emit(self, event: TriggerEvent) -> None:
+        self._queue.append(event)
+
+    def poll(self, now_s: float) -> list[TriggerEvent]:
+        events = list(self._queue)
+        self._queue.clear()
+        return events
+
+    def close(self) -> None:
+        self.closed = True
+
+
+def _make_hand_sample(
+    side: ArmSide, offset: float = 0.0, *, reversed_order: bool = False
+) -> HandInputSample:
+    names = tuple(f"{side}_{j}" for j in SHARPA_UNPREFIXED_JOINTS)
+    positions = tuple(round(offset + 0.01 * i, 4) for i in range(len(names)))
+    if reversed_order:
+        names = tuple(reversed(names))
+        positions = tuple(reversed(positions))
+    return HandInputSample(
+        side=side,
+        joint_names=names,
+        positions=positions,
+        stamp_s=-1.0,
+    )
+
+
+def test_clutch_engage_anchors_live_pose_and_dispatches_heterogeneous_command() -> None:
+    sink = FakeControlSink()
+    arm_in = FakeArmInput()
+    hand_in = FakeHandInput()
+    config = SessionConfig(
+        servo_ttl_s=0.2,
+        max_linear_step_m=0.04,
+        max_angular_step_rad=0.2,
+        max_joint_step_rad=0.3,
+        require_grip=True,
+        arm_mapping=ArmMappingConfig(position_scale=1.0),
+    )
+    session = TeleopSession(
+        TIANJI_SHARPA_PROFILE,
+        config,
+        sink,
+        arm_input=arm_in,
+        hand_input=hand_in,
+    )
+    session.start()
+
+    # Ungripped tick: nothing observed or sent.
+    arm_in.samples = {
+        "left": ArmInputSample(
+            "left", Pose("torso", 0.0, 0.2, 0.0), gripped=False, stamp_s=-1.0
+        ),
+        "right": ArmInputSample(
+            "right", Pose("torso", 0.0, -0.2, 0.0), gripped=False, stamp_s=-1.0
+        ),
+    }
+    hand_in.samples = {
+        "left": _make_hand_sample("left", offset=0.1, reversed_order=True),
+        "right": _make_hand_sample("right", offset=0.2, reversed_order=True),
+    }
+    assert session.step(1.0) is None
+    assert sink.observe_calls == []
+    assert sink.sent_commands == []
+    assert session.arm_states == {"left": "clutched", "right": "clutched"}
+
+    # Engage both arms via grip: single observe(), zero-jump anchor + canonical 22-DOF hands in one command.
+    arm_in.samples = {
+        "left": ArmInputSample(
+            "left", Pose("torso", 0.1, 0.2, 0.3), gripped=True, stamp_s=-1.0
+        ),
+        "right": ArmInputSample(
+            "right", Pose("torso", 0.1, -0.2, 0.3), gripped=True, stamp_s=-1.0
+        ),
+    }
+    cmd1 = session.step(1.02)
+    assert cmd1 is not None
+    assert len(sink.observe_calls) == 1
+    assert sink.observe_calls[0] == (("left_arm", "right_arm"), ())
+    assert session.arm_states == {"left": "engaged", "right": "engaged"}
+
+    assert cmd1.ttl_s == pytest.approx(0.2)
+    assert cmd1.max_linear_step_m == pytest.approx(0.04)
+    assert cmd1.max_angular_step_rad == pytest.approx(0.2)
+    assert cmd1.max_joint_step_rad == pytest.approx(0.3)
+
+    # First engaged pose equals live robot anchor (zero jump).
+    assert cmd1.arm_poses["left_arm"].x == pytest.approx(0.3)
+    assert cmd1.arm_poses["left_arm"].y == pytest.approx(0.25)
+    assert cmd1.arm_poses["right_arm"].y == pytest.approx(-0.25)
+
+    # Reversed input joints are reordered into canonical 22-DOF Sharpa order in the same command.
+    assert set(cmd1.hand_joints.keys()) == {"left_hand", "right_hand"}
+    assert len(cmd1.hand_joints["left_hand"]) == 22
+    assert cmd1.hand_joints["left_hand"][0] == pytest.approx(0.1)
+    assert cmd1.hand_joints["left_hand"][-1] == pytest.approx(0.31)
+    assert cmd1.hand_joints["right_hand"][0] == pytest.approx(0.2)
+
+    # Incremental move: no second observe(), arm advances along +X.
+    arm_in.samples = {
+        "left": ArmInputSample(
+            "left", Pose("torso", 0.2, 0.2, 0.3), gripped=True, stamp_s=-1.0
+        ),
+        "right": ArmInputSample(
+            "right", Pose("torso", 0.1, -0.2, 0.3), gripped=True, stamp_s=-1.0
+        ),
+    }
+    cmd2 = session.step(1.04)
+    assert cmd2 is not None
+    assert len(sink.observe_calls) == 1
+    assert cmd2.arm_poses["left_arm"].x > 0.3
+    assert cmd2.arm_poses["right_arm"].x == pytest.approx(0.3)
+    assert session.stats.commands_sent == 2
+    session.close()
+
+
+def test_clutch_release_stops_and_reengage_reanchors_with_zero_jump() -> None:
+    sink = FakeControlSink()
+    arm_in = FakeArmInput()
+    trig = FakeTriggerSource()
+    session = TeleopSession(
+        TIANJI_SHARPA_PROFILE,
+        SessionConfig(require_grip=True),
+        sink,
+        arm_input=arm_in,
+        triggers=(trig,),
+    )
+    session.start()
+
+    arm_in.samples = {
+        "left": ArmInputSample(
+            "left", Pose("torso", 0.0, 0.0, 0.0), gripped=True, stamp_s=-1.0
+        ),
+        "right": ArmInputSample(
+            "right", Pose("torso", 0.0, 0.0, 0.0), gripped=True, stamp_s=-1.0
+        ),
+    }
+    cmd1 = session.step(1.0)
+    assert cmd1 is not None
+    assert cmd1.arm_poses["left_arm"].x == pytest.approx(0.3)
+
+    # Release via trigger even while sample.gripped remains True.
+    trig.emit(TriggerEvent(kind="clutch_release", stamp_s=1.02, source="pedal"))
+    assert session.step(1.02) is None
+    assert len(sink.stop_calls) == 1
+    assert sink.stop_calls[0]["level"] == "controlled_stop"
+    assert sink.stop_calls[0]["groups"] == ("left_arm", "right_arm")
+    assert session.arm_states == {"left": "clutched", "right": "clutched"}
+    assert not session.clutch_engaged
+
+    # Next tick with gripped still True must NOT auto-re-engage (latch held until release or clutch_hold).
+    assert session.step(1.04) is None
+    assert session.arm_states == {"left": "clutched", "right": "clutched"}
+
+    # Simulate robot moved elsewhere and operator repositioned hands while clutched.
+    sink.arm_poses["left_arm"] = Pose("torso", 1.5, -0.4, 0.8, 0.0, 0.0, 0.0, 1.0)
+    sink.arm_poses["right_arm"] = Pose("torso", 1.2, 0.5, 0.9, 0.0, 0.0, 0.0, 1.0)
+    arm_in.samples = {
+        "left": ArmInputSample(
+            "left", Pose("torso", 2.0, 3.0, 4.0), gripped=False, stamp_s=-1.0
+        ),
+        "right": ArmInputSample(
+            "right", Pose("torso", -2.0, -3.0, 4.0), gripped=False, stamp_s=-1.0
+        ),
+    }
+
+    # Re-engage via clutch_hold (pedal override works even when sample.gripped=False).
+    trig.emit(TriggerEvent(kind="clutch_hold", stamp_s=1.06, source="pedal"))
+    cmd2 = session.step(1.06)
+    assert cmd2 is not None
+    assert len(sink.observe_calls) == 2
+    assert cmd2.arm_poses["left_arm"].x == pytest.approx(1.5)
+    assert cmd2.arm_poses["left_arm"].y == pytest.approx(-0.4)
+    assert cmd2.arm_poses["left_arm"].z == pytest.approx(0.8)
+    assert cmd2.arm_poses["right_arm"].x == pytest.approx(1.2)
+
+    # Toggle clutch off then back on for single side ("left").
+    trig.emit(
+        TriggerEvent(kind="clutch_toggle", stamp_s=1.08, side="left", source="kb")
+    )
+    cmd3 = session.step(1.08)
+    assert cmd3 is not None
+    assert "left_arm" not in cmd3.arm_poses
+    assert "right_arm" in cmd3.arm_poses
+    assert sink.stop_calls[-1]["groups"] == ("left_arm",)
+    assert session.arm_states == {"left": "clutched", "right": "engaged"}
+
+    trig.emit(
+        TriggerEvent(kind="clutch_toggle", stamp_s=1.10, side="left", source="kb")
+    )
+    cmd4 = session.step(1.10)
+    assert cmd4 is not None
+    assert "left_arm" in cmd4.arm_poses
+    assert session.arm_states == {"left": "engaged", "right": "engaged"}
+    session.close()
+
+
+def test_takeover_trigger_reacquires_lease_restarts_servo_and_marks_recording() -> None:
+    sink = FakeControlSink()
+    arm_in = FakeArmInput()
+    trig = FakeTriggerSource()
+    config = SessionConfig(
+        acquire_mode="exclusive",
+        recording=RecordingConfig(enabled=True),
+    )
+    session = TeleopSession(
+        TIANJI_SHARPA_PROFILE,
+        config,
+        sink,
+        arm_input=arm_in,
+        triggers=(trig,),
+    )
+    session.start()
+
+    arm_in.samples = {
+        "left": ArmInputSample(
+            "left", Pose("torso", 0.0, 0.0, 0.0), gripped=True, stamp_s=-1.0
+        ),
+        "right": ArmInputSample(
+            "right", Pose("torso", 0.0, 0.0, 0.0), gripped=True, stamp_s=-1.0
+        ),
+    }
+    assert session.step(1.0) is not None
+    assert session.stats.lease_epoch == 1
+    assert len(sink.servo_starts) == 1
+
+    # Simulate robot pose shift upon takeover stop.
+    sink.arm_poses["left_arm"] = Pose("torso", 0.55, 0.25, 0.15, 0.0, 0.0, 0.0, 1.0)
+    trig.emit(TriggerEvent(kind="takeover", stamp_s=1.02, source="pedal"))
+    cmd = session.step(1.02)
+
+    assert cmd is not None
+    assert session.stats.takeovers == 1
+    assert session.stats.lease_epoch == 2
+    assert sink.acquire_calls[-1] == {
+        "mode": "takeover",
+        "stop_on_takeover": True,
+        "epoch": 2,
+    }
+    assert len(sink.servo_starts) == 2
+    assert any(m["kind"] == "takeover" for m in sink.recording_marks)
+    # Re-anchored cleanly to post-takeover robot pose.
+    assert len(sink.observe_calls) == 2
+    assert cmd.arm_poses["left_arm"].x == pytest.approx(0.55)
+    session.close()
+
+
+def test_episode_lifecycle_discard_then_success_with_jsonl_sidecar(
+    tmp_path: Path,
+) -> None:
+    sidecar_dir = tmp_path / "sidecars"
+    sink = FakeControlSink()
+    arm_in = FakeArmInput(name="pico_sim")
+    hand_in = FakeHandInput(name="exo_sim")
+    trig = FakeTriggerSource(name="pedal_sim")
+    config = SessionConfig(
+        recording=RecordingConfig(
+            enabled=False,
+            collection_mode="teleop",
+            tags={"station": "sim01"},
+            metadata={"operator": "alice"},
+            sidecar_dir=sidecar_dir,
+        )
+    )
+    session = TeleopSession(
+        TIANJI_SHARPA_PROFILE,
+        config,
+        sink,
+        arm_input=arm_in,
+        hand_input=hand_in,
+        triggers=(trig,),
+    )
+    session.start()
+
+    arm_in.samples = {
+        "left": ArmInputSample(
+            "left", Pose("torso", 0.1, 0.2, 0.3), gripped=False, stamp_s=-1.0
+        ),
+    }
+    hand_in.samples = {
+        "left": _make_hand_sample("left", offset=0.05),
+    }
+
+    # Episode 1: start -> clutch_hold -> mode_next -> discard.
+    trig.emit(TriggerEvent(kind="episode_start", stamp_s=1.0, source="pedal"))
+    trig.emit(TriggerEvent(kind="clutch_hold", stamp_s=1.0, source="pedal"))
+    cmd1 = session.step(1.0)
+    assert cmd1 is not None
+    assert session.recording_active
+    assert session.active_run_id == "run_001"
+    assert sink.recording_starts[0]["metadata"]["input_devices"] == {
+        "arm": "pico_sim",
+        "hand": "exo_sim",
+        "triggers": ["pedal_sim"],
+    }
+    assert sink.recording_starts[0]["tags"] == {"station": "sim01"}
+
+    trig.emit(TriggerEvent(kind="mode_next", stamp_s=1.02, source="kb"))
+    trig.emit(TriggerEvent(kind="episode_discard", stamp_s=1.02, source="pedal"))
+    session.step(1.02)
+
+    assert not session.recording_active
+    assert session.sidecar is None
+    assert session.stats.episodes_started == 1
+    assert session.stats.episodes_discarded == 1
+    assert session.stats.episodes_completed == 0
+    assert sink.recording_stops[0]["outcome"] == "discard"
+    assert sink.recording_stops[0]["outcome_reason"] == "operator_discard"
+
+    # Episode 2: start -> step -> success.
+    trig.emit(TriggerEvent(kind="episode_start", stamp_s=1.04, source="pedal"))
+    session.step(1.04)
+    assert session.recording_active
+    assert session.active_run_id == "run_002"
+
+    trig.emit(TriggerEvent(kind="episode_success", stamp_s=1.06, source="pedal"))
+    session.step(1.06)
+
+    assert not session.recording_active
+    assert session.stats.episodes_started == 2
+    assert session.stats.episodes_discarded == 1
+    assert session.stats.episodes_completed == 1
+    assert len(session.stats.recording_runs) == 2
+    assert [r["outcome"] for r in session.stats.recording_runs] == [
+        "discard",
+        "success",
+    ]
+
+    mark_kinds = [m["kind"] for m in sink.recording_marks]
+    assert mark_kinds == [
+        "episode_start",
+        "clutch_engage",
+        "mode_next",
+        "episode_end",
+        "episode_start",
+        "episode_end",
+    ]
+
+    # Verify both JSONL sidecar files contain valid structured records.
+    sidecar1 = sidecar_dir / "run_001.jsonl"
+    sidecar2 = sidecar_dir / "run_002.jsonl"
+    assert sidecar1.exists()
+    assert sidecar2.exists()
+
+    records1 = [
+        json.loads(line) for line in sidecar1.read_text(encoding="utf-8").splitlines()
+    ]
+    kinds1 = [r["kind"] for r in records1]
+    assert kinds1[0] == "header"
+    assert records1[0]["run_id"] == "run_001"
+    assert "trigger" in kinds1
+    assert "arm" in kinds1
+    assert "hand" in kinds1
+
+    records2 = [
+        json.loads(line) for line in sidecar2.read_text(encoding="utf-8").splitlines()
+    ]
+    assert records2[0]["kind"] == "header"
+    assert records2[0]["run_id"] == "run_002"
+    session.close()
+
+
+def test_drop_proof_close_aborts_recording_and_releases_lease_idempotently(
+    tmp_path: Path,
+) -> None:
+    sink = FakeControlSink()
+    arm_in = FakeArmInput(raise_on_close=True)
+    hand_in = FakeHandInput()
+    trig = FakeTriggerSource()
+    config = SessionConfig(
+        recording=RecordingConfig(
+            enabled=True,
+            run_id="abort_test",
+            sidecar_dir=tmp_path / "sidecars",
+        )
+    )
+    session = TeleopSession(
+        TIANJI_SHARPA_PROFILE,
+        config,
+        sink,
+        arm_input=arm_in,
+        hand_input=hand_in,
+        triggers=(trig,),
+    )
+    session.start()
+    assert session.recording_active
+    assert sink.lease_held
+    sidecar = session.sidecar
+    assert sidecar is not None
+
+    session.close()
+    # Second close must be an idempotent no-op.
+    session.close()
+
+    assert session.phase == "stopped"
+    assert not session.recording_active
+    assert session.sidecar is None
+    assert sidecar.closed
+    assert arm_in.closed
+    assert hand_in.closed
+    assert trig.closed
+    assert sink.closed
+    assert not sink.lease_held
+    assert len(sink.recording_stops) == 1
+    assert sink.recording_stops[0]["outcome"] == "aborted"
+    assert sink.recording_stops[0]["outcome_reason"] == "session_closed"
+    assert session.stats.episodes_completed == 0
+    assert session.stats.episodes_discarded == 0
+
+
+def test_run_loop_respects_max_ticks_and_stop_trigger() -> None:
+    sink = FakeControlSink()
+    trig = FakeTriggerSource()
+    t = 10.0
+
+    def fake_clock() -> float:
+        return t
+
+    def fake_sleep(dt: float) -> None:
+        nonlocal t
+        t += dt
+
+    session = TeleopSession(
+        TIANJI_SHARPA_PROFILE,
+        SessionConfig(rate_hz=50.0),
+        sink,
+        triggers=(trig,),
+    )
+    stats = session.run(max_ticks=3, sleep_fn=fake_sleep, clock_fn=fake_clock)
+    assert isinstance(stats, SessionStats)
+    assert stats.ticks == 3
+    assert session.phase == "stopped"
+    assert sink.closed
+
+    # Stop trigger terminates run() before max_ticks.
+    sink2 = FakeControlSink()
+    trig2 = FakeTriggerSource()
+    trig2.emit(TriggerEvent(kind="stop", stamp_s=10.0, source="kb"))
+    session2 = TeleopSession(
+        TIANJI_SHARPA_PROFILE,
+        SessionConfig(rate_hz=50.0),
+        sink2,
+        triggers=(trig2,),
+    )
+    stats2 = session2.run(max_ticks=10, sleep_fn=fake_sleep, clock_fn=fake_clock)
+    assert stats2.ticks == 1
+    assert session2.phase == "stopped"
+    assert sink2.stop_calls[-1]["level"] == "controlled_stop"
+    assert sink2.closed
+
+
+def test_hand_only_session_and_stale_arm_pause_safety() -> None:
+    # Hand-only session dispatches without arms.
+    sink = FakeControlSink()
+    hand_in = FakeHandInput()
+    hand_in.samples = {"right": _make_hand_sample("right", offset=0.3)}
+    session = TeleopSession(
+        TIANJI_SHARPA_PROFILE,
+        SessionConfig(),
+        sink,
+        hand_input=hand_in,
+    )
+    session.start()
+    assert sink.servo_starts[0]["groups"] == ("left_hand", "right_hand")
+    cmd = session.step(1.0)
+    assert cmd is not None
+    assert not cmd.arm_poses
+    assert len(cmd.hand_joints["right_hand"]) == 22
+    session.close()
+
+    # Stale arm input transitions engaged arm -> paused and stops that arm group.
+    sink2 = FakeControlSink()
+    arm_in = FakeArmInput()
+    session2 = TeleopSession(
+        TIANJI_SHARPA_PROFILE,
+        SessionConfig(arm_mapping=ArmMappingConfig(input_timeout_s=0.1)),
+        sink2,
+        arm_input=arm_in,
+    )
+    session2.start()
+    arm_in.samples = {
+        "left": ArmInputSample(
+            "left", Pose("torso", 0.0, 0.0, 0.0), gripped=True, stamp_s=1.0
+        )
+    }
+    assert session2.step(1.0) is not None
+    assert session2.arm_states["left"] == "engaged"
+
+    # Sample timestamp stays at 1.0 while tick is 1.5 (> 0.1 timeout).
+    assert session2.step(1.5) is None
+    assert session2.arm_states["left"] == "paused"
+    assert sink2.stop_calls[-1] == {
+        "level": "controlled_stop",
+        "groups": ("left_arm",),
+    }
+    session2.close()
+
+
+def test_cli_list_profiles_and_check_station_and_run_smoke(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # list-profiles
+    rc = cli_main(["list-profiles"])
+    assert rc == 0
+    profiles_out = json.loads(capsys.readouterr().out)
+    assert len(profiles_out) >= 1
+    tianji = next(p for p in profiles_out if p["name"] == "tianji-sharpa")
+    assert tianji["operator_frame"] == "torso"
+    assert tianji["arms"]["left"]["group"] == "left_arm"
+    assert tianji["hands"]["right"]["dof"] == 22
+
+    # check-station (ok=True -> exit 0)
+    ok_sink = FakeControlSink(capabilities_report={"ok": True, "issues": []})
+    monkeypatch.setattr(
+        cli_main_module,
+        "StatorControlSink",
+        lambda **_kwargs: ok_sink,
+    )
+    rc_ok = cli_main(
+        ["check-station", "--target", "sim:50051", "--profile", "tianji-sharpa"]
+    )
+    assert rc_ok == 0
+    report_ok = json.loads(capsys.readouterr().out)
+    assert report_ok["ok"] is True
+    assert report_ok["checked_arm_groups"] == ["left_arm", "right_arm"]
+    assert report_ok["checked_hand_groups"] == ["left_hand", "right_hand"]
+    assert ok_sink.closed
+
+    # check-station (ok=False -> exit 1)
+    bad_sink = FakeControlSink(
+        capabilities_report={"ok": False, "issues": ["missing left_arm"]}
+    )
+    monkeypatch.setattr(
+        cli_main_module,
+        "StatorControlSink",
+        lambda **_kwargs: bad_sink,
+    )
+    rc_bad = cli_main(
+        ["check-station", "--target", "sim:50051", "--profile", "tianji-sharpa"]
+    )
+    assert rc_bad == 1
+    report_bad = json.loads(capsys.readouterr().out)
+    assert report_bad["ok"] is False
+    assert bad_sink.closed
+
+    # run smoke test with --arm-input none --hand-input none
+    run_sink = FakeControlSink()
+    monkeypatch.setattr(
+        cli_main_module,
+        "StatorControlSink",
+        lambda **_kwargs: run_sink,
+    )
+    rc_run = cli_main(
+        [
+            "run",
+            "--target",
+            "sim:50051",
+            "--profile",
+            "tianji-sharpa",
+            "--arm-input",
+            "none",
+            "--hand-input",
+            "none",
+            "--trigger",
+            "none",
+            "--rate-hz",
+            "200",
+            "--max-ticks",
+            "2",
+            "--record",
+            "--acquire-mode",
+            "takeover",
+        ]
+    )
+    assert rc_run == 0
+    stats_out = json.loads(capsys.readouterr().out)
+    assert stats_out["ticks"] == 2
+    assert stats_out["episodes_started"] == 1
+    assert run_sink.acquire_calls[0]["mode"] == "takeover"
+    assert run_sink.closed

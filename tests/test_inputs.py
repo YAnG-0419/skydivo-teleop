@@ -1,0 +1,658 @@
+from __future__ import annotations
+
+import builtins
+from collections.abc import Callable
+from dataclasses import dataclass
+import errno
+import json
+import math
+import os
+import queue
+import sys
+import threading
+from typing import Any
+
+import pytest
+
+from stator_teleop.core import SHARPA_UNPREFIXED_JOINTS
+from stator_teleop.inputs import (
+    DEFAULT_KEYBOARD_KEY_MAP,
+    DEFAULT_PEDAL_KEYCODE_MAP,
+    ArmInputAdapter,
+    AvatarExoHandInput,
+    HandInputAdapter,
+    KeyboardTriggerSource,
+    PicoArmInput,
+    ScriptedTriggerSource,
+    SyntheticArmInput,
+    SyntheticHandInput,
+    TriggerSource,
+    UsbPedalTriggerSource,
+)
+from stator_teleop.mapping import openxr_to_torso_pose
+
+
+def _block_import(monkeypatch: pytest.MonkeyPatch, blocked_name: str) -> None:
+    real_import = builtins.__import__
+
+    def fake_import(name: str, *args: Any, **kwargs: Any) -> Any:
+        if name == blocked_name or name.startswith(f"{blocked_name}."):
+            raise ImportError(f"blocked import of {name}")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.delitem(sys.modules, blocked_name, raising=False)
+    monkeypatch.setattr(builtins, "__import__", fake_import)
+
+
+class TestSyntheticArmInput:
+    def test_circular_motion_matches_formula(self) -> None:
+        adapter = SyntheticArmInput(
+            sides=("left", "right"),
+            radius=0.04,
+            period_s=8.0,
+            yaw=0.2,
+            frame_id="torso",
+            gripped=True,
+        )
+        assert adapter.name == "synthetic_arm"
+        adapter.start()
+
+        # t0 = 10.0 -> phase = 0
+        s0 = adapter.poll(10.0)
+        assert set(s0) == {"left", "right"}
+        p0 = s0["left"].pose
+        assert p0.frame_id == "torso"
+        assert math.isclose(p0.x, 0.04, abs_tol=1e-12)
+        assert math.isclose(p0.y, 0.0, abs_tol=1e-12)
+        assert math.isclose(p0.z, 0.0, abs_tol=1e-12)
+        assert math.isclose(p0.qz, 0.0, abs_tol=1e-12)
+        assert math.isclose(p0.qw, 1.0, abs_tol=1e-12)
+        assert s0["left"].gripped is True
+        assert s0["left"].raw_grip == 1.0
+        assert s0["left"].stamp_s == 10.0
+
+        # Quarter period: elapsed = 2.0 -> phase = pi/2
+        s1 = adapter.poll(12.0)
+        p1 = s1["right"].pose
+        assert math.isclose(p1.x, 0.0, abs_tol=1e-12)
+        assert math.isclose(p1.y, 0.0, abs_tol=1e-12)
+        assert math.isclose(p1.z, 0.04, abs_tol=1e-12)
+        assert math.isclose(p1.qz, math.sin(0.1), abs_tol=1e-12)
+        assert math.isclose(p1.qw, math.cos(0.1), abs_tol=1e-12)
+
+        # Restart resets t0
+        adapter.close()
+        adapter.start()
+        s_restart = adapter.poll(50.0)
+        assert math.isclose(s_restart["left"].pose.x, 0.04, abs_tol=1e-12)
+        assert math.isclose(s_restart["left"].pose.z, 0.0, abs_tol=1e-12)
+
+    def test_single_side_ungripped_and_validation(self) -> None:
+        adapter = SyntheticArmInput(sides=("left",), gripped=False, frame_id="base")
+        samples = adapter.poll(1.0)
+        assert list(samples) == ["left"]
+        assert samples["left"].gripped is False
+        assert samples["left"].raw_grip == 0.0
+        assert samples["left"].pose.frame_id == "base"
+        assert adapter.poll(float("nan")) == {}
+
+        with pytest.raises(ValueError):
+            SyntheticArmInput(period_s=0.0)
+        with pytest.raises(ValueError):
+            SyntheticArmInput(radius=-0.1)
+        with pytest.raises(ValueError):
+            SyntheticArmInput(frame_id="")
+        with pytest.raises(ValueError):
+            SyntheticArmInput(sides=("center",))  # type: ignore[arg-type]
+
+
+class TestSyntheticHandInput:
+    def test_smooth_non_negative_wave_and_abduction_zeroed(self) -> None:
+        adapter = SyntheticHandInput(
+            sides=("left", "right"),
+            amplitude=0.4,
+            period_s=4.0,
+        )
+        assert adapter.name == "synthetic_hand"
+        adapter.start()
+
+        # elapsed = 0 -> wave = 0
+        s0 = adapter.poll(5.0)
+        assert set(s0) == {"left", "right"}
+        assert s0["left"].joint_names == SHARPA_UNPREFIXED_JOINTS
+        assert len(s0["left"].positions) == 22
+        assert all(math.isclose(v, 0.0, abs_tol=1e-12) for v in s0["left"].positions)
+
+        # elapsed = 2.0 (half period) -> wave = amplitude = 0.4
+        s_peak = adapter.poll(7.0)
+        for name, val in zip(
+            s_peak["right"].joint_names, s_peak["right"].positions, strict=True
+        ):
+            if name.endswith("_AA"):
+                assert val == 0.0
+            else:
+                assert math.isclose(val, 0.4, abs_tol=1e-12)
+
+        # elapsed = 1.0 (quarter period) -> wave = 0.2
+        s_mid = adapter.poll(6.0)
+        for name, val in zip(
+            s_mid["left"].joint_names, s_mid["left"].positions, strict=True
+        ):
+            assert val >= 0.0
+            expected = 0.0 if name.endswith("_AA") else 0.2
+            assert math.isclose(val, expected, abs_tol=1e-12)
+
+        # Validation
+        assert adapter.poll(float("inf")) == {}
+        with pytest.raises(ValueError):
+            SyntheticHandInput(amplitude=-0.1)
+        with pytest.raises(ValueError):
+            SyntheticHandInput(period_s=0.0)
+
+
+class _MockPicoSDK:
+    def __init__(self) -> None:
+        self.inited = False
+        self.closed = False
+        self.init_calls = 0
+        self.close_calls = 0
+        self.stamp_ns = 0
+        self.left_pose: Any = [0.1, 1.2, -0.4, 0.0, 0.0, 0.0, 1.0]
+        self.right_pose: Any = [-0.1, 1.2, -0.4, 0.0, 0.0, 0.0, 1.0]
+        self.left_grip: float | None = 0.0
+        self.right_grip: float | None = 0.0
+
+    def init(self) -> None:
+        self.inited = True
+        self.init_calls += 1
+
+    def close(self) -> None:
+        self.closed = True
+        self.close_calls += 1
+
+    def get_time_stamp_ns(self) -> int:
+        return self.stamp_ns
+
+    def get_left_controller_pose(self) -> Any:
+        return self.left_pose
+
+    def get_right_controller_pose(self) -> Any:
+        return self.right_pose
+
+    def get_left_grip(self) -> float | None:
+        return self.left_grip
+
+    def get_right_grip(self) -> float | None:
+        return self.right_grip
+
+
+class TestPicoArmInput:
+    def test_fresh_frame_openxr_transform_and_lifecycle(self) -> None:
+        sdk = _MockPicoSDK()
+        sdk.stamp_ns = 1_000_000
+        sdk.left_pose = [0.2, 1.3, -0.5, 0.1, -0.2, 0.3, 0.95]
+        sdk.left_grip = 0.1
+        sdk.right_grip = 0.1
+
+        adapter = PicoArmInput(sdk=sdk, sides=("left", "right"), operator_frame="torso")
+        assert adapter.name == "pico"
+        adapter.start()
+        assert sdk.inited is True
+        assert sdk.init_calls == 1
+
+        samples = adapter.poll(10.0)
+        assert set(samples) == {"left", "right"}
+        expected_left = openxr_to_torso_pose(sdk.left_pose, frame_id="torso")
+        assert samples["left"].pose == expected_left
+        assert samples["left"].gripped is False
+        assert samples["left"].raw_grip == 0.1
+        assert samples["left"].stamp_s == 10.0
+
+        adapter.close()
+        adapter.close()  # idempotent
+        assert sdk.closed is True
+        assert sdk.close_calls == 1
+
+    def test_cached_frame_skip_preserves_hysteresis_and_stale_timeout_resets(
+        self,
+    ) -> None:
+        sdk = _MockPicoSDK()
+        adapter = PicoArmInput(
+            sdk=sdk,
+            sides=("left",),
+            low=0.35,
+            high=0.65,
+            stale_timeout_s=0.2,
+        )
+        adapter.start()
+
+        # No frame yet (stamp_ns == 0)
+        assert adapter.poll(1.0) == {}
+
+        # Frame 1: release grip below low -> arms hysteresis
+        sdk.stamp_ns = 100
+        sdk.left_grip = 0.1
+        s1 = adapter.poll(1.00)
+        assert s1["left"].gripped is False
+
+        # Frame 2: squeeze above high -> gripped True
+        sdk.stamp_ns = 200
+        sdk.left_grip = 0.9
+        s2 = adapter.poll(1.02)
+        assert s2["left"].gripped is True
+
+        # Cached frame within stale_timeout_s (0.05s <= 0.2s): returns {} without resetting
+        s_cached = adapter.poll(1.07)
+        assert s_cached == {}
+
+        # Frame 3: fresh stamp with deadband grip (0.5) stays gripped True
+        sdk.stamp_ns = 300
+        sdk.left_grip = 0.5
+        s3 = adapter.poll(1.10)
+        assert s3["left"].gripped is True
+
+        # Cached frame past stale_timeout_s (1.35 - 1.10 = 0.25 > 0.2): marks stale
+        s_stale = adapter.poll(1.35)
+        assert s_stale == {}
+
+        # Frame 4: fresh stamp with high grip (0.9) is NOT gripped until released below low
+        sdk.stamp_ns = 400
+        sdk.left_grip = 0.9
+        s4 = adapter.poll(1.36)
+        assert s4["left"].gripped is False
+
+        # Frame 5: release below low, then Frame 6: squeeze above high -> re-engages
+        sdk.stamp_ns = 500
+        sdk.left_grip = 0.2
+        assert adapter.poll(1.38)["left"].gripped is False
+        sdk.stamp_ns = 600
+        sdk.left_grip = 0.8
+        assert adapter.poll(1.40)["left"].gripped is True
+
+    def test_untracked_side_omitted_without_blocking_other_side(self) -> None:
+        sdk = _MockPicoSDK()
+        sdk.stamp_ns = 100
+        sdk.left_pose = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]  # invalid zero quat
+        sdk.right_pose = [0.0, 1.0, -0.5, 0.0, 0.0, 0.0, 1.0]
+        sdk.right_grip = 0.1
+
+        adapter = PicoArmInput(sdk=sdk, sides=("left", "right"))
+        adapter.start()
+        samples = adapter.poll(2.0)
+        assert list(samples) == ["right"]
+        assert samples["right"].pose.is_valid()
+
+    def test_missing_sdk_raises_clear_runtime_error(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _block_import(monkeypatch, "xrobotoolkit_sdk")
+        adapter = PicoArmInput(sdk=None)
+        with pytest.raises(RuntimeError, match="xrobotoolkit_sdk"):
+            adapter.start()
+
+
+class _FakeZenohPayload:
+    def __init__(self, data: bytes) -> None:
+        self._data = data
+
+    def to_bytes(self) -> bytes:
+        return self._data
+
+
+class _FakeZenohSample:
+    def __init__(self, data: bytes) -> None:
+        self.payload = _FakeZenohPayload(data)
+
+
+class _FakeSubscriber:
+    def __init__(self, key: str, callback: Callable[[Any], None]) -> None:
+        self.key = key
+        self.callback = callback
+        self.undeclared = False
+
+    def undeclare(self) -> None:
+        self.undeclared = True
+
+
+class _FakeZenohSession:
+    def __init__(self) -> None:
+        self.subscribers: dict[str, _FakeSubscriber] = {}
+        self.closed = False
+
+    def declare_subscriber(
+        self, key: str, callback: Callable[[Any], None]
+    ) -> _FakeSubscriber:
+        sub = _FakeSubscriber(key, callback)
+        self.subscribers[key] = sub
+        return sub
+
+    def emit(self, key: str, payload: bytes) -> None:
+        self.subscribers[key].callback(_FakeZenohSample(payload))
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class TestAvatarExoHandInput:
+    def test_subscribes_reorders_and_preserves_stamp(self) -> None:
+        session = _FakeZenohSession()
+        seen_config_paths: list[Any] = []
+
+        def factory(cfg_path: Any) -> _FakeZenohSession:
+            seen_config_paths.append(cfg_path)
+            return session
+
+        adapter = AvatarExoHandInput(
+            zenoh_config_path="/tmp/zenoh.json5",
+            sides=("left", "right"),
+            session_factory=factory,
+            key_prefix="glove/robot",
+        )
+        assert adapter.name == "avatar_exo"
+        adapter.start()
+
+        assert seen_config_paths == ["/tmp/zenoh.json5"]
+        assert set(session.subscribers) == {"glove/robot/left", "glove/robot/right"}
+        assert adapter.poll(1.0) == {}
+
+        # Send reversed & side-prefixed joint names via JSON fallback
+        reversed_names = [f"left_{j}" for j in reversed(SHARPA_UNPREFIXED_JOINTS)]
+        reversed_positions = [float(i) * 0.01 for i in range(21, -1, -1)]
+        payload = json.dumps(
+            {"name": reversed_names, "position": reversed_positions}
+        ).encode("utf-8")
+        session.emit("glove/robot/left", payload)
+
+        samples = adapter.poll(10.0)
+        assert list(samples) == ["left"]
+        sample = samples["left"]
+        assert sample.joint_names == SHARPA_UNPREFIXED_JOINTS
+        expected = tuple(float(i) * 0.01 for i in range(22))
+        assert sample.positions == pytest.approx(expected)
+        assert sample.stamp_s == 10.0
+
+        # Subsequent poll without new packet retains stamp_s = 10.0
+        samples_again = adapter.poll(10.5)
+        assert samples_again["left"].stamp_s == 10.0
+
+        # Malformed frame is dropped without clobbering last valid frame
+        session.emit("glove/robot/left", b"not-json")
+        samples_after_bad = adapter.poll(10.6)
+        assert samples_after_bad["left"].positions == pytest.approx(expected)
+
+        adapter.close()
+        assert session.closed is True
+        assert all(sub.undeclared for sub in session.subscribers.values())
+        assert adapter.poll(11.0) == {}
+
+    def test_custom_decoder_and_thread_safety(self) -> None:
+        session = _FakeZenohSession()
+
+        def custom_decoder(data: bytes) -> tuple[list[str], list[float]]:
+            base = float(data.decode("utf-8"))
+            return list(SHARPA_UNPREFIXED_JOINTS), [base + i * 0.001 for i in range(22)]
+
+        adapter = AvatarExoHandInput(
+            sides=("right",),
+            session_factory=lambda: session,
+            decoder=custom_decoder,
+            key_prefix="custom/hand",
+        )
+        adapter.start()
+        assert list(session.subscribers) == ["custom/hand/right"]
+
+        errors: list[Exception] = []
+
+        def writer() -> None:
+            try:
+                for step in range(50):
+                    session.emit("custom/hand/right", str(step * 0.01).encode("utf-8"))
+            except Exception as exc:  # pragma: no cover
+                errors.append(exc)
+
+        thread = threading.Thread(target=writer)
+        thread.start()
+        for idx in range(50):
+            polled = adapter.poll(1.0 + idx * 0.01)
+            if "right" in polled:
+                assert len(polled["right"].positions) == 22
+        thread.join()
+
+        assert not errors
+        final = adapter.poll(5.0)
+        assert final["right"].positions[0] == pytest.approx(0.49)
+        adapter.close()
+
+    def test_missing_zenoh_raises_clear_runtime_error(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _block_import(monkeypatch, "zenoh")
+        adapter = AvatarExoHandInput(session_factory=None)
+        with pytest.raises(RuntimeError, match="eclipse-zenoh"):
+            adapter.start()
+
+
+class TestScriptedTriggerSource:
+    def test_emits_scheduled_events_once_in_chronological_order(self) -> None:
+        src = ScriptedTriggerSource(
+            events=[
+                (1.0, "episode_success", None, {"note": "done"}),
+                (0.0, "episode_start", None, {"episode": 1}),
+                (0.5, "clutch_hold", "left", {}),
+                (0.5, "clutch_hold", "right", {}),
+            ]
+        )
+        assert src.name == "scripted"
+        src.start()
+
+        # t0 = 100.0 -> offset 0.0 fires immediately
+        e0 = src.poll(100.0)
+        assert [(e.kind, e.side, dict(e.payload)) for e in e0] == [
+            ("episode_start", None, {"episode": 1})
+        ]
+        assert e0[0].source == "scripted"
+        assert e0[0].stamp_s == 100.0
+
+        # Polling again before 0.5 emits nothing
+        assert src.poll(100.4) == []
+
+        # At 100.5 both 0.5 events fire in original relative order
+        e1 = src.poll(100.5)
+        assert [(e.kind, e.side) for e in e1] == [
+            ("clutch_hold", "left"),
+            ("clutch_hold", "right"),
+        ]
+
+        # At 101.2 the 1.0 event fires once
+        e2 = src.poll(101.2)
+        assert [(e.kind, dict(e.payload)) for e in e2] == [
+            ("episode_success", {"note": "done"})
+        ]
+        assert src.poll(105.0) == []
+
+        # Restart replays script cleanly
+        src.close()
+        src.start()
+        assert len(src.poll(200.0)) == 1
+
+    def test_validation(self) -> None:
+        with pytest.raises(ValueError):
+            ScriptedTriggerSource(events=[(-0.1, "stop", None, {})])
+        with pytest.raises(ValueError):
+            ScriptedTriggerSource(events=[(0.0, "stop", "middle", {})])  # type: ignore[list-item]
+
+
+class TestKeyboardTriggerSource:
+    def test_queue_and_callable_sources(self) -> None:
+        q: queue.Queue[str] = queue.Queue()
+        src = KeyboardTriggerSource(stream=q)
+        assert src.name == "keyboard"
+        src.start()
+
+        assert src.poll(1.0) == []
+
+        q.put("s")
+        q.put("x")  # unknown key ignored
+        q.put("CQ")  # uppercase mapped via lowercase fallback
+        events = src.poll(2.0)
+        assert [e.kind for e in events] == ["episode_start", "clutch_toggle", "stop"]
+        assert all(e.source == "keyboard" and e.stamp_s == 2.0 for e in events)
+        assert src.poll(2.1) == []
+        src.close()
+
+        # Callable source + custom key map
+        keys_to_return = ["k"]
+        custom = KeyboardTriggerSource(
+            stream=lambda: keys_to_return.pop(0) if keys_to_return else "",
+            key_map={"k": "takeover"},
+        )
+        custom.start()
+        assert [e.kind for e in custom.poll(3.0)] == ["takeover"]
+        assert custom.poll(3.1) == []
+        custom.close()
+
+    def test_non_blocking_pipe_via_select(self) -> None:
+        r_fd, w_fd = os.pipe()
+        r_file = os.fdopen(r_fd, "rb", buffering=0)
+        try:
+            src = KeyboardTriggerSource(stream=r_file)
+            src.start()
+            # Empty pipe must not block
+            assert src.poll(1.0) == []
+
+            os.write(w_fd, b"edtm")
+            events = src.poll(1.5)
+            assert [e.kind for e in events] == [
+                "episode_success",
+                "episode_discard",
+                "takeover",
+                "mode_next",
+            ]
+            assert src.poll(1.6) == []
+            src.close()
+        finally:
+            os.close(w_fd)
+            r_file.close()
+
+    def test_default_key_map_completeness(self) -> None:
+        assert DEFAULT_KEYBOARD_KEY_MAP == {
+            "s": "episode_start",
+            "e": "episode_success",
+            "d": "episode_discard",
+            "c": "clutch_toggle",
+            "t": "takeover",
+            "m": "mode_next",
+            "q": "stop",
+        }
+
+
+@dataclass(frozen=True)
+class _FakeInputEvent:
+    type: int
+    code: int
+    value: int
+
+
+class _FakeEvdevDevice:
+    def __init__(self, batches: list[list[_FakeInputEvent] | BaseException]) -> None:
+        self._batches = list(batches)
+        self.closed = False
+
+    def read(self) -> list[_FakeInputEvent]:
+        if not self._batches:
+            raise BlockingIOError(errno.EAGAIN, "no events")
+        nxt = self._batches.pop(0)
+        if isinstance(nxt, BaseException):
+            raise nxt
+        return nxt
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class TestUsbPedalTriggerSource:
+    def test_press_release_repeat_and_blocking_io(self) -> None:
+        fake_dev = _FakeEvdevDevice(
+            [
+                [
+                    _FakeInputEvent(type=0, code=0, value=0),  # EV_SYN ignored
+                    _FakeInputEvent(type=1, code=30, value=1),  # KEY_A press -> hold
+                    _FakeInputEvent(type=1, code=30, value=2),  # autorepeat ignored
+                    _FakeInputEvent(type=1, code=30, value=0),  # KEY_A release
+                    _FakeInputEvent(type=1, code=48, value=1),  # KEY_B -> episode_start
+                    _FakeInputEvent(type=1, code=48, value=0),  # release_kind is None
+                    _FakeInputEvent(type=1, code=999, value=1),  # unmapped ignored
+                ],
+                BlockingIOError(errno.EAGAIN, "empty"),
+                [
+                    _FakeInputEvent(type=1, code=46, value=1),  # KEY_C -> success
+                    _FakeInputEvent(type=1, code=32, value=1),  # KEY_D -> discard
+                    _FakeInputEvent(type=1, code=20, value=1),  # KEY_T -> takeover
+                ],
+            ]
+        )
+        opened_paths: list[str] = []
+
+        def factory(path: str) -> _FakeEvdevDevice:
+            opened_paths.append(path)
+            return fake_dev
+
+        src = UsbPedalTriggerSource(
+            device_path="/dev/input/event9",
+            device_factory=factory,
+        )
+        assert src.name == "usb_pedal"
+        src.start()
+        assert opened_paths == ["/dev/input/event9"]
+
+        ev1 = src.poll(10.0)
+        assert [(e.kind, e.payload["code"], e.payload["value"]) for e in ev1] == [
+            ("clutch_hold", 30, 1),
+            ("clutch_release", 30, 0),
+            ("episode_start", 48, 1),
+        ]
+        assert all(e.source == "usb_pedal" and e.stamp_s == 10.0 for e in ev1)
+
+        assert src.poll(10.1) == []
+
+        ev2 = src.poll(10.2)
+        assert [e.kind for e in ev2] == [
+            "episode_success",
+            "episode_discard",
+            "takeover",
+        ]
+
+        src.close()
+        assert fake_dev.closed is True
+        assert src.poll(10.3) == []
+
+    def test_missing_evdev_raises_clear_runtime_error(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _block_import(monkeypatch, "evdev")
+        src = UsbPedalTriggerSource(device_path="/dev/input/event0")
+        with pytest.raises(RuntimeError, match="evdev"):
+            src.start()
+
+    def test_default_pedal_map_keys(self) -> None:
+        assert DEFAULT_PEDAL_KEYCODE_MAP[30] == ("clutch_hold", "clutch_release")
+        assert DEFAULT_PEDAL_KEYCODE_MAP[57] == ("clutch_hold", "clutch_release")
+        assert DEFAULT_PEDAL_KEYCODE_MAP[272] == ("clutch_hold", "clutch_release")
+
+
+def test_inputs_exports_and_readonly_surface() -> None:
+    assert ArmInputAdapter is not None
+    assert HandInputAdapter is not None
+    assert TriggerSource is not None
+
+    for cls in (
+        PicoArmInput,
+        AvatarExoHandInput,
+        SyntheticArmInput,
+        SyntheticHandInput,
+    ):
+        public_attrs = [a for a in dir(cls) if not a.startswith("_")]
+        for forbidden in ("haptic", "torque", "force", "publish", "write", "send"):
+            assert not any(forbidden in attr.lower() for attr in public_attrs), (
+                f"{cls.__name__} exposes forbidden write/haptic attribute in {public_attrs}"
+            )

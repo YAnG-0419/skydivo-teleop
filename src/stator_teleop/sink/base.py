@@ -1,0 +1,66 @@
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+from typing import Any, Protocol
+
+from stator_teleop.core import (
+    AcquireMode,
+    EpisodeOutcome,
+    RobotStateSnapshot,
+    TeleopCommand,
+)
+
+
+class ControlSink(Protocol):
+    """Robot control & Bronze recording transport boundary (implemented over stator-client)."""
+
+    def connect(self) -> None: ...
+
+    def check_capabilities(
+        self, arm_groups: Sequence[str], hand_groups: Sequence[str]
+    ) -> dict[str, Any]: ...
+
+    def acquire_lease(
+        self,
+        *,
+        mode: AcquireMode = "exclusive",
+        stop_on_takeover: bool = True,
+    ) -> int: ...
+
+    def release_lease(self) -> None: ...
+
+    def observe(
+        self, arm_groups: Sequence[str], hand_groups: Sequence[str]
+    ) -> RobotStateSnapshot: ...
+
+    def start_servo(self, groups: Sequence[str], *, ttl_s: float) -> None: ...
+
+    def send_servo(self, command: TeleopCommand) -> None: ...
+
+    def stop(
+        self, level: str = "controlled_stop", groups: Sequence[str] | None = None
+    ) -> None: ...
+
+    def start_recording(
+        self,
+        *,
+        run_id: str | None = None,
+        collection_mode: str = "teleop",
+        tags: Mapping[str, str] | None = None,
+        metadata: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]: ...
+
+    def mark_recording(
+        self, kind: str, payload: Mapping[str, Any] | None = None
+    ) -> dict[str, Any]: ...
+
+    def stop_recording(
+        self,
+        *,
+        outcome: EpisodeOutcome | None = None,
+        outcome_reason: str | None = None,
+        tags_update: Mapping[str, str] | None = None,
+        metadata_update: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]: ...
+
+    def close(self) -> None: ...

@@ -1,0 +1,605 @@
+from __future__ import annotations
+
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+import time
+from typing import Any
+
+from stator_teleop.core import (
+    ArmSide,
+    ArmState,
+    EmbodimentProfile,
+    EpisodeOutcome,
+    Pose,
+    SessionConfig,
+    SessionPhase,
+    TeleopCommand,
+    TriggerEvent,
+)
+from stator_teleop.inputs.base import ArmInputAdapter, HandInputAdapter, TriggerSource
+from stator_teleop.mapping import IncrementalArmMapper, ordered_sharpa_positions
+from stator_teleop.sink import ControlSink, JsonlInputSidecar
+
+
+@dataclass
+class SessionStats:
+    """Mutable runtime counters and recording summaries for a TeleopSession."""
+
+    ticks: int = 0
+    commands_sent: int = 0
+    episodes_started: int = 0
+    episodes_completed: int = 0
+    episodes_discarded: int = 0
+    takeovers: int = 0
+    lease_epoch: int = 0
+    recording_runs: list[dict[str, Any]] = field(default_factory=list)
+
+
+class TeleopSession:
+    """Layer 4 teleoperation session state machine over a ControlSink."""
+
+    def __init__(
+        self,
+        profile: EmbodimentProfile,
+        config: SessionConfig,
+        sink: ControlSink,
+        *,
+        arm_input: ArmInputAdapter | None = None,
+        hand_input: HandInputAdapter | None = None,
+        triggers: Sequence[TriggerSource] = (),
+    ) -> None:
+        if config.rate_hz <= 0.0:
+            raise ValueError("SessionConfig.rate_hz must be > 0")
+        self.profile = profile
+        self.config = config
+        self.sink = sink
+        self._arm_input = arm_input
+        self._hand_input = hand_input
+        self._triggers: tuple[TriggerSource, ...] = tuple(triggers)
+
+        self._arm_mappers: dict[ArmSide, IncrementalArmMapper] = {
+            side: IncrementalArmMapper(config.arm_mapping, arm_prof.base_frame)
+            for side, arm_prof in profile.arms.items()
+        }
+        self.grip_released: dict[ArmSide, bool] = {side: True for side in profile.arms}
+        self._clutch_override: dict[ArmSide, bool] = {
+            side: False for side in profile.arms
+        }
+        self._global_pedal_clutched: bool = False
+        self._hand_only_disengaged: bool = False
+
+        self.phase: SessionPhase = "idle"
+        self.recording_active: bool = False
+        self.active_run_id: str | None = None
+        self.sidecar: JsonlInputSidecar | None = None
+        self.stats = SessionStats()
+        self._closed: bool = False
+
+    def __enter__(self) -> TeleopSession:
+        return self
+
+    def __exit__(self, *_: Any) -> None:
+        self.close()
+
+    @property
+    def pedal_clutched(self) -> bool:
+        return self._global_pedal_clutched or any(self._clutch_override.values())
+
+    @property
+    def clutch_engaged(self) -> bool:
+        return self.pedal_clutched or any(
+            mapper.state in ("aligning", "engaged")
+            for mapper in self._arm_mappers.values()
+        )
+
+    @property
+    def arm_states(self) -> dict[ArmSide, ArmState]:
+        return {side: mapper.state for side, mapper in self._arm_mappers.items()}
+
+    def _active_arm_groups(self) -> tuple[str, ...]:
+        if self._arm_input is None:
+            return ()
+        return self.profile.arm_groups()
+
+    def _active_hand_groups(self) -> tuple[str, ...]:
+        if self._hand_input is None:
+            return ()
+        return self.profile.hand_groups()
+
+    def _active_groups(self) -> tuple[str, ...]:
+        return (*self._active_arm_groups(), *self._active_hand_groups())
+
+    def _groups_for_sides(self, sides: Sequence[ArmSide] | None) -> tuple[str, ...]:
+        if sides is None:
+            return self._active_groups()
+        groups: list[str] = []
+        if self._arm_input is not None:
+            for side in sides:
+                if side in self.profile.arms:
+                    groups.append(self.profile.arms[side].group)
+        if self._hand_input is not None:
+            for side in sides:
+                if side in self.profile.hands:
+                    groups.append(self.profile.hands[side].group)
+        return tuple(groups)
+
+    def _target_sides(self, side: ArmSide | None) -> list[ArmSide]:
+        if side is not None:
+            return [side] if side in self._arm_mappers else []
+        return list(self._arm_mappers.keys())
+
+    def start(self) -> None:
+        if self.phase == "running":
+            return
+        self._closed = False
+        self.sink.connect()
+        epoch = self.sink.acquire_lease(
+            mode=self.config.acquire_mode,
+            stop_on_takeover=self.config.stop_on_takeover,
+        )
+        self.stats.lease_epoch = epoch
+
+        active_groups = self._active_groups()
+        if active_groups:
+            self.sink.start_servo(active_groups, ttl_s=self.config.servo_ttl_s)
+
+        if self._arm_input is not None:
+            self._arm_input.start()
+        if self._hand_input is not None:
+            self._hand_input.start()
+        for trigger in self._triggers:
+            trigger.start()
+
+        self.phase = "running"
+
+        if self.config.recording.enabled:
+            self.start_episode(run_id=self.config.recording.run_id)
+
+    def _write_sidecar_trigger(self, event: TriggerEvent) -> None:
+        if self.sidecar is not None and not self.sidecar.closed:
+            self.sidecar.write_trigger(event)
+
+    def _engage_clutch(self, event: TriggerEvent) -> None:
+        sides = self._target_sides(event.side)
+        if event.side is None:
+            self._global_pedal_clutched = True
+            self._hand_only_disengaged = False
+        for side in sides:
+            self._clutch_override[side] = True
+            mapper = self._arm_mappers[side]
+            if mapper.state != "engaged":
+                mapper.begin_align()
+        if self.recording_active:
+            self.sink.mark_recording(
+                "clutch_engage",
+                {"source": event.source, "side": event.side},
+            )
+
+    def _release_clutch(self, event: TriggerEvent) -> None:
+        sides = self._target_sides(event.side)
+        for side in sides:
+            self._clutch_override[side] = False
+            self.grip_released[side] = False
+            self._arm_mappers[side].set_clutched()
+        if event.side is None:
+            self._global_pedal_clutched = False
+            self._hand_only_disengaged = True
+        else:
+            self._global_pedal_clutched = any(self._clutch_override.values())
+
+        stop_groups = self._groups_for_sides(
+            None if event.side is None else (event.side,)
+        )
+        self.sink.stop("controlled_stop", groups=stop_groups or None)
+
+        if self.recording_active:
+            self.sink.mark_recording(
+                "clutch_release",
+                {"source": event.source, "side": event.side},
+            )
+
+    def _handle_trigger(self, event: TriggerEvent) -> bool:
+        """Process a single TriggerEvent. Returns False if the session stopped."""
+        kind = event.kind
+
+        if kind == "episode_start":
+            if not self.recording_active:
+                payload = event.payload
+                run_id = payload.get("run_id")
+                extra_tags = payload.get("tags")
+                extra_metadata = payload.get("metadata")
+                self.start_episode(
+                    run_id=str(run_id) if run_id is not None else None,
+                    extra_tags=extra_tags if isinstance(extra_tags, Mapping) else None,
+                    extra_metadata=(
+                        extra_metadata if isinstance(extra_metadata, Mapping) else None
+                    ),
+                )
+            self._write_sidecar_trigger(event)
+            return True
+
+        self._write_sidecar_trigger(event)
+
+        if kind == "clutch_hold":
+            self._engage_clutch(event)
+        elif kind == "clutch_release":
+            self._release_clutch(event)
+        elif kind == "clutch_toggle":
+            sides = self._target_sides(event.side)
+            if sides:
+                engaged = any(
+                    self._clutch_override[s]
+                    or self._arm_mappers[s].state in ("aligning", "engaged")
+                    for s in sides
+                )
+            else:
+                engaged = self.pedal_clutched
+            if engaged:
+                self._release_clutch(event)
+            else:
+                self._engage_clutch(event)
+        elif kind == "takeover":
+            epoch = self.sink.acquire_lease(
+                mode="takeover",
+                stop_on_takeover=True,
+            )
+            self.stats.lease_epoch = epoch
+            self.stats.takeovers += 1
+            active_groups = self._active_groups()
+            if active_groups:
+                self.sink.start_servo(active_groups, ttl_s=self.config.servo_ttl_s)
+            for mapper in self._arm_mappers.values():
+                if mapper.state == "engaged":
+                    mapper.begin_align()
+            if self.recording_active:
+                self.sink.mark_recording(
+                    "takeover",
+                    {"source": event.source, "lease_epoch": epoch},
+                )
+        elif kind == "episode_success":
+            if self.recording_active:
+                reason = event.payload.get("outcome_reason")
+                self.stop_episode(
+                    outcome="success",
+                    outcome_reason=str(reason) if reason is not None else None,
+                )
+        elif kind == "episode_discard":
+            if self.recording_active:
+                reason = event.payload.get("outcome_reason")
+                self.stop_episode(
+                    outcome="discard",
+                    outcome_reason=(
+                        str(reason) if reason is not None else "operator_discard"
+                    ),
+                )
+        elif kind == "mode_next":
+            if self.recording_active:
+                self.sink.mark_recording(
+                    "mode_next",
+                    {"source": event.source, "payload": dict(event.payload)},
+                )
+        elif kind == "stop":
+            for side, mapper in self._arm_mappers.items():
+                mapper.set_clutched()
+                self._clutch_override[side] = False
+            self._global_pedal_clutched = False
+            self.sink.stop("controlled_stop", groups=self._active_groups() or None)
+            self.phase = "stopped"
+            return False
+
+        return True
+
+    def step(self, now_s: float | None = None) -> TeleopCommand | None:
+        if self.phase != "running":
+            return None
+
+        tick_s = time.monotonic() if now_s is None else float(now_s)
+        self.stats.ticks += 1
+
+        for trigger in self._triggers:
+            for event in trigger.poll(tick_s):
+                if not self._handle_trigger(event):
+                    return None
+
+        arm_targets: dict[str, Pose] = {}
+        hand_targets: dict[str, tuple[float, ...]] = {}
+
+        if self._arm_input is not None:
+            arm_samples = self._arm_input.poll(tick_s)
+            if self.sidecar is not None and not self.sidecar.closed:
+                for sample in arm_samples.values():
+                    self.sidecar.write_arm(sample)
+
+            groups_to_stop: list[str] = []
+            for side, arm_prof in self.profile.arms.items():
+                mapper = self._arm_mappers[side]
+                sample = arm_samples.get(side)
+                if sample is None:
+                    continue
+
+                if self._clutch_override[side]:
+                    if mapper.state == "clutched":
+                        mapper.begin_align()
+                elif self.config.require_grip:
+                    if sample.gripped:
+                        if mapper.state == "clutched" and self.grip_released[side]:
+                            mapper.begin_align()
+                    else:
+                        self.grip_released[side] = True
+                        if mapper.state in ("aligning", "engaged", "paused"):
+                            was_active = mapper.state in ("aligning", "engaged")
+                            mapper.set_clutched()
+                            if was_active:
+                                groups_to_stop.append(arm_prof.group)
+                else:
+                    if mapper.state == "clutched" and self.grip_released[side]:
+                        mapper.begin_align()
+
+            if groups_to_stop:
+                self.sink.stop("controlled_stop", groups=groups_to_stop)
+
+            any_aligning = any(
+                self._arm_mappers[side].state == "aligning"
+                for side in self.profile.arms
+            )
+            snapshot = (
+                self.sink.observe(self.profile.arm_groups(), ())
+                if any_aligning
+                else None
+            )
+
+            paused_groups: list[str] = []
+            for side, arm_prof in self.profile.arms.items():
+                mapper = self._arm_mappers[side]
+                prev_state = mapper.state
+                robot_pose = (
+                    snapshot.arm_poses.get(arm_prof.group)
+                    if snapshot is not None
+                    else None
+                )
+                target_pose = mapper.step(arm_samples.get(side), robot_pose, tick_s)
+                if target_pose is not None:
+                    arm_targets[arm_prof.group] = target_pose
+                elif prev_state in ("aligning", "engaged") and mapper.state == "paused":
+                    paused_groups.append(arm_prof.group)
+
+            if paused_groups:
+                self.sink.stop("controlled_stop", groups=paused_groups)
+
+        if self._hand_input is not None:
+            hand_samples = self._hand_input.poll(tick_s)
+            if self.sidecar is not None and not self.sidecar.closed:
+                for sample in hand_samples.values():
+                    self.sidecar.write_hand(sample)
+
+            hand_active = (
+                self._arm_input is None and not self._hand_only_disengaged
+            ) or any(m.state == "engaged" for m in self._arm_mappers.values())
+            if hand_active:
+                for side, sample in hand_samples.items():
+                    hand_prof = self.profile.hands.get(side)
+                    if hand_prof is None:
+                        continue
+                    hand_targets[hand_prof.group] = ordered_sharpa_positions(
+                        sample.joint_names,
+                        sample.positions,
+                        side=side,
+                    )
+
+        cmd = TeleopCommand(
+            arm_poses=arm_targets,
+            hand_joints=hand_targets,
+            ttl_s=self.config.servo_ttl_s,
+            max_linear_step_m=self.config.max_linear_step_m,
+            max_angular_step_rad=self.config.max_angular_step_rad,
+            max_joint_step_rad=self.config.max_joint_step_rad,
+        )
+        if not cmd.is_empty():
+            self.sink.send_servo(cmd)
+            self.stats.commands_sent += 1
+            return cmd
+        return None
+
+    def run(
+        self,
+        *,
+        duration_s: float | None = None,
+        max_ticks: int | None = None,
+        sleep_fn: Callable[[float], None] = time.sleep,
+        clock_fn: Callable[[], float] = time.monotonic,
+    ) -> SessionStats:
+        period_s = 1.0 / self.config.rate_hz
+        try:
+            self.start()
+            start_s = clock_fn()
+            next_tick_s = start_s
+            while self.phase == "running":
+                if max_ticks is not None and self.stats.ticks >= max_ticks:
+                    break
+                now_s = clock_fn()
+                if duration_s is not None and (now_s - start_s) >= duration_s:
+                    break
+
+                self.step(now_s)
+
+                if self.phase != "running":
+                    break
+                if max_ticks is not None and self.stats.ticks >= max_ticks:
+                    break
+
+                next_tick_s += period_s
+                after_s = clock_fn()
+                if duration_s is not None and (after_s - start_s) >= duration_s:
+                    break
+
+                remaining = next_tick_s - after_s
+                if remaining > 0.0:
+                    if duration_s is not None:
+                        remaining = min(
+                            remaining,
+                            max(0.0, (start_s + duration_s) - after_s),
+                        )
+                    if remaining > 0.0:
+                        sleep_fn(remaining)
+                else:
+                    next_tick_s = after_s
+        except KeyboardInterrupt:
+            pass
+        finally:
+            self.close()
+        return self.stats
+
+    def start_episode(
+        self,
+        run_id: str | None = None,
+        extra_tags: Mapping[str, str] | None = None,
+        extra_metadata: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        if self.recording_active:
+            raise RuntimeError("Recording episode is already active")
+
+        tags: dict[str, str] = {
+            **self.config.recording.tags,
+            **(dict(extra_tags) if extra_tags is not None else {}),
+        }
+        input_devices: dict[str, Any] = {
+            "arm": self._arm_input.name if self._arm_input is not None else None,
+            "hand": self._hand_input.name if self._hand_input is not None else None,
+            "triggers": [trigger.name for trigger in self._triggers],
+        }
+        metadata: dict[str, Any] = {
+            **self.config.recording.metadata,
+            **(dict(extra_metadata) if extra_metadata is not None else {}),
+            "profile": self.profile.name,
+            "input_devices": input_devices,
+        }
+
+        res = self.sink.start_recording(
+            run_id=run_id,
+            collection_mode=self.config.recording.collection_mode,
+            tags=tags,
+            metadata=metadata,
+        )
+        effective_run_id = str(
+            res.get("run_id") or run_id or f"episode_{self.stats.episodes_started + 1}"
+        )
+
+        self.recording_active = True
+        self.active_run_id = effective_run_id
+        self.stats.episodes_started += 1
+
+        self.sink.mark_recording(
+            "episode_start",
+            {
+                "collection_mode": self.config.recording.collection_mode,
+                "run_id": effective_run_id,
+            },
+        )
+
+        if self.config.recording.sidecar_dir is not None:
+            if self.sidecar is not None:
+                self.sidecar.close()
+            sidecar_path = (
+                Path(self.config.recording.sidecar_dir) / f"{effective_run_id}.jsonl"
+            )
+            self.sidecar = JsonlInputSidecar(
+                sidecar_path,
+                run_id=effective_run_id,
+                metadata=metadata,
+            )
+
+        return res
+
+    def stop_episode(
+        self,
+        *,
+        outcome: EpisodeOutcome = "success",
+        outcome_reason: str | None = None,
+    ) -> dict[str, Any] | None:
+        if not self.recording_active:
+            return None
+
+        run_id = self.active_run_id
+        sidecar = self.sidecar
+        sidecar_path = str(sidecar.path) if sidecar is not None else None
+
+        mark_payload: dict[str, Any] = {"outcome": outcome}
+        if outcome_reason is not None:
+            mark_payload["outcome_reason"] = outcome_reason
+        if run_id is not None:
+            mark_payload["run_id"] = run_id
+
+        res: dict[str, Any]
+        try:
+            try:
+                self.sink.mark_recording("episode_end", mark_payload)
+            finally:
+                self.sidecar = None
+                if sidecar is not None:
+                    sidecar.close()
+
+            res = self.sink.stop_recording(
+                outcome=outcome,
+                outcome_reason=outcome_reason,
+            )
+        finally:
+            self.recording_active = False
+            self.active_run_id = None
+
+        summary: dict[str, Any] = dict(res)
+        if run_id is not None:
+            summary.setdefault("run_id", run_id)
+        summary["outcome"] = outcome
+        if outcome_reason is not None:
+            summary["outcome_reason"] = outcome_reason
+        if sidecar_path is not None:
+            summary["sidecar_path"] = sidecar_path
+        self.stats.recording_runs.append(summary)
+
+        if outcome == "discard":
+            self.stats.episodes_discarded += 1
+        elif outcome in ("success", "fail"):
+            self.stats.episodes_completed += 1
+
+        return res
+
+    def close(self) -> None:
+        if self._closed:
+            self.phase = "stopped"
+            return
+        self._closed = True
+
+        if self.recording_active:
+            try:
+                self.stop_episode(
+                    outcome="aborted",
+                    outcome_reason="session_closed",
+                )
+            except Exception:
+                self.recording_active = False
+                self.active_run_id = None
+
+        if self.sidecar is not None:
+            try:
+                self.sidecar.close()
+            except Exception:
+                pass
+            self.sidecar = None
+
+        for side, mapper in self._arm_mappers.items():
+            mapper.set_clutched()
+            self._clutch_override[side] = False
+        self._global_pedal_clutched = False
+
+        for adapter in (self._arm_input, self._hand_input, *self._triggers):
+            if adapter is not None:
+                try:
+                    adapter.close()
+                except Exception:
+                    pass
+
+        try:
+            self.sink.close()
+        finally:
+            self.phase = "stopped"

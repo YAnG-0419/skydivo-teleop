@@ -1,0 +1,51 @@
+from __future__ import annotations
+
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from .types import AcquireMode
+
+
+@dataclass(frozen=True, slots=True)
+class OneEuroConfig:
+    min_cutoff: float = 1.0
+    beta: float = 0.5
+    d_cutoff: float = 1.0
+
+
+@dataclass(frozen=True, slots=True)
+class ArmMappingConfig:
+    operator_frame: str = "torso"
+    position_scale: float = 1.0
+    input_timeout_s: float = 0.2
+    one_euro: OneEuroConfig = field(default_factory=OneEuroConfig)
+    base_rotation_xyzw: tuple[float, float, float, float] = (0.0, 0.0, 0.0, 1.0)
+
+
+@dataclass(frozen=True, slots=True)
+class RecordingConfig:
+    enabled: bool = False
+    run_id: str | None = None
+    collection_mode: str = "teleop"
+    tags: Mapping[str, str] = field(default_factory=dict)
+    metadata: Mapping[str, Any] = field(default_factory=dict)
+    sidecar_dir: Path | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class SessionConfig:
+    target: str = "localhost:50051"
+    client_id: str = "stator_teleop"
+    rate_hz: float = 60.0
+    servo_ttl_s: float = 0.15
+    lease_s: float = 15.0
+    acquire_mode: AcquireMode = "exclusive"
+    stop_on_takeover: bool = True
+    max_linear_step_m: float | None = 0.05
+    max_angular_step_rad: float | None = 0.25
+    max_joint_step_rad: float | None = 0.25
+    require_grip: bool = True
+    arm_mapping: ArmMappingConfig = field(default_factory=ArmMappingConfig)
+    recording: RecordingConfig = field(default_factory=RecordingConfig)
