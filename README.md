@@ -1,0 +1,69 @@
+# stator-teleop
+
+Zero-ROS human teleoperation, input retargeting, and operator interaction layer for the Stator stack.
+
+`stator-teleop` runs on the operator host (Linux/macOS/Windows) as a pure-Python `uv` package and communicates with any `stator_control_server` workcell (physical robot or MuJoCo simulation) strictly over `stator.api.v1` gRPC.
+
+## Repository Boundaries
+
+### In Scope
+- **Read-only human input adapters (`inputs/`)**: Pico VR (`xrobotoolkit_sdk`), AvatarEXO wireless Sharpa glove (`zenoh`), synthetic operator, and unified discrete triggers (USB foot pedal, keyboard, scripted triggers).
+- **Pure retargeting and incremental pose math (`mapping/`)**: OpenXR-to-`torso` basis transform, grip hysteresis, SE(3) One-Euro filter, anchor-based incremental Cartesian mapping, and 22-DOF Sharpa hand joint normalization.
+- **Session state machine & gRPC control sink (`session/`, `sink/`)**: `Lease` / `Takeover` management, clutch anchoring via `observe()`, `ServoSession` streaming, Bronze Medallion episode recording via `recorder.{start,mark,stop}` `ToolService`, and optional raw-input sidecar logging.
+
+### Explicitly Out of Scope (Enforced by `plumb.toml`)
+- **Zero ROS 2**: Never import `rclpy`, `ros2_control`, `sensor_msgs`, or `geometry_msgs` (`TELEOP001`). Hardware bridges, controllers, collision avoidance, and watchdog stops live in `stator-workcell`.
+- **Zero ML / VLM / Perception**: Never import `torch`, `jax`, `transformers`, or perception models (`TELEOP002`). Autonomous orchestration and perception live in `stator-agent`.
+- **No bilateral force-feedback closed loops**: Input adapters are strictly read-only (`TELEOP003` forbids `*.haptic` / `*.force_control` imports). Sub-millisecond 500 Hz–1 kHz bilateral torque/haptic loops must run in C++ `ros2_control` controllers inside `stator-workcell`.
+- **No hardware vendor SDK wrappers**: Low-level vendor drivers live in `litchi_hardware` or dedicated native SDKs (`litchi-glove-sdk`).
+
+## Internal Shearing Layers
+
+Imports flow strictly downward (enforced by `TELEOP004`–`TELEOP010` in [plumb.toml](plumb.toml)):
+
+```text
+L5  cli/        Thin CLI entry point (stator-teleop)
+L4  session/    TeleopSession FSM (clutch, takeover, episode recording)
+    sink/       StatorControlSink (stator-client gRPC) + raw-input sidecar
+L3  inputs/     Read-only InputAdapter & TriggerSource (pico, avatar_exo, pedal, synthetic)
+L2  mapping/    Pure SE(3) One-Euro, incremental pose map, Sharpa 22-DOF map
+L1  core/       Pure immutable domain types, configs, Tianji-Sharpa profile
+L0  _version.py Package version constant
+```
+
+## Supported v0.1 Devices & Embodiment
+
+- **Embodiment**: `tianji-sharpa` (`left_arm`, `right_arm` 7-DOF Cartesian `servo_pose` in `torso` + `left_hand`, `right_hand` 22-DOF Sharpa `servo_joint`).
+- **Arm Inputs**: Pico VR (`xrobotoolkit_sdk` with OpenXR→`torso` transform and 0.35/0.65 grip hysteresis), Synthetic XZ-circle operator.
+- **Hand Inputs**: AvatarEXO wireless exoskeleton glove (`glove/robot/{left,right}` over Zenoh), Synthetic 22-DOF hand wave.
+- **Trigger Sources**: USB foot pedal (`evdev`), Keyboard, Scripted triggers (`CLUTCH_HOLD`, `CLUTCH_RELEASE`, `EPISODE_START`, `EPISODE_SUCCESS`, `EPISODE_DISCARD`, `TAKEOVER`, `STOP`, `MODE_NEXT`).
+
+## Quickstart
+
+```bash
+just sync
+just check
+```
+
+Check a live workcell gateway (physical or MuJoCo simulation):
+
+```bash
+uv run --frozen stator-teleop check-station --target localhost:50051 --profile tianji-sharpa
+```
+
+Run synthetic teleop against a headless Tianji-Sharpa MuJoCo simulation:
+
+```bash
+# In stator-workcell (Terminal 1):
+#   just plant tianji-sharpa mujoco --headless --no-cameras
+# In stator-workcell (Terminal 2):
+#   just up tianji-sharpa mujoco control_mode:=cartesian_pose start_image:=false start_recorder:=true
+
+uv run --frozen stator-teleop run \
+  --target localhost:50051 \
+  --profile tianji-sharpa \
+  --arm-input synthetic \
+  --hand-input synthetic \
+  --duration-s 3.0 \
+  --record
+```

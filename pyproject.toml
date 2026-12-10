@@ -1,0 +1,47 @@
+[build-system]
+requires = ["hatchling>=1.25.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "stator-teleop"
+version = "0.1.0"
+description = "Zero-ROS human teleoperation, input retargeting, and operator interaction layer over stator.api.v1."
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "numpy>=1.26,<3",
+    "pyyaml>=6.0,<7",
+    "stator-api==0.7.1",
+    "stator-client==0.7.1",
+    "stator-core==0.7.1",
+]
+
+[project.optional-dependencies]
+zenoh = ["eclipse-zenoh>=1.0"]
+pedal = ["evdev>=1.7; sys_platform == 'linux'"]
+all = [
+    "eclipse-zenoh>=1.0",
+    "evdev>=1.7; sys_platform == 'linux'",
+]
+
+[project.scripts]
+stator-teleop = "stator_teleop.cli.main:main"
+
+[dependency-groups]
+dev = [
+    "plumb-arch==0.2.0",
+    "pytest>=8.3,<9",
+    "ruff>=0.8,<1",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/stator_teleop"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+
+[[tool.uv.index]]
+name = "litchi"
+url = "https://pypi.litchibot.top/simple"
+default = true

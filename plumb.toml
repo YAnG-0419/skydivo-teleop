@@ -1,0 +1,178 @@
+[plumb]
+extra_exclude_dirs = [".venv", "dist", "build", "logs", ".pytest_cache", ".ruff_cache"]
+
+[[rules]]
+id = "teleop.zero_ros"
+code = "TELEOP001"
+type = "python.forbid_imports"
+include_globs = ["src/stator_teleop/**/*.py"]
+forbidden_prefixes = [
+    "rclpy",
+    "ros2cli",
+    "rosbag2_py",
+    "sensor_msgs",
+    "geometry_msgs",
+    "trajectory_msgs",
+    "diagnostic_msgs",
+    "std_msgs",
+    "std_srvs",
+    "tf2_ros",
+    "controller_manager_msgs",
+    "stator_interfaces",
+    "stator.sim",
+    "stator.robots",
+    "stator.config",
+]
+ignore_type_checking = false
+description = "stator-teleop must remain strictly zero-ROS and zero-workcell."
+rationale = "Teleop runs on the operator host and talks to workcells exclusively over stator.api.v1 gRPC."
+fix_hint = "Remove the ROS or workcell import and communicate via stator.client over stator.api.v1 gRPC."
+
+[[rules]]
+id = "teleop.zero_ml"
+code = "TELEOP002"
+type = "python.forbid_imports"
+include_globs = ["src/stator_teleop/**/*.py"]
+forbidden_prefixes = [
+    "torch",
+    "torchvision",
+    "jax",
+    "flax",
+    "tensorflow",
+    "transformers",
+    "diffusers",
+    "ultralytics",
+    "stator.oip",
+    "stator.perception",
+]
+ignore_type_checking = false
+description = "Forbid ML and perception framework imports inside stator-teleop."
+rationale = "Autonomous inference and perception belong in Plane 2 GPU workers and stator-agent."
+fix_hint = "Move ML or perception logic to stator-agent or a Plane 2 OIP service."
+
+[[rules]]
+id = "teleop.no_haptic_force_loops"
+code = "TELEOP003"
+type = "python.forbid_imports"
+include_globs = ["src/stator_teleop/**/*.py"]
+forbidden_prefixes = [
+    "haptic",
+    "force_control",
+    "bilateral_control",
+    "litchi_hardware.haptic",
+    "litchi_hardware.force_control",
+]
+ignore_type_checking = false
+description = "Forbid bilateral haptic or force-feedback write modules inside stator-teleop."
+rationale = "High-rate bilateral force-feedback closed loops require deterministic C++ real-time controllers in stator-workcell."
+fix_hint = "Move bilateral force-feedback or torque-write control loops into a C++ ros2_control controller inside stator-workcell."
+
+[[rules]]
+id = "teleop.acyclic_imports"
+code = "TELEOP004"
+type = "python.forbid_import_cycles"
+under = "src/stator_teleop"
+description = "Internal imports within src/stator_teleop must remain acyclic."
+rationale = "Acyclic shearing layers keep math, inputs, sinks, and session orchestration cleanly separable."
+fix_hint = "Extract shared data types into stator_teleop.core to break the import cycle."
+
+[[rules]]
+id = "teleop.layer0_version"
+code = "TELEOP005"
+type = "python.forbid_imports"
+include_globs = ["src/stator_teleop/_version.py"]
+forbidden_prefixes = ["stator_teleop", "stator", "numpy", "yaml"]
+description = "Layer 0 (_version.py) must have zero internal or third-party imports."
+fix_hint = "Keep src/stator_teleop/_version.py limited to literal version strings."
+
+[[rules]]
+id = "teleop.layer1_core"
+code = "TELEOP006"
+type = "python.forbid_imports"
+include_globs = ["src/stator_teleop/core/**/*.py"]
+forbidden_prefixes = [
+    "stator_teleop.mapping",
+    "stator_teleop.inputs",
+    "stator_teleop.sink",
+    "stator_teleop.session",
+    "stator_teleop.cli",
+    "stator.client",
+    "grpc",
+    "zenoh",
+    "evdev",
+    "xrobotoolkit_sdk",
+]
+description = "Layer 1 (core/) must stay pure domain types/config with zero I/O or gRPC imports."
+fix_hint = "Move math to stator_teleop.mapping, device I/O to stator_teleop.inputs, or gRPC calls to stator_teleop.sink."
+
+[[rules]]
+id = "teleop.layer2_mapping"
+code = "TELEOP007"
+type = "python.forbid_imports"
+include_globs = ["src/stator_teleop/mapping/**/*.py"]
+forbidden_prefixes = [
+    "stator_teleop.inputs",
+    "stator_teleop.sink",
+    "stator_teleop.session",
+    "stator_teleop.cli",
+    "stator.client",
+    "grpc",
+    "zenoh",
+    "evdev",
+    "xrobotoolkit_sdk",
+]
+description = "Layer 2 (mapping/) must stay pure math/retargeting depending only on core and numpy."
+fix_hint = "Move device adapters to stator_teleop.inputs or gRPC control calls to stator_teleop.sink."
+
+[[rules]]
+id = "teleop.layer3_inputs"
+code = "TELEOP008"
+type = "python.forbid_imports"
+include_globs = ["src/stator_teleop/inputs/**/*.py"]
+forbidden_prefixes = [
+    "stator_teleop.sink",
+    "stator_teleop.session",
+    "stator_teleop.cli",
+    "stator.client",
+    "grpc",
+]
+description = "Layer 3 (inputs/) must remain read-only input adapters decoupled from stator-client sinks and session orchestration."
+fix_hint = "Return core input frames/events from stator_teleop.inputs and wire robot dispatch inside stator_teleop.session."
+
+[[rules]]
+id = "teleop.layer4_sink_no_session"
+code = "TELEOP009"
+type = "python.forbid_imports"
+include_globs = ["src/stator_teleop/sink/**/*.py"]
+forbidden_prefixes = [
+    "stator_teleop.inputs",
+    "stator_teleop.session",
+    "stator_teleop.cli",
+]
+description = "Layer 4 (sink/) must not depend on inputs, session, or cli."
+fix_hint = "Accept core target types in stator_teleop.sink and keep orchestration in stator_teleop.session."
+
+[[rules]]
+id = "teleop.layer4_session_no_cli"
+code = "TELEOP010"
+type = "python.forbid_imports"
+include_globs = ["src/stator_teleop/session/**/*.py"]
+forbidden_prefixes = [
+    "stator_teleop.cli",
+]
+description = "Layer 4 (session/) must not depend on cli/."
+fix_hint = "Pass parsed configuration objects from stator_teleop.cli into stator_teleop.session."
+
+[[rules]]
+id = "docs.broken_links"
+code = "DOC001"
+type = "docs.broken_links"
+description = "Verify local relative Markdown links resolve on disk."
+fix_hint = "Update or remove the broken relative Markdown link to point to an existing file in this repository."
+
+[[rules]]
+id = "docs.just_recipes"
+code = "DOC002"
+type = "docs.just_recipes"
+description = "Verify documented 'just <recipe>' commands exist in justfile."
+fix_hint = "Replace the unknown 'just <recipe>' reference with a recipe defined in justfile (run 'just --list')."
