@@ -52,7 +52,7 @@ from stator_teleop.inputs.gello import (
     FRANKA7_START_JOINTS_SINGLE,
     UR6_START_JOINTS_DEFAULT,
 )
-from stator_teleop.mapping import list_hand_retargeters
+from stator_teleop.mapping import list_hand_retargeters, validate_lp_alpha
 from stator_teleop.session import TeleopSession
 from stator_teleop.sink import StatorControlSink
 
@@ -327,6 +327,11 @@ def _cmd_run(args: argparse.Namespace) -> int:
     retargeter_config, retargeter_side_configs = _load_retargeter_config_yaml(
         getattr(args, "retargeter_config", None)
     )
+    hand_lp_alpha = getattr(args, "hand_lp_alpha", None)
+    if hand_lp_alpha is not None:
+        retargeter_config["lp_alpha"] = validate_lp_alpha(
+            hand_lp_alpha, label="--hand-lp-alpha"
+        )
 
     start_clutched = bool(getattr(args, "start_clutched", False))
     arm_input = _build_arm_input(
@@ -869,6 +874,15 @@ def build_parser() -> argparse.ArgumentParser:
         type=Path,
         default=None,
         help="Optional YAML mapping of kwargs passed to hand retargeter factories (supports top-level default/left/right blocks).",
+    )
+    run_parser.add_argument(
+        "--hand-lp-alpha",
+        type=float,
+        default=None,
+        help=(
+            "Optional first-order low-pass filter alpha in (0.0, 1.0] for hand "
+            "retargeting outputs (1.0 disables filtering; lower values smooth more)."
+        ),
     )
     run_parser.add_argument(
         "--trigger",

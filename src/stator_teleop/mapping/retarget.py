@@ -6,6 +6,7 @@ from typing import Protocol, runtime_checkable
 from stator_teleop.core.profiles import HandGroupProfile
 from stator_teleop.core.types import HandInputFrame, HandInputSample
 
+from .low_pass import FirstOrderLowPassFilter
 from .sharpa import ordered_sharpa_positions
 
 _SIDE_PREFIXES: tuple[str, ...] = ("left_", "right_", "l_", "r_")
@@ -123,3 +124,42 @@ class DirectJointHandRetargeter:
 
     def reset(self) -> None:
         return None
+
+
+class LowPassHandRetargeter:
+    """Stateful first-order low-pass filter decorator around any HandRetargeter."""
+
+    def __init__(self, inner: HandRetargeter, alpha: float) -> None:
+        self._inner = inner
+        self._lpf = FirstOrderLowPassFilter(alpha)
+
+    @property
+    def inner(self) -> HandRetargeter:
+        return self._inner
+
+    @property
+    def alpha(self) -> float:
+        return self._lpf.alpha
+
+    @property
+    def name(self) -> str:
+        return self._inner.name
+
+    @property
+    def supported_models(self) -> tuple[str, ...]:
+        return self._inner.supported_models
+
+    def retarget(
+        self,
+        sample: HandInputFrame,
+        profile: HandGroupProfile,
+    ) -> tuple[float, ...] | None:
+        raw = self._inner.retarget(sample, profile)
+        if raw is None:
+            return None
+        filtered = self._lpf.update(raw)
+        return tuple(float(v) for v in filtered)
+
+    def reset(self) -> None:
+        self._lpf.reset()
+        self._inner.reset()

@@ -1,5 +1,6 @@
 from .incremental import GripHysteresis, IncrementalArmMapper
 from .joint import JointArmMapper
+from .low_pass import FirstOrderLowPassFilter, validate_lp_alpha
 from .one_euro import OneEuroPoseFilter, OneEuroVectorFilter
 from .registry import (
     get_hand_retargeter,
@@ -10,6 +11,7 @@ from .registry import (
 from .retarget import (
     DirectJointHandRetargeter,
     HandRetargeter,
+    LowPassHandRetargeter,
     SharpaDirectRetargeter,
 )
 from .retarget_hands import (
@@ -35,12 +37,14 @@ from .sharpa import ordered_sharpa_positions
 __all__ = [
     "DirectJointHandRetargeter",
     "FingerAngles",
+    "FirstOrderLowPassFilter",
     "GripHysteresis",
     "HandRetargeter",
     "HumanFingerAngles",
     "IncrementalArmMapper",
     "JointArmMapper",
     "LinkerG20Retargeter",
+    "LowPassHandRetargeter",
     "OneEuroPoseFilter",
     "OneEuroVectorFilter",
     "SharpaDirectRetargeter",
@@ -60,4 +64,5 @@ __all__ = [
     "quat_slerp",
     "register_hand_retargeter",
     "resolve_hand_retargeter",
+    "validate_lp_alpha",
 ]

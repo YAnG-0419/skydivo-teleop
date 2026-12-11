@@ -6,9 +6,11 @@ from typing import Any
 from stator_teleop.core.profiles import HandGroupProfile
 from stator_teleop.core.types import HandInputFrame, HandInputSample, HumanHandFrame
 
+from .low_pass import validate_lp_alpha
 from .retarget import (
     DirectJointHandRetargeter,
     HandRetargeter,
+    LowPassHandRetargeter,
     SharpaDirectRetargeter,
 )
 from .retarget_hands import (
@@ -40,9 +42,15 @@ def get_hand_retargeter(
         supported = ", ".join(sorted(_HAND_RETARGETERS))
         raise KeyError(f"Unknown hand retargeter {name!r}; registered: {supported}")
     factory = _HAND_RETARGETERS[name]
-    if config:
-        return factory(**dict(config))
-    return factory()
+    remaining_cfg = dict(config) if config else {}
+    raw_lp_alpha = remaining_cfg.pop("lp_alpha", None)
+    lp_alpha: float | None = None
+    if raw_lp_alpha is not None:
+        lp_alpha = validate_lp_alpha(raw_lp_alpha, label="lp_alpha")
+    retargeter = factory(**remaining_cfg) if remaining_cfg else factory()
+    if lp_alpha is not None and lp_alpha < 1.0:
+        return LowPassHandRetargeter(retargeter, alpha=lp_alpha)
+    return retargeter
 
 
 def list_hand_retargeters() -> tuple[str, ...]:
