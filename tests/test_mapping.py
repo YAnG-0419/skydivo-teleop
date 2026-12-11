@@ -5,12 +5,17 @@ import math
 import numpy as np
 import pytest
 
-from stator_teleop.core.config import ArmMappingConfig, OneEuroConfig
+from stator_teleop.core.config import (
+    ArmMappingConfig,
+    JointArmMappingConfig,
+    OneEuroConfig,
+)
 from stator_teleop.core.profiles import SHARPA_UNPREFIXED_JOINTS
-from stator_teleop.core.types import ArmInputSample, Pose
+from stator_teleop.core.types import ArmInputSample, ArmJointSample, Pose
 from stator_teleop.mapping import (
     GripHysteresis,
     IncrementalArmMapper,
+    JointArmMapper,
     OneEuroPoseFilter,
     openxr_to_torso_pose,
     ordered_sharpa_positions,
@@ -485,3 +490,203 @@ class TestSharpaMapping:
         partial_prefix[0] = f"left_{partial_prefix[0]}"
         with pytest.raises(ValueError):
             ordered_sharpa_positions(partial_prefix, valid_vals, side="left")
+
+
+class TestJointArmMapperRelativeMode:
+    def test_relative_engage_anchoring_sensitivity_and_max_delta(self) -> None:
+        cfg = JointArmMappingConfig(
+            mode="relative",
+            joint_sensitivity=(0.5, 1.0, 2.0),
+            max_relative_delta_rad=(0.4, 0.3, 0.5),
+            one_euro=OneEuroConfig(min_cutoff=0.0),
+            start_align_tol_rad=0.01,
+        )
+        mapper = JointArmMapper(cfg, dof=3)
+        assert mapper.state == "clutched"
+
+        # Leader is far from robot pose — relative mode must engage immediately at robot pose.
+        leader0 = (2.0, -1.5, 3.0)
+        robot0 = (0.1, 0.2, -0.3)
+        s0 = ArmJointSample(side="left", positions=leader0, gripped=True, stamp_s=10.0)
+
+        assert mapper.step(s0, robot0, now_s=10.0) is None
+
+        mapper.begin_align()
+        assert mapper.step(s0, None, now_s=10.0) is None
+        assert mapper.state == "aligning"
+
+        out0 = mapper.step(s0, robot0, now_s=10.01)
+        assert mapper.state == "engaged"
+        assert out0 == pytest.approx(robot0, abs=1e-12)
+        assert mapper.last_align_error_rad == 0.0
+
+        # Move leader: raw_delta = (+0.4, -0.5, +0.4)
+        # scaled = (+0.2, -0.5, +0.8)
+        # clipped by max_relative_delta = (+0.2, -0.3, +0.5)
+        # desired = robot0 + clipped = (0.3, -0.1, 0.2)
+        leader1 = (2.4, -2.0, 3.4)
+        s1 = ArmJointSample(side="left", positions=leader1, gripped=True, stamp_s=10.05)
+        out1 = mapper.step(s1, None, now_s=10.05)
+        assert out1 == pytest.approx((0.3, -0.1, 0.2), abs=1e-12)
+
+    def test_relative_escape_only_soft_limit_clamping(self) -> None:
+        cfg = JointArmMappingConfig(
+            mode="relative",
+            one_euro=OneEuroConfig(min_cutoff=0.0),
+        )
+        # Joint 0 soft limits [-1.0, 1.0]; joint 1 soft limits [-1.0, 1.0]
+        mapper = JointArmMapper(cfg, dof=2, joint_limits=((-1.0, 1.0), (-1.0, 1.0)))
+        mapper.begin_align()
+
+        # Robot starts outside upper limit on joint 0 (1.20 > 1.0) and below lower limit on joint 1 (-1.15 < -1.0)
+        robot0 = (1.20, -1.15)
+        s0 = ArmJointSample(
+            side="left", positions=(0.0, 0.0), gripped=True, stamp_s=1.0
+        )
+        out0 = mapper.step(s0, robot0, now_s=1.0)
+        assert out0 == pytest.approx((1.20, -1.15), abs=1e-12)
+
+        # Pushing further outward is blocked at current position (no snap inward either)
+        s_out = ArmJointSample(
+            side="left", positions=(0.10, -0.10), gripped=True, stamp_s=1.05
+        )
+        out_blocked = mapper.step(s_out, None, now_s=1.05)
+        assert out_blocked == pytest.approx((1.20, -1.15), abs=1e-12)
+
+        # Retreating inward moves smoothly without snapping
+        s_in = ArmJointSample(
+            side="left", positions=(-0.05, 0.05), gripped=True, stamp_s=1.10
+        )
+        out_retreat = mapper.step(s_in, None, now_s=1.10)
+        assert out_retreat == pytest.approx((1.15, -1.10), abs=1e-12)
+
+        # Trying to push back out past the new retreated position is blocked at (1.15, -1.10)
+        s_back_out = ArmJointSample(
+            side="left", positions=(-0.01, 0.01), gripped=True, stamp_s=1.15
+        )
+        out_ratchet = mapper.step(s_back_out, None, now_s=1.15)
+        assert out_ratchet == pytest.approx((1.15, -1.10), abs=1e-12)
+
+        # Once back inside [-1.0, 1.0], standard clamping applies
+        s_inside = ArmJointSample(
+            side="left", positions=(-0.50, 0.50), gripped=True, stamp_s=1.20
+        )
+        out_inside = mapper.step(s_inside, None, now_s=1.20)
+        assert out_inside == pytest.approx((0.70, -0.65), abs=1e-12)
+
+        s_exceed = ArmJointSample(
+            side="left", positions=(0.50, -0.50), gripped=True, stamp_s=1.25
+        )
+        out_clamped = mapper.step(s_exceed, None, now_s=1.25)
+        assert out_clamped == pytest.approx((1.0, -1.0), abs=1e-12)
+
+    def test_relative_velocity_slew_clamp(self) -> None:
+        cfg = JointArmMappingConfig(
+            mode="relative",
+            one_euro=OneEuroConfig(min_cutoff=0.0),
+            max_target_velocity_rad_s=1.0,
+        )
+        mapper = JointArmMapper(cfg, dof=2)
+        mapper.begin_align()
+
+        s0 = ArmJointSample(
+            side="left", positions=(0.0, 0.0), gripped=True, stamp_s=2.0
+        )
+        assert mapper.step(s0, (0.0, 0.0), now_s=2.0) == pytest.approx((0.0, 0.0))
+
+        # Big 1.0 rad step over dt=0.1s -> clamped to max_step = 1.0 * 0.1 = 0.1 rad
+        s1 = ArmJointSample(
+            side="left", positions=(1.0, -1.0), gripped=True, stamp_s=2.1
+        )
+        out1 = mapper.step(s1, None, now_s=2.1)
+        assert out1 == pytest.approx((0.1, -0.1), abs=1e-12)
+
+        # Next 0.1s tick advances another 0.1 rad toward target
+        s2 = ArmJointSample(
+            side="left", positions=(1.0, -1.0), gripped=True, stamp_s=2.2
+        )
+        out2 = mapper.step(s2, None, now_s=2.2)
+        assert out2 == pytest.approx((0.2, -0.2), abs=1e-12)
+
+    def test_relative_clutch_release_reanchors_without_jump(self) -> None:
+        cfg = JointArmMappingConfig(
+            mode="relative",
+            one_euro=OneEuroConfig(min_cutoff=0.0),
+        )
+        mapper = JointArmMapper(cfg, dof=2)
+        mapper.begin_align()
+
+        # First engage at robot=(0.5, -0.5), leader=(0.0, 0.0)
+        s0 = ArmJointSample(
+            side="left", positions=(0.0, 0.0), gripped=True, stamp_s=1.0
+        )
+        assert mapper.step(s0, (0.5, -0.5), now_s=1.0) == pytest.approx((0.5, -0.5))
+
+        s1 = ArmJointSample(
+            side="left", positions=(0.2, -0.1), gripped=True, stamp_s=1.05
+        )
+        assert mapper.step(s1, None, now_s=1.05) == pytest.approx((0.7, -0.6))
+
+        # Clutch release -> operator repositions GELLO far away -> re-engage at new robot pose
+        mapper.set_clutched()
+        assert mapper.state == "clutched"
+        mapper.begin_align()
+
+        s_reposition = ArmJointSample(
+            side="left", positions=(2.5, -1.8), gripped=True, stamp_s=2.0
+        )
+        # Re-anchor at robot=(0.7, -0.6) -> zero jump!
+        out_re = mapper.step(s_reposition, (0.7, -0.6), now_s=2.0)
+        assert mapper.state == "engaged"
+        assert out_re == pytest.approx((0.7, -0.6), abs=1e-12)
+
+        # Subsequent small move tracks from new anchor
+        s_after = ArmJointSample(
+            side="left", positions=(2.6, -1.9), gripped=True, stamp_s=2.05
+        )
+        assert mapper.step(s_after, None, now_s=2.05) == pytest.approx(
+            (0.8, -0.7), abs=1e-12
+        )
+
+        # set_paused() and reset() also clear anchors
+        mapper.set_paused()
+        mapper.begin_align()
+        s_pause_re = ArmJointSample(
+            side="left", positions=(-1.0, 1.0), gripped=True, stamp_s=3.0
+        )
+        assert mapper.step(s_pause_re, (0.8, -0.7), now_s=3.0) == pytest.approx(
+            (0.8, -0.7), abs=1e-12
+        )
+
+        mapper.reset()
+        mapper.begin_align()
+        s_reset_re = ArmJointSample(
+            side="left", positions=(4.0, -4.0), gripped=True, stamp_s=4.0
+        )
+        assert mapper.step(s_reset_re, (0.8, -0.7), now_s=4.0) == pytest.approx(
+            (0.8, -0.7), abs=1e-12
+        )
+
+    def test_relative_config_validation_errors(self) -> None:
+        with pytest.raises(ValueError, match="mode"):
+            JointArmMapper(
+                JointArmMappingConfig(mode="bogus"),  # type: ignore[arg-type]
+                dof=3,
+            )
+        with pytest.raises(ValueError, match="joint_sensitivity"):
+            JointArmMapper(
+                JointArmMappingConfig(mode="relative", joint_sensitivity=(1.0, 1.0)),
+                dof=3,
+            )
+        with pytest.raises(ValueError, match="max_relative_delta_rad"):
+            JointArmMapper(
+                JointArmMappingConfig(
+                    mode="relative", max_relative_delta_rad=(1.0, -0.1, 1.0)
+                ),
+                dof=3,
+            )
+        with pytest.raises(ValueError, match="max_target_velocity_rad_s"):
+            JointArmMapper(
+                JointArmMappingConfig(mode="relative", max_target_velocity_rad_s=-0.5),
+                dof=3,
+            )

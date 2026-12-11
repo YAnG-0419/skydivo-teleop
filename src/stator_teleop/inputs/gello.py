@@ -7,11 +7,12 @@ import math
 from pathlib import Path
 import threading
 import time
+from types import MappingProxyType
 from typing import Any, Protocol
 
 import yaml
 
-from stator_teleop.core import ArmJointSample, ArmSide
+from stator_teleop.core import ArmJointSample, ArmSide, JointMappingMode
 from stator_teleop.inputs.background import BackgroundPoller
 
 logger = logging.getLogger(__name__)
@@ -83,10 +84,15 @@ _ALLOWED_ARM_YAML_KEYS: frozenset[str] = frozenset(
         "baudrate",
         "joint_ids",
         "joint_signs",
+        "direction_correction",
         "joint_offsets",
         "joint_offsets_rad",
         "start_joints",
         "joint_names",
+        "joint_sensitivity",
+        "max_relative_delta",
+        "default_gripped",
+        "mapping_mode",
         "stale_timeout_s",
         "max_joint_jump_rad",
         "disable_torque_on_start",
@@ -128,13 +134,32 @@ def _validate_real_float(value: Any, label: str) -> float:
     return out
 
 
-def _validate_signs(signs: Sequence[float]) -> tuple[float, ...]:
+def _validate_signs(
+    signs: Sequence[float], label: str = "joint_signs"
+) -> tuple[float, ...]:
     validated: list[float] = []
     for idx, sign in enumerate(signs):
-        val = _validate_real_float(sign, f"joint_signs[{idx}]")
+        val = _validate_real_float(sign, f"{label}[{idx}]")
         if val not in (-1.0, 1.0):
-            raise ValueError(f"joint_signs[{idx}] must be -1.0 or +1.0, got {sign!r}")
+            raise ValueError(f"{label}[{idx}] must be -1.0 or +1.0, got {sign!r}")
         validated.append(val)
+    return tuple(validated)
+
+
+def _validate_non_negative_vector(
+    values: Sequence[float], dof: int, label: str
+) -> tuple[float, ...]:
+    vals = tuple(values)
+    if len(vals) != dof:
+        raise ValueError(
+            f"{label} length {len(vals)} must match joint_ids length {dof}"
+        )
+    validated: list[float] = []
+    for idx, raw in enumerate(vals):
+        v = _validate_real_float(raw, f"{label}[{idx}]")
+        if v < 0.0:
+            raise ValueError(f"{label}[{idx}] must be >= 0.0, got {raw!r}")
+        validated.append(v)
     return tuple(validated)
 
 
@@ -199,10 +224,24 @@ class GelloArmConfig:
     disable_torque_on_start: bool = True
     max_joint_jump_rad: float | None = DEFAULT_MAX_JOINT_JUMP_RAD
     start_joints: tuple[float, ...] = ()
+    direction_correction: tuple[float, ...] | None = None
+    joint_sensitivity: tuple[float, ...] | None = None
+    max_relative_delta: tuple[float, ...] | None = None
+    default_gripped: bool | None = None
+    mapping_mode: JointMappingMode | None = None
 
     @property
     def joint_offsets(self) -> tuple[float, ...]:
         return self.joint_offsets_rad
+
+    @property
+    def effective_joint_signs(self) -> tuple[float, ...]:
+        if self.direction_correction is None:
+            return self.joint_signs
+        return tuple(
+            s * c
+            for s, c in zip(self.joint_signs, self.direction_correction, strict=True)
+        )
 
     @property
     def all_motor_ids(self) -> tuple[int, ...]:
@@ -302,6 +341,46 @@ class GelloArmConfig:
             for idx, q in enumerate(start_joints_tuple)
         )
 
+        validated_dir_corr: tuple[float, ...] | None = None
+        if self.direction_correction is not None:
+            dir_tuple = tuple(self.direction_correction)
+            if len(dir_tuple) != dof:
+                raise ValueError(
+                    f"direction_correction length {len(dir_tuple)} must match "
+                    f"joint_ids length {dof}"
+                )
+            validated_dir_corr = _validate_signs(
+                dir_tuple, label="direction_correction"
+            )
+
+        validated_sensitivity: tuple[float, ...] | None = None
+        if self.joint_sensitivity is not None:
+            validated_sensitivity = _validate_non_negative_vector(
+                self.joint_sensitivity, dof, "joint_sensitivity"
+            )
+
+        validated_max_delta: tuple[float, ...] | None = None
+        if self.max_relative_delta is not None:
+            validated_max_delta = _validate_non_negative_vector(
+                self.max_relative_delta, dof, "max_relative_delta"
+            )
+
+        if self.default_gripped is not None and not isinstance(
+            self.default_gripped, bool
+        ):
+            raise ValueError(
+                f"default_gripped must be a bool or None, got {self.default_gripped!r}"
+            )
+
+        if self.mapping_mode is not None and self.mapping_mode not in (
+            "absolute",
+            "relative",
+        ):
+            raise ValueError(
+                f"mapping_mode must be 'absolute', 'relative', or None, "
+                f"got {self.mapping_mode!r}"
+            )
+
         object.__setattr__(self, "joint_ids", tuple(validated_ids))
         object.__setattr__(self, "joint_names", tuple(validated_names))
         object.__setattr__(self, "joint_signs", validated_signs)
@@ -309,6 +388,9 @@ class GelloArmConfig:
         object.__setattr__(self, "stale_timeout_s", stale_timeout)
         object.__setattr__(self, "max_joint_jump_rad", max_jump)
         object.__setattr__(self, "start_joints", validated_start_joints)
+        object.__setattr__(self, "direction_correction", validated_dir_corr)
+        object.__setattr__(self, "joint_sensitivity", validated_sensitivity)
+        object.__setattr__(self, "max_relative_delta", validated_max_delta)
 
 
 def ur6_gello_config(
@@ -497,6 +579,16 @@ def save_gello_yaml(path: Path | str, arms: Sequence[GelloArmConfig]) -> Path:
             ),
             "disable_torque_on_start": bool(cfg.disable_torque_on_start),
         }
+        if cfg.direction_correction is not None:
+            entry["direction_correction"] = [float(s) for s in cfg.direction_correction]
+        if cfg.joint_sensitivity is not None:
+            entry["joint_sensitivity"] = [float(s) for s in cfg.joint_sensitivity]
+        if cfg.max_relative_delta is not None:
+            entry["max_relative_delta"] = [float(d) for d in cfg.max_relative_delta]
+        if cfg.default_gripped is not None:
+            entry["default_gripped"] = bool(cfg.default_gripped)
+        if cfg.mapping_mode is not None:
+            entry["mapping_mode"] = cfg.mapping_mode
         if cfg.gripper is not None:
             entry["gripper"] = {
                 "motor_id": cfg.gripper.motor_id,
@@ -549,15 +641,22 @@ def load_gello_yaml(path: Path | str) -> tuple[GelloArmConfig, ...]:
         for req in ("side", "port", "joint_ids", "joint_signs"):
             if req not in entry:
                 raise ValueError(f"{label} is missing required key {req!r}")
-        if "joint_offsets" not in entry and "joint_offsets_rad" not in entry:
-            raise ValueError(f"{label} is missing required key 'joint_offsets'")
 
-        offsets_raw = entry.get("joint_offsets", entry.get("joint_offsets_rad"))
+        mapping_mode = entry.get("mapping_mode")
         joint_ids = tuple(_require_sequence(entry["joint_ids"], f"{label}.joint_ids"))
         joint_signs = tuple(
             _require_sequence(entry["joint_signs"], f"{label}.joint_signs")
         )
-        joint_offsets = tuple(_require_sequence(offsets_raw, f"{label}.joint_offsets"))
+        if "joint_offsets" not in entry and "joint_offsets_rad" not in entry:
+            if mapping_mode == "relative":
+                joint_offsets: tuple[Any, ...] = (0.0,) * len(joint_ids)
+            else:
+                raise ValueError(f"{label} is missing required key 'joint_offsets'")
+        else:
+            offsets_raw = entry.get("joint_offsets", entry.get("joint_offsets_rad"))
+            joint_offsets = tuple(
+                _require_sequence(offsets_raw, f"{label}.joint_offsets")
+            )
         joint_names = (
             ()
             if entry.get("joint_names") is None
@@ -570,6 +669,34 @@ def load_gello_yaml(path: Path | str) -> tuple[GelloArmConfig, ...]:
                 _require_sequence(entry["start_joints"], f"{label}.start_joints")
             )
         )
+        direction_correction = (
+            None
+            if entry.get("direction_correction") is None
+            else tuple(
+                _require_sequence(
+                    entry["direction_correction"], f"{label}.direction_correction"
+                )
+            )
+        )
+        joint_sensitivity = (
+            None
+            if entry.get("joint_sensitivity") is None
+            else tuple(
+                _require_sequence(
+                    entry["joint_sensitivity"], f"{label}.joint_sensitivity"
+                )
+            )
+        )
+        max_relative_delta = (
+            None
+            if entry.get("max_relative_delta") is None
+            else tuple(
+                _require_sequence(
+                    entry["max_relative_delta"], f"{label}.max_relative_delta"
+                )
+            )
+        )
+        default_gripped = entry.get("default_gripped")
 
         gripper_cfg: GelloGripperConfig | None = None
         if entry.get("gripper") is not None:
@@ -607,6 +734,11 @@ def load_gello_yaml(path: Path | str) -> tuple[GelloArmConfig, ...]:
                 "max_joint_jump_rad", DEFAULT_MAX_JOINT_JUMP_RAD
             ),
             start_joints=start_joints,
+            direction_correction=direction_correction,
+            joint_sensitivity=joint_sensitivity,
+            max_relative_delta=max_relative_delta,
+            default_gripped=default_gripped,
+            mapping_mode=mapping_mode,
         )
         if cfg.side in seen_sides:
             raise ValueError(f"Duplicate arm side {cfg.side!r} in {in_path}")
@@ -820,11 +952,12 @@ class _ArmSignalProcessor:
             validated.append(val_f)
 
         raw_joints = tuple(validated[: self._dof])
+        eff_signs = self._cfg.effective_joint_signs
         if self._prev_unwrapped_raw is None:
             unwrapped = raw_joints
             if self._cfg.start_joints:
                 for idx in range(self._dof):
-                    sign = self._cfg.joint_signs[idx]
+                    sign = eff_signs[idx]
                     mapped_i = sign * (unwrapped[idx] - self._effective_offsets[idx])
                     rev = round(
                         (-self._cfg.start_joints[idx] + mapped_i) / (2.0 * math.pi)
@@ -853,7 +986,7 @@ class _ArmSignalProcessor:
 
         mapped: list[float] = []
         for idx, (val_f, sign, offset) in enumerate(
-            zip(unwrapped, self._cfg.joint_signs, self._effective_offsets, strict=True)
+            zip(unwrapped, eff_signs, self._effective_offsets, strict=True)
         ):
             q = sign * (val_f - offset)
             if not math.isfinite(q):
@@ -889,7 +1022,7 @@ class GelloArmInput:
         *,
         reader_factory: ReaderFactory | None = None,
         bus_factory: BusFactory | None = None,
-        default_gripped: bool = True,
+        default_gripped: bool | None = None,
         poll_interval_s: float = 0.002,
         clock_fn: Callable[[], float] = time.monotonic,
     ) -> None:
@@ -917,16 +1050,55 @@ class GelloArmInput:
             port_baudrates[cfg.port] = cfg.baudrate
 
         self._arms: tuple[GelloArmConfig, ...] = arm_list
+        self._arm_configs: Mapping[ArmSide, GelloArmConfig] = MappingProxyType(
+            {cfg.side: cfg for cfg in arm_list}
+        )
         self._reader_factory = reader_factory
         self._bus_factory = bus_factory
         self._poll_interval_s = interval
         self._clock_fn = clock_fn
         self._gripped: dict[ArmSide, bool] = {
-            cfg.side: bool(default_gripped) for cfg in arm_list
+            cfg.side: (
+                bool(default_gripped)
+                if default_gripped is not None
+                else (
+                    bool(cfg.default_gripped)
+                    if cfg.default_gripped is not None
+                    else True
+                )
+            )
+            for cfg in arm_list
         }
         self._buses: dict[ArmSide, DynamixelBus] = {}
         self._pollers: dict[ArmSide, BackgroundPoller[ArmJointSample]] = {}
         self._started = False
+
+    @property
+    def arm_configs(self) -> Mapping[ArmSide, GelloArmConfig]:
+        """Read-only per-side GELLO arm configurations."""
+        return self._arm_configs
+
+    @property
+    def side_joint_sensitivity(self) -> Mapping[ArmSide, tuple[float, ...]]:
+        """Configured per-side joint sensitivity vectors (when present in YAML/config)."""
+        return MappingProxyType(
+            {
+                cfg.side: cfg.joint_sensitivity
+                for cfg in self._arms
+                if cfg.joint_sensitivity is not None
+            }
+        )
+
+    @property
+    def side_max_relative_delta(self) -> Mapping[ArmSide, tuple[float, ...]]:
+        """Configured per-side max relative delta vectors (when present in YAML/config)."""
+        return MappingProxyType(
+            {
+                cfg.side: cfg.max_relative_delta
+                for cfg in self._arms
+                if cfg.max_relative_delta is not None
+            }
+        )
 
     @classmethod
     def from_yaml(cls, path: Path | str, **kwargs: Any) -> GelloArmInput:

@@ -1216,3 +1216,122 @@ class TestSyntheticJointArmInput:
                 {"left": (0.0,) * 6},
                 joint_names={"left": ("j1", "j2")},
             )
+
+
+class TestGelloRelativeMetadataAndDirectionCorrection:
+    def test_direction_correction_sensitivity_delta_and_default_gripped_yaml(
+        self, tmp_path: Path
+    ) -> None:
+        yaml_path = tmp_path / "gello_relative.yaml"
+        yaml_path.write_text(
+            "\n".join(
+                [
+                    "arms:",
+                    "  - side: left",
+                    "    port: /dev/ttyUSB0",
+                    "    baudrate: 57600",
+                    "    joint_ids: [1, 2, 3]",
+                    "    joint_signs: [1, -1, 1]",
+                    "    direction_correction: [1, 1, -1]",
+                    "    joint_sensitivity: [0.7, 0.8, 1.0]",
+                    "    max_relative_delta: [1.5, 1.5, 1.2]",
+                    "    default_gripped: false",
+                    "    mapping_mode: relative",
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+
+        arms = load_gello_yaml(yaml_path)
+        assert len(arms) == 1
+        cfg = arms[0]
+        assert cfg.joint_signs == (1.0, -1.0, 1.0)
+        assert cfg.direction_correction == (1.0, 1.0, -1.0)
+        assert cfg.effective_joint_signs == (1.0, -1.0, -1.0)
+        assert cfg.joint_offsets_rad == (0.0, 0.0, 0.0)
+        assert cfg.joint_sensitivity == (0.7, 0.8, 1.0)
+        assert cfg.max_relative_delta == (1.5, 1.5, 1.2)
+        assert cfg.default_gripped is False
+        assert cfg.mapping_mode == "relative"
+
+        # Roundtrip through save_gello_yaml -> load_gello_yaml preserves all fields
+        roundtrip_path = tmp_path / "roundtrip.yaml"
+        save_gello_yaml(roundtrip_path, arms)
+        reloaded = load_gello_yaml(roundtrip_path)
+        assert reloaded == arms
+
+        # GelloArmInput.from_yaml applies direction_correction and YAML default_gripped=False
+        bus = _StepMockBus()
+        adapter = GelloArmInput.from_yaml(
+            yaml_path,
+            bus_factory=lambda _c: bus,
+            poll_interval_s=0.001,
+        )
+        assert adapter.side_joint_sensitivity == {"left": (0.7, 0.8, 1.0)}
+        assert adapter.side_max_relative_delta == {"left": (1.5, 1.5, 1.2)}
+        assert adapter.arm_configs["left"].mapping_mode == "relative"
+
+        adapter.start()
+        try:
+            bus.push((0.1, 0.2, 0.3))
+            sample = _wait_for_samples(adapter, 1.0, ("left",))["left"]
+            assert sample.gripped is False
+            # effective_joint_signs = (1, -1, -1)
+            assert sample.positions == pytest.approx((0.1, -0.2, -0.3), abs=1e-12)
+        finally:
+            adapter.close()
+
+        # Explicit default_gripped=True overrides YAML default_gripped=False
+        bus2 = _StepMockBus()
+        adapter_override = GelloArmInput.from_yaml(
+            yaml_path,
+            bus_factory=lambda _c: bus2,
+            default_gripped=True,
+            poll_interval_s=0.001,
+        )
+        adapter_override.start()
+        try:
+            bus2.push((0.1, 0.2, 0.3))
+            sample2 = _wait_for_samples(adapter_override, 1.0, ("left",))["left"]
+            assert sample2.gripped is True
+        finally:
+            adapter_override.close()
+
+    def test_invalid_relative_gello_config_fields_rejected(self) -> None:
+        with pytest.raises(ValueError, match="direction_correction"):
+            GelloArmConfig(
+                side="left",
+                joint_ids=(1, 2),
+                joint_names=("j1", "j2"),
+                joint_signs=(1.0, 1.0),
+                joint_offsets_rad=(0.0, 0.0),
+                direction_correction=(1.0, 2.0),
+            )
+        with pytest.raises(ValueError, match="joint_sensitivity"):
+            GelloArmConfig(
+                side="left",
+                joint_ids=(1, 2),
+                joint_names=("j1", "j2"),
+                joint_signs=(1.0, 1.0),
+                joint_offsets_rad=(0.0, 0.0),
+                joint_sensitivity=(1.0, -0.5),
+            )
+        with pytest.raises(ValueError, match="max_relative_delta"):
+            GelloArmConfig(
+                side="left",
+                joint_ids=(1, 2),
+                joint_names=("j1", "j2"),
+                joint_signs=(1.0, 1.0),
+                joint_offsets_rad=(0.0, 0.0),
+                max_relative_delta=(1.0,),
+            )
+        with pytest.raises(ValueError, match="mapping_mode"):
+            GelloArmConfig(
+                side="left",
+                joint_ids=(1, 2),
+                joint_names=("j1", "j2"),
+                joint_signs=(1.0, 1.0),
+                joint_offsets_rad=(0.0, 0.0),
+                mapping_mode="invalid",  # type: ignore[arg-type]
+            )

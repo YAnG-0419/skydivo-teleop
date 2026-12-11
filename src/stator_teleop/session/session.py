@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 import time
 from typing import Any
@@ -78,6 +78,8 @@ class TeleopSession:
         self._hand_retargeters: dict[tuple[ArmSide, type], HandRetargeter] = {}
 
         self._arm_mappers: dict[ArmSide, IncrementalArmMapper | JointArmMapper] = {}
+        side_sens = getattr(arm_input, "side_joint_sensitivity", None)
+        side_max_delta = getattr(arm_input, "side_max_relative_delta", None)
         for side, arm_prof in profile.arms.items():
             if arm_prof.control_space == "joint":
                 dof = len(arm_prof.joint_names)
@@ -85,8 +87,39 @@ class TeleopSession:
                     raise ValueError(
                         f"Joint-space arm profile {arm_prof.group!r} must declare joint_names"
                     )
+                side_joint_cfg = config.joint_arm_mapping_overrides.get(
+                    side, config.joint_arm_mapping
+                )
+                if side not in config.joint_arm_mapping_overrides:
+                    sens = (
+                        side_joint_cfg.joint_sensitivity
+                        if side_joint_cfg.joint_sensitivity is not None
+                        else (
+                            side_sens.get(side)
+                            if isinstance(side_sens, Mapping)
+                            else None
+                        )
+                    )
+                    max_delta = (
+                        side_joint_cfg.max_relative_delta_rad
+                        if side_joint_cfg.max_relative_delta_rad is not None
+                        else (
+                            side_max_delta.get(side)
+                            if isinstance(side_max_delta, Mapping)
+                            else None
+                        )
+                    )
+                    if (
+                        sens is not side_joint_cfg.joint_sensitivity
+                        or max_delta is not side_joint_cfg.max_relative_delta_rad
+                    ):
+                        side_joint_cfg = replace(
+                            side_joint_cfg,
+                            joint_sensitivity=sens,
+                            max_relative_delta_rad=max_delta,
+                        )
                 self._arm_mappers[side] = JointArmMapper(
-                    config.joint_arm_mapping,
+                    side_joint_cfg,
                     dof=dof,
                     joint_limits=arm_prof.joint_limits,
                 )

@@ -5,7 +5,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from .types import AcquireMode, ArmSide
+from .types import AcquireMode, ArmSide, JointMappingMode
 
 
 @dataclass(frozen=True, slots=True)
@@ -32,6 +32,10 @@ class JointArmMappingConfig:
     one_euro: OneEuroConfig = field(
         default_factory=lambda: OneEuroConfig(min_cutoff=2.0, beta=0.3, d_cutoff=1.0)
     )
+    mode: JointMappingMode = "absolute"
+    joint_sensitivity: tuple[float, ...] | None = None
+    max_relative_delta_rad: tuple[float, ...] | None = None
+    max_target_velocity_rad_s: float = 0.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -61,6 +65,9 @@ class SessionConfig:
     recording: RecordingConfig = field(default_factory=RecordingConfig)
     joint_arm_mapping: JointArmMappingConfig = field(
         default_factory=JointArmMappingConfig
+    )
+    joint_arm_mapping_overrides: Mapping[ArmSide, JointArmMappingConfig] = field(
+        default_factory=dict
     )
     hand_retargeter: str = "auto"
     hand_retargeter_overrides: Mapping[ArmSide, str] = field(default_factory=dict)

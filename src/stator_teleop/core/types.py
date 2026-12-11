@@ -10,6 +10,7 @@ import numpy as np
 
 ArmSide = Literal["left", "right"]
 ArmControlSpace = Literal["cartesian", "joint"]
+JointMappingMode = Literal["absolute", "relative"]
 HandUnit = Literal["rad", "normalized"]
 ArmState = Literal["idle", "clutched", "aligning", "engaged", "paused"]
 SessionPhase = Literal["idle", "running", "paused", "stopped"]
