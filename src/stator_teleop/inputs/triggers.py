@@ -25,6 +25,14 @@ DEFAULT_KEYBOARD_KEY_MAP: dict[str, TriggerKind] = {
     "q": "stop",
 }
 
+COLLEAGUE_KEYBOARD_KEY_MAP: dict[str, TriggerKind] = {
+    **DEFAULT_KEYBOARD_KEY_MAP,
+    "1": "left_clutch_toggle",
+    "2": "right_clutch_toggle",
+    "h": "hand_clutch_toggle",
+    "r": "record_toggle",
+}
+
 DEFAULT_PEDAL_KEYCODE_MAP: dict[int, tuple[TriggerKind, TriggerKind | None]] = {
     30: ("clutch_hold", "clutch_release"),  # KEY_A
     57: ("clutch_hold", "clutch_release"),  # KEY_SPACE
@@ -33,6 +41,13 @@ DEFAULT_PEDAL_KEYCODE_MAP: dict[int, tuple[TriggerKind, TriggerKind | None]] = {
     46: ("episode_success", None),  # KEY_C
     32: ("episode_discard", None),  # KEY_D
     20: ("takeover", None),  # KEY_T
+}
+
+COLLEAGUE_PEDAL_KEYCODE_MAP: dict[int, tuple[TriggerKind, TriggerKind | None]] = {
+    30: ("left_clutch_toggle", None),  # KEY_A (press only)
+    16: ("right_clutch_toggle", None),  # KEY_Q (press only)
+    57: ("hand_clutch_toggle", None),  # KEY_SPACE (press only)
+    38: ("record_toggle", None),  # KEY_L (press only)
 }
 
 
@@ -251,49 +266,96 @@ class KeyboardTriggerSource:
         self._saved_termios = None
 
 
-def _discover_pedal_device(evdev_module: Any) -> str:
+def _discover_pedal_devices(evdev_module: Any) -> list[str]:
     keywords = ("pedal", "foot", "pcsensor", "footswitch")
+    found: list[str] = []
     for path in evdev_module.list_devices():
         dev = evdev_module.InputDevice(path)
         try:
             dev_name = str(getattr(dev, "name", "")).lower()
             if any(word in dev_name for word in keywords):
-                return str(path)
+                found.append(str(path))
         finally:
             close_fn = getattr(dev, "close", None)
             if callable(close_fn):
                 close_fn()
-    raise RuntimeError(
-        "No USB foot pedal evdev device found; pass device_path explicitly."
-    )
+    if not found:
+        raise RuntimeError(
+            "No USB foot pedal evdev device found; pass device_path or device_paths explicitly."
+        )
+    return found
 
 
 class UsbPedalTriggerSource:
-    """Read-only Linux evdev USB foot pedal trigger source."""
+    """Read-only Linux evdev USB foot pedal trigger source (single or multi-device)."""
 
     def __init__(
         self,
         device_path: str | None = None,
         keycode_map: Mapping[int, tuple[TriggerKind, TriggerKind | None]] | None = None,
         device_factory: Callable[[str], Any] | None = None,
+        *,
+        device_paths: Sequence[str] | None = None,
     ) -> None:
+        if device_path is not None and device_paths is not None:
+            raise ValueError("Specify at most one of device_path or device_paths")
+
+        normalized_paths: tuple[str, ...] | None = None
+        if device_paths is not None:
+            if isinstance(device_paths, str | bytes):
+                raise ValueError("device_paths must be a sequence of path strings")
+            cleaned: list[str] = []
+            for idx, p in enumerate(device_paths):
+                if not isinstance(p, str) or not p.strip():
+                    raise ValueError(
+                        f"device_paths[{idx}] must be a non-empty string, got {p!r}"
+                    )
+                cleaned.append(p)
+            if not cleaned:
+                raise ValueError("device_paths must be non-empty when provided")
+            normalized_paths = tuple(cleaned)
+
         self._device_path = device_path
+        self._device_paths: tuple[str, ...] | None = normalized_paths
         self._keycode_map: dict[int, tuple[TriggerKind, TriggerKind | None]] = dict(
             DEFAULT_PEDAL_KEYCODE_MAP if keycode_map is None else keycode_map
         )
         self._device_factory = device_factory
-        self._device: Any | None = None
+        self._devices: list[Any] = []
 
     @property
     def name(self) -> str:
         return "usb_pedal"
 
+    @property
+    def device_paths(self) -> tuple[str, ...]:
+        if self._device_paths is not None:
+            return self._device_paths
+        if self._device_path is not None:
+            return (self._device_path,)
+        return ()
+
     def start(self) -> None:
-        if self._device is not None:
+        if self._devices:
             return
 
         if self._device_factory is not None:
-            self._device = self._device_factory(self._device_path or "")
+            paths = (
+                list(self._device_paths)
+                if self._device_paths is not None
+                else [self._device_path or ""]
+            )
+            opened: list[Any] = []
+            try:
+                for path in paths:
+                    opened.append(self._device_factory(path))
+            except Exception:
+                for dev in opened:
+                    close_fn = getattr(dev, "close", None)
+                    if callable(close_fn):
+                        close_fn()
+                raise
+            self._devices = opened
             return
 
         if sys.platform != "linux":
@@ -310,41 +372,65 @@ class UsbPedalTriggerSource:
                 "device_factory is provided. Install with: uv sync --extra pedal"
             ) from exc
 
-        path = (
-            self._device_path
-            if self._device_path is not None
-            else _discover_pedal_device(evdev)
-        )
-        device = evdev.InputDevice(path)
-        fd = getattr(device, "fd", None)
-        if isinstance(fd, int) and fd >= 0:
-            os.set_blocking(fd, False)
-        self._device = device
+        if self._device_paths is not None:
+            paths = list(self._device_paths)
+        elif self._device_path is not None:
+            paths = [self._device_path]
+        else:
+            paths = _discover_pedal_devices(evdev)
+
+        opened = []
+        try:
+            for path in paths:
+                device = evdev.InputDevice(path)
+                fd = getattr(device, "fd", None)
+                if isinstance(fd, int) and fd >= 0:
+                    os.set_blocking(fd, False)
+                opened.append(device)
+        except Exception:
+            for dev in opened:
+                close_fn = getattr(dev, "close", None)
+                if callable(close_fn):
+                    close_fn()
+            raise
+        self._devices = opened
 
     def _read_raw_events(self) -> list[Any]:
-        device = self._device
-        if device is None:
+        if not self._devices:
             return []
 
-        fd = getattr(device, "fd", None)
-        if isinstance(fd, int) and fd >= 0:
-            ready, _, _ = select.select([fd], [], [], 0.0)
-            if not ready:
-                return []
+        fd_devices: dict[int, Any] = {}
+        non_fd_devices: list[Any] = []
+        for device in self._devices:
+            fd = getattr(device, "fd", None)
+            if isinstance(fd, int) and fd >= 0:
+                fd_devices[fd] = device
+            else:
+                non_fd_devices.append(device)
 
-        try:
-            raw = device.read()
-        except BlockingIOError:
-            return []
-        except OSError as exc:
-            if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
-                return []
-            raise
+        to_read: list[Any] = []
+        if fd_devices:
+            ready_fds, _, _ = select.select(list(fd_devices), [], [], 0.0)
+            for fd in ready_fds:
+                to_read.append(fd_devices[fd])
+        to_read.extend(non_fd_devices)
 
-        return [] if raw is None else list(raw)
+        events: list[Any] = []
+        for device in to_read:
+            try:
+                raw = device.read()
+            except BlockingIOError:
+                continue
+            except OSError as exc:
+                if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+                    continue
+                raise
+            if raw is not None:
+                events.extend(raw)
+        return events
 
     def poll(self, now_s: float) -> list[TriggerEvent]:
-        if not math.isfinite(now_s) or self._device is None:
+        if not math.isfinite(now_s) or not self._devices:
             return []
 
         now_f = float(now_s)
@@ -381,8 +467,9 @@ class UsbPedalTriggerSource:
         return events
 
     def close(self) -> None:
-        if self._device is not None:
-            close_fn = getattr(self._device, "close", None)
+        devices = self._devices
+        self._devices = []
+        for device in devices:
+            close_fn = getattr(device, "close", None)
             if callable(close_fn):
                 close_fn()
-            self._device = None

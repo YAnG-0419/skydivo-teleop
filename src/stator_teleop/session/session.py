@@ -128,12 +128,15 @@ class TeleopSession:
                     config.arm_mapping,
                     arm_prof.base_frame,
                 )
-        self.grip_released: dict[ArmSide, bool] = {side: True for side in profile.arms}
+        self.grip_released: dict[ArmSide, bool] = {
+            side: not config.start_clutched for side in profile.arms
+        }
         self._clutch_override: dict[ArmSide, bool] = {
             side: False for side in profile.arms
         }
         self._global_pedal_clutched: bool = False
-        self._hand_only_disengaged: bool = False
+        self._hands_clutched: bool = bool(config.start_clutched)
+        self._hand_only_disengaged: bool = bool(config.start_clutched)
 
         self.phase: SessionPhase = "idle"
         self.recording_active: bool = False
@@ -162,6 +165,10 @@ class TeleopSession:
     @property
     def arm_states(self) -> dict[ArmSide, ArmState]:
         return {side: mapper.state for side, mapper in self._arm_mappers.items()}
+
+    @property
+    def hands_clutched(self) -> bool:
+        return self._hands_clutched
 
     def _active_arm_groups(self) -> tuple[str, ...]:
         if self._arm_input is None:
@@ -270,7 +277,9 @@ class TeleopSession:
         """Process a single TriggerEvent. Returns False if the session stopped."""
         kind = event.kind
 
-        if kind == "episode_start":
+        if kind == "episode_start" or (
+            kind == "record_toggle" and not self.recording_active
+        ):
             if not self.recording_active:
                 payload = event.payload
                 run_id = payload.get("run_id")
@@ -306,6 +315,54 @@ class TeleopSession:
                 self._release_clutch(event)
             else:
                 self._engage_clutch(event)
+        elif kind in ("left_clutch_toggle", "right_clutch_toggle"):
+            side: ArmSide = "left" if kind == "left_clutch_toggle" else "right"
+            side_event = TriggerEvent(
+                kind="clutch_toggle",
+                stamp_s=event.stamp_s,
+                side=side,
+                source=event.source,
+                payload=event.payload,
+            )
+            sides = self._target_sides(side)
+            if sides:
+                engaged = any(
+                    self._clutch_override[s]
+                    or self._arm_mappers[s].state in ("aligning", "engaged")
+                    for s in sides
+                )
+                if engaged:
+                    self._release_clutch(side_event)
+                else:
+                    self._engage_clutch(side_event)
+        elif kind == "hand_clutch_toggle":
+            if self._hands_clutched:
+                self._hands_clutched = False
+                self._hand_only_disengaged = False
+                if self.recording_active:
+                    self.sink.mark_recording(
+                        "hand_clutch_engage",
+                        {"source": event.source, "side": event.side},
+                    )
+            else:
+                self._hands_clutched = True
+                self._hand_only_disengaged = True
+                hand_groups = self._active_hand_groups()
+                if hand_groups:
+                    self.sink.stop("controlled_stop", groups=hand_groups)
+                self._reset_hand_retargeters()
+                if self.recording_active:
+                    self.sink.mark_recording(
+                        "hand_clutch_release",
+                        {"source": event.source, "side": event.side},
+                    )
+        elif kind == "record_toggle":
+            if self.recording_active:
+                reason = event.payload.get("outcome_reason")
+                self.stop_episode(
+                    outcome="success",
+                    outcome_reason=str(reason) if reason is not None else None,
+                )
         elif kind == "takeover":
             epoch = self.sink.acquire_lease(
                 mode="takeover",
@@ -566,25 +623,26 @@ class TeleopSession:
                 for sample in hand_samples.values():
                     self.sidecar.write_hand(sample)
 
-            any_arm_engaged = any(
-                m.state == "engaged" for m in self._arm_mappers.values()
-            )
-            for side, sample in hand_samples.items():
-                hand_prof = self.profile.hands.get(side)
-                if hand_prof is None:
-                    continue
-                if self._arm_input is None:
-                    side_active = not self._hand_only_disengaged
-                elif side in self._arm_mappers:
-                    side_active = self._arm_mappers[side].state == "engaged"
-                else:
-                    side_active = any_arm_engaged
-                if not side_active:
-                    continue
-                retargeter = self._get_hand_retargeter(side, sample, hand_prof)
-                positions = retargeter.retarget(sample, hand_prof)
-                if positions is not None:
-                    hand_targets[hand_prof.group] = positions
+            if not self._hands_clutched:
+                any_arm_engaged = any(
+                    m.state == "engaged" for m in self._arm_mappers.values()
+                )
+                for side, sample in hand_samples.items():
+                    hand_prof = self.profile.hands.get(side)
+                    if hand_prof is None:
+                        continue
+                    if self._arm_input is None:
+                        side_active = not self._hand_only_disengaged
+                    elif side in self._arm_mappers:
+                        side_active = self._arm_mappers[side].state == "engaged"
+                    else:
+                        side_active = any_arm_engaged
+                    if not side_active:
+                        continue
+                    retargeter = self._get_hand_retargeter(side, sample, hand_prof)
+                    positions = retargeter.retarget(sample, hand_prof)
+                    if positions is not None:
+                        hand_targets[hand_prof.group] = positions
 
         cmd = TeleopCommand(
             arm_poses=arm_targets,

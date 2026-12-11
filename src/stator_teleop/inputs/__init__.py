@@ -41,6 +41,8 @@ from .synthetic import (
     SyntheticSkeletonHandInput,
 )
 from .triggers import (
+    COLLEAGUE_KEYBOARD_KEY_MAP,
+    COLLEAGUE_PEDAL_KEYCODE_MAP,
     DEFAULT_KEYBOARD_KEY_MAP,
     DEFAULT_PEDAL_KEYCODE_MAP,
     KeyboardTriggerSource,
@@ -52,6 +54,8 @@ __all__ = [
     "ArmInputAdapter",
     "AvatarExoHandInput",
     "BackgroundPoller",
+    "COLLEAGUE_KEYBOARD_KEY_MAP",
+    "COLLEAGUE_PEDAL_KEYCODE_MAP",
     "DEFAULT_KEYBOARD_KEY_MAP",
     "DEFAULT_PEDAL_KEYCODE_MAP",
     "DynamixelBus",

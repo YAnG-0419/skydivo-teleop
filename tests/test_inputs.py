@@ -16,6 +16,8 @@ import pytest
 
 from stator_teleop.core import SHARPA_UNPREFIXED_JOINTS
 from stator_teleop.inputs import (
+    COLLEAGUE_KEYBOARD_KEY_MAP,
+    COLLEAGUE_PEDAL_KEYCODE_MAP,
     DEFAULT_KEYBOARD_KEY_MAP,
     DEFAULT_PEDAL_KEYCODE_MAP,
     ArmInputAdapter,
@@ -638,6 +640,153 @@ class TestUsbPedalTriggerSource:
         assert DEFAULT_PEDAL_KEYCODE_MAP[30] == ("clutch_hold", "clutch_release")
         assert DEFAULT_PEDAL_KEYCODE_MAP[57] == ("clutch_hold", "clutch_release")
         assert DEFAULT_PEDAL_KEYCODE_MAP[272] == ("clutch_hold", "clutch_release")
+
+    def test_multi_device_colleague_pedal_map_press_only_and_select(self) -> None:
+        assert COLLEAGUE_PEDAL_KEYCODE_MAP == {
+            30: ("left_clutch_toggle", None),
+            16: ("right_clutch_toggle", None),
+            57: ("hand_clutch_toggle", None),
+            38: ("record_toggle", None),
+        }
+        assert COLLEAGUE_KEYBOARD_KEY_MAP["q"] == "stop"
+        assert COLLEAGUE_KEYBOARD_KEY_MAP["1"] == "left_clutch_toggle"
+        assert COLLEAGUE_KEYBOARD_KEY_MAP["2"] == "right_clutch_toggle"
+        assert COLLEAGUE_KEYBOARD_KEY_MAP["h"] == "hand_clutch_toggle"
+        assert COLLEAGUE_KEYBOARD_KEY_MAP["r"] == "record_toggle"
+
+        dev_a = _FakeEvdevDevice(
+            [
+                [
+                    _FakeInputEvent(type=1, code=30, value=1),  # KEY_A press
+                    _FakeInputEvent(type=1, code=30, value=2),  # repeat ignored
+                    _FakeInputEvent(type=1, code=30, value=0),  # release ignored
+                    _FakeInputEvent(type=1, code=16, value=1),  # KEY_Q press
+                    _FakeInputEvent(type=1, code=16, value=0),  # release ignored
+                ],
+                BlockingIOError(errno.EAGAIN, "empty"),
+            ]
+        )
+        dev_b = _FakeEvdevDevice(
+            [
+                [
+                    _FakeInputEvent(type=1, code=57, value=1),  # KEY_SPACE press
+                    _FakeInputEvent(type=1, code=57, value=0),  # release ignored
+                    _FakeInputEvent(type=1, code=38, value=1),  # KEY_L press
+                    _FakeInputEvent(type=1, code=38, value=2),  # repeat ignored
+                    _FakeInputEvent(type=1, code=38, value=0),  # release ignored
+                ],
+                BlockingIOError(errno.EAGAIN, "empty"),
+            ]
+        )
+        by_path = {
+            "/dev/input/by-path/pedal-1": dev_a,
+            "/dev/input/by-path/pedal-2": dev_b,
+        }
+        opened: list[str] = []
+
+        def factory(path: str) -> _FakeEvdevDevice:
+            opened.append(path)
+            return by_path[path]
+
+        src = UsbPedalTriggerSource(
+            device_paths=("/dev/input/by-path/pedal-1", "/dev/input/by-path/pedal-2"),
+            keycode_map=COLLEAGUE_PEDAL_KEYCODE_MAP,
+            device_factory=factory,
+        )
+        src.start()
+        assert opened == [
+            "/dev/input/by-path/pedal-1",
+            "/dev/input/by-path/pedal-2",
+        ]
+
+        ev1 = src.poll(5.0)
+        assert [e.kind for e in ev1] == [
+            "left_clutch_toggle",
+            "right_clutch_toggle",
+            "hand_clutch_toggle",
+            "record_toggle",
+        ]
+        assert all(e.payload["value"] == 1 for e in ev1)
+        assert src.poll(5.1) == []
+
+        src.close()
+        assert dev_a.closed is True
+        assert dev_b.closed is True
+        assert src.poll(5.2) == []
+
+    def test_multi_device_fd_select_and_validation_errors(self) -> None:
+        r1, w1 = os.pipe()
+        r2, w2 = os.pipe()
+        os.set_blocking(r1, False)
+        os.set_blocking(r2, False)
+
+        class _PipeEvdevDevice:
+            def __init__(self, r_fd: int, ev: _FakeInputEvent) -> None:
+                self.fd = r_fd
+                self._ev = ev
+                self.closed = False
+
+            def read(self) -> list[_FakeInputEvent]:
+                data = os.read(self.fd, 16)
+                if not data:
+                    return []
+                return [self._ev]
+
+            def close(self) -> None:
+                self.closed = True
+
+        d1 = _PipeEvdevDevice(r1, _FakeInputEvent(type=1, code=30, value=1))
+        d2 = _PipeEvdevDevice(r2, _FakeInputEvent(type=1, code=57, value=1))
+        devs = {"p1": d1, "p2": d2}
+        src = UsbPedalTriggerSource(
+            device_paths=("p1", "p2"),
+            keycode_map=COLLEAGUE_PEDAL_KEYCODE_MAP,
+            device_factory=lambda p: devs[p],
+        )
+        try:
+            src.start()
+            # Nothing written to pipes -> non-blocking select returns empty immediately
+            assert src.poll(1.0) == []
+
+            # Write to pipe 2 only -> only d2 emits
+            os.write(w2, b"x")
+            ev_b = src.poll(1.1)
+            assert [e.kind for e in ev_b] == ["hand_clutch_toggle"]
+
+            # Write to both pipes -> both emit in one poll
+            os.write(w1, b"x")
+            os.write(w2, b"y")
+            ev_both = src.poll(1.2)
+            assert {e.kind for e in ev_both} == {
+                "left_clutch_toggle",
+                "hand_clutch_toggle",
+            }
+            src.close()
+            assert d1.closed and d2.closed
+        finally:
+            for fd in (r1, w1, r2, w2):
+                os.close(fd)
+
+        with pytest.raises(ValueError, match="at most one"):
+            UsbPedalTriggerSource(device_path="/dev/a", device_paths=("/dev/b",))
+        with pytest.raises(ValueError, match="non-empty"):
+            UsbPedalTriggerSource(device_paths=())
+
+        # Partial failure during start closes already-opened devices
+        opened_first = _FakeEvdevDevice([])
+
+        def failing_factory(path: str) -> _FakeEvdevDevice:
+            if path == "ok":
+                return opened_first
+            raise OSError("cannot open second pedal")
+
+        bad_src = UsbPedalTriggerSource(
+            device_paths=("ok", "boom"),
+            device_factory=failing_factory,
+        )
+        with pytest.raises(OSError, match="cannot open second pedal"):
+            bad_src.start()
+        assert opened_first.closed is True
 
 
 def test_inputs_exports_and_readonly_surface() -> None:

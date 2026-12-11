@@ -10,15 +10,20 @@ import pytest
 
 from stator_teleop.cli import main as cli_main
 from stator_teleop.core import (
+    FRANKA_WUJI_PROFILE,
     SHARPA_UNPREFIXED_JOINTS,
     TIANJI_SHARPA_PROFILE,
+    WUJI_UNPREFIXED_JOINTS,
     AcquireMode,
     ArmControlSpace,
     ArmInputSample,
+    ArmJointSample,
     ArmMappingConfig,
     ArmSide,
     EpisodeOutcome,
     HandInputSample,
+    JointArmMappingConfig,
+    OneEuroConfig,
     Pose,
     RecordingConfig,
     RobotStateSnapshot,
@@ -845,3 +850,251 @@ def test_cli_list_profiles_and_check_station_and_run_smoke(
     assert stats_out["episodes_started"] == 1
     assert run_sink.acquire_calls[0]["mode"] == "takeover"
     assert run_sink.closed
+
+
+def test_start_clutched_per_arm_clutch_hand_hold_and_record_toggle(
+    tmp_path: Path,
+) -> None:
+    class _JointFakeSink(FakeControlSink):
+        def __init__(self, arm_joints: dict[str, tuple[float, ...]]) -> None:
+            super().__init__()
+            self.arm_joints = dict(arm_joints)
+
+        def observe(
+            self, arm_groups: Sequence[str], hand_groups: Sequence[str]
+        ) -> RobotStateSnapshot:
+            self.observe_calls.append((tuple(arm_groups), tuple(hand_groups)))
+            return RobotStateSnapshot(
+                arm_poses={},
+                arm_joints={
+                    g: self.arm_joints[g] for g in arm_groups if g in self.arm_joints
+                },
+                hand_positions={},
+                stamp_s=0.0,
+            )
+
+    class _MutableJointArmInput:
+        name = "test_gello"
+
+        def __init__(self) -> None:
+            self.left_q: tuple[float, ...] = (1.0, 0.0, 0.0, -1.5, 0.0, 1.5, 0.0)
+            self.right_q: tuple[float, ...] = (-1.0, 0.0, 0.0, -1.5, 0.0, 1.5, 0.0)
+            self.gripped = False
+
+        def start(self) -> None:
+            pass
+
+        def poll(self, now_s: float) -> dict[ArmSide, ArmJointSample]:
+            return {
+                "left": ArmJointSample("left", self.left_q, self.gripped, now_s),
+                "right": ArmJointSample("right", self.right_q, self.gripped, now_s),
+            }
+
+        def close(self) -> None:
+            pass
+
+    class _StaticWujiHandInput:
+        name = "test_wuji_hand"
+
+        def start(self) -> None:
+            pass
+
+        def poll(self, now_s: float) -> dict[ArmSide, HandInputSample]:
+            return {
+                "left": HandInputSample(
+                    "left",
+                    tuple(f"l_{j}" for j in WUJI_UNPREFIXED_JOINTS),
+                    (0.2,) * 20,
+                    now_s,
+                ),
+                "right": HandInputSample(
+                    "right",
+                    tuple(f"r_{j}" for j in WUJI_UNPREFIXED_JOINTS),
+                    (0.3,) * 20,
+                    now_s,
+                ),
+            }
+
+        def close(self) -> None:
+            pass
+
+    class _CountingRetargeter:
+        name = "counting_retargeter"
+
+        def __init__(self) -> None:
+            self.reset_count = 0
+
+        def reset(self) -> None:
+            self.reset_count += 1
+
+        def retarget(self, sample: Any, hand_prof: Any) -> tuple[float, ...] | None:
+            return tuple(sample.positions)
+
+    class _QueueTrigger:
+        name = "usb_pedal"
+
+        def __init__(self) -> None:
+            self.pending: list[TriggerEvent] = []
+
+        def start(self) -> None:
+            pass
+
+        def poll(self, _now_s: float) -> list[TriggerEvent]:
+            out = list(self.pending)
+            self.pending.clear()
+            return out
+
+        def close(self) -> None:
+            pass
+
+    left_robot_q = (0.0, -0.5, 0.0, -2.0, 0.0, 1.5, 0.0)
+    right_robot_q = (0.2, -0.4, 0.1, -1.8, 0.0, 1.4, 0.1)
+    sink = _JointFakeSink({"left_arm": left_robot_q, "right_arm": right_robot_q})
+    arm_in = _MutableJointArmInput()
+    hand_in = _StaticWujiHandInput()
+    left_ret = _CountingRetargeter()
+    right_ret = _CountingRetargeter()
+    trig = _QueueTrigger()
+    sidecar_dir = tmp_path / "sidecars"
+
+    cfg = SessionConfig(
+        start_clutched=True,
+        require_grip=True,
+        joint_arm_mapping=JointArmMappingConfig(
+            mode="relative",
+            one_euro=OneEuroConfig(min_cutoff=0.0),
+        ),
+        recording=RecordingConfig(enabled=False, sidecar_dir=sidecar_dir),
+    )
+    session = TeleopSession(
+        FRANKA_WUJI_PROFILE,
+        cfg,
+        sink,
+        arm_input=arm_in,
+        hand_input=hand_in,
+        triggers=(trig,),
+        hand_retargeters={"left": left_ret, "right": right_ret},
+    )
+    session.start()
+
+    # Initial state: arms clutched and hands held -> zero commands even if gripped=True
+    arm_in.gripped = True
+    assert session.hands_clutched is True
+    assert session.arm_states == {"left": "clutched", "right": "clutched"}
+    assert session.step(1.0) is None
+    assert sink.sent_commands == []
+
+    # Toggle recording ON via record_toggle
+    trig.pending.append(
+        TriggerEvent(kind="record_toggle", stamp_s=1.05, source="usb_pedal")
+    )
+    assert session.step(1.05) is None
+    assert session.recording_active is True
+    assert session.stats.episodes_started == 1
+
+    # Engage ONLY left arm via left_clutch_toggle; hands remain held!
+    trig.pending.append(
+        TriggerEvent(kind="left_clutch_toggle", stamp_s=1.10, source="usb_pedal")
+    )
+    cmd_l0 = session.step(1.10)
+    assert cmd_l0 is not None
+    assert session.arm_states == {"left": "engaged", "right": "clutched"}
+    assert list(cmd_l0.arm_joints) == ["left_arm"]
+    assert cmd_l0.arm_joints["left_arm"] == pytest.approx(left_robot_q, abs=1e-12)
+    assert cmd_l0.hand_joints == {}
+
+    # Un-clutch hands -> left hand starts streaming (right arm still clutched so right hand stays quiet)
+    trig.pending.append(
+        TriggerEvent(kind="hand_clutch_toggle", stamp_s=1.15, source="usb_pedal")
+    )
+    cmd_h_on = session.step(1.15)
+    assert session.hands_clutched is False
+    assert cmd_h_on is not None
+    assert list(cmd_h_on.arm_joints) == ["left_arm"]
+    assert list(cmd_h_on.hand_joints) == ["left_hand"]
+
+    # Engage right arm -> both arms and hands stream
+    trig.pending.append(
+        TriggerEvent(kind="right_clutch_toggle", stamp_s=1.20, source="usb_pedal")
+    )
+    cmd_both = session.step(1.20)
+    assert cmd_both is not None
+    assert session.arm_states == {"left": "engaged", "right": "engaged"}
+    assert set(cmd_both.arm_joints) == {"left_arm", "right_arm"}
+    assert set(cmd_both.hand_joints) == {"left_hand", "right_hand"}
+    assert cmd_both.arm_joints["right_arm"] == pytest.approx(right_robot_q, abs=1e-12)
+
+    # Release ONLY left arm via left_clutch_toggle -> only left stops & resets; right continues
+    prev_stops = len(sink.stop_calls)
+    prev_left_resets = left_ret.reset_count
+    prev_right_resets = right_ret.reset_count
+    trig.pending.append(
+        TriggerEvent(kind="left_clutch_toggle", stamp_s=1.25, source="usb_pedal")
+    )
+    cmd_right_only = session.step(1.25)
+    assert cmd_right_only is not None
+    assert session.arm_states == {"left": "clutched", "right": "engaged"}
+    assert list(cmd_right_only.arm_joints) == ["right_arm"]
+    assert list(cmd_right_only.hand_joints) == ["right_hand"]
+    assert len(sink.stop_calls) == prev_stops + 1
+    assert sink.stop_calls[-1]["groups"] == ("left_arm", "left_hand")
+    assert left_ret.reset_count == prev_left_resets + 1
+    assert right_ret.reset_count == prev_right_resets
+
+    # Reposition left GELLO far away while clutched, then re-engage -> re-anchors at new robot pose with zero jump
+    arm_in.left_q = (3.5, 1.2, -2.0, 0.5, 0.8, -0.4, 1.1)
+    new_left_robot_q = (0.3, -0.2, 0.1, -1.9, 0.0, 1.6, 0.2)
+    sink.arm_joints["left_arm"] = new_left_robot_q
+    trig.pending.append(
+        TriggerEvent(kind="left_clutch_toggle", stamp_s=1.30, source="usb_pedal")
+    )
+    cmd_reanchor = session.step(1.30)
+    assert cmd_reanchor is not None
+    assert session.arm_states["left"] == "engaged"
+    assert cmd_reanchor.arm_joints["left_arm"] == pytest.approx(
+        new_left_robot_q, abs=1e-12
+    )
+
+    # Toggle hands clutched while BOTH arms stay engaged -> stops ONLY hand groups & resets retargeters
+    prev_stops = len(sink.stop_calls)
+    prev_left_resets = left_ret.reset_count
+    prev_right_resets = right_ret.reset_count
+    trig.pending.append(
+        TriggerEvent(kind="hand_clutch_toggle", stamp_s=1.35, source="usb_pedal")
+    )
+    cmd_hands_held = session.step(1.35)
+    assert session.hands_clutched is True
+    assert cmd_hands_held is not None
+    assert set(cmd_hands_held.arm_joints) == {"left_arm", "right_arm"}
+    assert cmd_hands_held.hand_joints == {}
+    assert len(sink.stop_calls) == prev_stops + 1
+    assert set(sink.stop_calls[-1]["groups"]) == {"left_hand", "right_hand"}
+    assert left_ret.reset_count == prev_left_resets + 1
+    assert right_ret.reset_count == prev_right_resets + 1
+
+    # Toggle hands back ON -> both hands resume
+    trig.pending.append(
+        TriggerEvent(kind="hand_clutch_toggle", stamp_s=1.40, source="usb_pedal")
+    )
+    cmd_hands_resumed = session.step(1.40)
+    assert session.hands_clutched is False
+    assert cmd_hands_resumed is not None
+    assert set(cmd_hands_resumed.hand_joints) == {"left_hand", "right_hand"}
+
+    # Toggle recording OFF via record_toggle -> episode completes with success
+    trig.pending.append(
+        TriggerEvent(kind="record_toggle", stamp_s=1.45, source="usb_pedal")
+    )
+    session.step(1.45)
+    assert session.recording_active is False
+    assert session.stats.episodes_completed == 1
+    assert sink.recording_stops[-1]["outcome"] == "success"
+
+    # Verify recording marks captured clutch_engage/clutch_release/hand_clutch_*
+    mark_names = [m["kind"] for m in sink.recording_marks]
+    assert "clutch_engage" in mark_names
+    assert "clutch_release" in mark_names
+    assert "hand_clutch_engage" in mark_names
+    assert "hand_clutch_release" in mark_names
+
+    session.close()

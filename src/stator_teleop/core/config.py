@@ -61,6 +61,7 @@ class SessionConfig:
     max_angular_step_rad: float | None = 0.25
     max_joint_step_rad: float | None = 0.25
     require_grip: bool = True
+    start_clutched: bool = False
     arm_mapping: ArmMappingConfig = field(default_factory=ArmMappingConfig)
     recording: RecordingConfig = field(default_factory=RecordingConfig)
     joint_arm_mapping: JointArmMappingConfig = field(
