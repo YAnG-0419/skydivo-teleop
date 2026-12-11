@@ -76,7 +76,7 @@ def _build_arm_input(
     if is_gello:
         if gello_config is not None:
             kwargs["config_path"] = gello_config
-        if kind == "gello-franka" and profile is not None:
+        if kind in ("gello-franka", "gello-ur") and profile is not None:
             kwargs["profile"] = profile
         if start_clutched:
             kwargs["default_gripped"] = False

@@ -168,17 +168,26 @@ def _default_gello_franka(**kwargs: Any) -> GelloArmInput:
 
 def _default_gello_ur(**kwargs: Any) -> GelloArmInput:
     config_path = kwargs.pop("config_path", None)
+    raw_profile = kwargs.pop("profile", None)
+    raw_sides = kwargs.pop("sides", None)
+    left_port = kwargs.pop("left_port", None)
+    right_port = kwargs.pop("right_port", None)
     if config_path is not None:
         return GelloArmInput.from_yaml(config_path, **kwargs)
-    left_port = str(kwargs.pop("left_port", "/dev/ttyUSB0"))
-    right_port = str(kwargs.pop("right_port", "/dev/ttyUSB1"))
-    return GelloArmInput(
-        (
-            ur6_gello_config("left", port=left_port),
-            ur6_gello_config("right", port=right_port),
-        ),
-        **kwargs,
-    )
+
+    _, sides = _resolve_profile_and_sides(raw_profile, raw_sides)
+    is_single = len(sides) == 1
+    arms = []
+    for side in sides:
+        if side == "left":
+            port = "/dev/ttyUSB0" if left_port is None else str(left_port)
+        elif side == "right":
+            default_port = "/dev/ttyUSB0" if is_single else "/dev/ttyUSB1"
+            port = default_port if right_port is None else str(right_port)
+        else:
+            port = "/dev/ttyUSB0"
+        arms.append(ur6_gello_config(side, port=port))
+    return GelloArmInput(tuple(arms), **kwargs)
 
 
 def _default_synthetic_joint(**kwargs: Any) -> SyntheticJointArmInput:

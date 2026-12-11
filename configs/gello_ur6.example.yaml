@@ -27,12 +27,12 @@ arms:
       - -1.5707963267948966
       - 0.0
     joint_names:
-      - ur_joint1
-      - ur_joint2
-      - ur_joint3
-      - ur_joint4
-      - ur_joint5
-      - ur_joint6
+      - left_shoulder_pan_joint
+      - left_shoulder_lift_joint
+      - left_elbow_joint
+      - left_wrist_1_joint
+      - left_wrist_2_joint
+      - left_wrist_3_joint
     stale_timeout_s: 0.25
     max_joint_jump_rad: 0.35
     disable_torque_on_start: true
@@ -62,12 +62,12 @@ arms:
       - -1.5707963267948966
       - 0.0
     joint_names:
-      - ur_joint1
-      - ur_joint2
-      - ur_joint3
-      - ur_joint4
-      - ur_joint5
-      - ur_joint6
+      - right_shoulder_pan_joint
+      - right_shoulder_lift_joint
+      - right_elbow_joint
+      - right_wrist_1_joint
+      - right_wrist_2_joint
+      - right_wrist_3_joint
     stale_timeout_s: 0.25
     max_joint_jump_rad: 0.35
     disable_torque_on_start: true

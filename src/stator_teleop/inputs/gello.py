@@ -12,21 +12,19 @@ from typing import Any, Protocol
 
 import yaml
 
-from stator_teleop.core import ArmJointSample, ArmSide, InputHealth, JointMappingMode
+from stator_teleop.core import (
+    UR6_UNPREFIXED_JOINTS,
+    ArmJointSample,
+    ArmSide,
+    InputHealth,
+    JointMappingMode,
+)
 from stator_teleop.inputs.background import BackgroundPoller
 
 logger = logging.getLogger(__name__)
 
 _VALID_SIDES: tuple[ArmSide, ...] = ("left", "right")
 _UR6_JOINT_IDS: tuple[int, ...] = (1, 2, 3, 4, 5, 6)
-_UR6_JOINT_NAMES: tuple[str, ...] = (
-    "ur_joint1",
-    "ur_joint2",
-    "ur_joint3",
-    "ur_joint4",
-    "ur_joint5",
-    "ur_joint6",
-)
 _UR6_DEFAULT_SIGNS: tuple[float, ...] = (1.0, 1.0, -1.0, 1.0, 1.0, 1.0)
 UR6_START_JOINTS_DEFAULT: tuple[float, ...] = (
     0.0,
@@ -77,6 +75,7 @@ DEFAULT_BAUDRATE: int = 57600
 DEFAULT_STALE_TIMEOUT_S: float = 0.25
 DEFAULT_MAX_JOINT_JUMP_RAD: float = 0.35
 DEFAULT_POLL_INTERVAL_S: float = 0.0002
+DEFAULT_SERIAL_TIMEOUT_S: float = 0.01
 
 _ALLOWED_ARM_YAML_KEYS: frozenset[str] = frozenset(
     {
@@ -451,7 +450,7 @@ def ur6_gello_config(
     return GelloArmConfig(
         side=side,
         joint_ids=_UR6_JOINT_IDS,
-        joint_names=_UR6_JOINT_NAMES,
+        joint_names=tuple(f"{side}_{j}" for j in UR6_UNPREFIXED_JOINTS),
         joint_signs=signs,
         joint_offsets_rad=offsets,
         port=port,
@@ -820,6 +819,38 @@ def load_gello_yaml(path: Path | str) -> tuple[GelloArmConfig, ...]:
     return tuple(configs)
 
 
+def _configure_serial_timeout(port_handler: Any, serial_timeout_s: float) -> None:
+    ser = getattr(port_handler, "ser", None)
+    if ser is not None:
+        ser.timeout = serial_timeout_s
+
+
+def _open_dynamixel_port(
+    dxl_module: Any,
+    port: str,
+    baudrate: int,
+    *,
+    serial_timeout_s: float = DEFAULT_SERIAL_TIMEOUT_S,
+) -> Any:
+    timeout = _validate_real_float(serial_timeout_s, "serial_timeout_s")
+    if timeout < 0.0:
+        raise ValueError("serial_timeout_s must be finite and >= 0.0")
+
+    port_handler = dxl_module.PortHandler(port)
+    if not port_handler.openPort():
+        raise RuntimeError(f"Failed to open GELLO serial port {port!r}")
+    _configure_serial_timeout(port_handler, timeout)
+    if not port_handler.setBaudRate(baudrate):
+        port_handler.closePort()
+        raise RuntimeError(
+            f"Failed to set baudrate {baudrate} on GELLO serial port {port!r}"
+        )
+    # Re-apply after setBaudRate() because dynamixel_sdk.PortHandler.setBaudRate()
+    # recreates self.ser via setupPort() with timeout=0.
+    _configure_serial_timeout(port_handler, timeout)
+    return port_handler
+
+
 class DynamixelSdkBus:
     """Strictly read-only Dynamixel Protocol 2.0 bus (plus startup torque disable)."""
 
@@ -832,13 +863,18 @@ class DynamixelSdkBus:
         *,
         owns_port: bool,
         port_lock: threading.Lock | None = None,
+        serial_timeout_s: float = DEFAULT_SERIAL_TIMEOUT_S,
     ) -> None:
+        timeout = _validate_real_float(serial_timeout_s, "serial_timeout_s")
+        if timeout < 0.0:
+            raise ValueError("serial_timeout_s must be finite and >= 0.0")
         self._config = config
         self._dxl = dxl_module
         self._port_handler = port_handler
         self._packet_handler = packet_handler
         self._owns_port = owns_port
         self._port_lock = port_lock if port_lock is not None else threading.Lock()
+        self._serial_timeout_s = timeout
         self._closed = False
         self._motor_ids: tuple[int, ...] = config.all_motor_ids
         self._comm_error_count: int = 0
@@ -861,7 +897,12 @@ class DynamixelSdkBus:
         self._sync_read = sync_read
 
     @classmethod
-    def open(cls, config: GelloArmConfig) -> DynamixelSdkBus:
+    def open(
+        cls,
+        config: GelloArmConfig,
+        *,
+        serial_timeout_s: float = DEFAULT_SERIAL_TIMEOUT_S,
+    ) -> DynamixelSdkBus:
         try:
             import dynamixel_sdk as dxl  # type: ignore[import-not-found]
         except ImportError as exc:
@@ -870,15 +911,12 @@ class DynamixelSdkBus:
                 "Install with: pip install dynamixel-sdk"
             ) from exc
 
-        port_handler = dxl.PortHandler(config.port)
-        if not port_handler.openPort():
-            raise RuntimeError(f"Failed to open GELLO serial port {config.port!r}")
-        if not port_handler.setBaudRate(config.baudrate):
-            port_handler.closePort()
-            raise RuntimeError(
-                f"Failed to set baudrate {config.baudrate} on "
-                f"GELLO serial port {config.port!r}"
-            )
+        port_handler = _open_dynamixel_port(
+            dxl,
+            config.port,
+            config.baudrate,
+            serial_timeout_s=serial_timeout_s,
+        )
         packet_handler = dxl.PacketHandler(DYNAMIXEL_PROTOCOL_VERSION)
         try:
             return cls(
@@ -887,6 +925,7 @@ class DynamixelSdkBus:
                 port_handler,
                 packet_handler,
                 owns_port=True,
+                serial_timeout_s=serial_timeout_s,
             )
         except Exception:
             port_handler.closePort()
@@ -1278,17 +1317,11 @@ class GelloArmInput:
                 for cfg in self._arms:
                     owns_port = cfg.port not in opened_ports
                     if owns_port:
-                        port_handler = dxl.PortHandler(cfg.port)
-                        if not port_handler.openPort():
-                            raise RuntimeError(
-                                f"Failed to open GELLO serial port {cfg.port!r}"
-                            )
-                        if not port_handler.setBaudRate(cfg.baudrate):
-                            port_handler.closePort()
-                            raise RuntimeError(
-                                f"Failed to set baudrate {cfg.baudrate} on "
-                                f"GELLO serial port {cfg.port!r}"
-                            )
+                        port_handler = _open_dynamixel_port(
+                            dxl,
+                            cfg.port,
+                            cfg.baudrate,
+                        )
                         port_lock = threading.Lock()
                         opened_ports[cfg.port] = (port_handler, port_lock)
                     else:
@@ -1559,6 +1592,7 @@ __all__ = [
     "DEFAULT_BAUDRATE",
     "DEFAULT_MAX_JOINT_JUMP_RAD",
     "DEFAULT_POLL_INTERVAL_S",
+    "DEFAULT_SERIAL_TIMEOUT_S",
     "DEFAULT_STALE_TIMEOUT_S",
     "DYNAMIXEL_PROTOCOL_VERSION",
     "DYNAMIXEL_TICKS_PER_REV",

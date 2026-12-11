@@ -20,12 +20,15 @@ from stator_teleop.cli import main as cli_main
 from stator_teleop.cli.main import run_calibrate_gello
 from stator_teleop.core import (
     FRANKA_SHARPA_PROFILE,
+    UR5E_RIGHT_O30I_PROFILE,
+    UR6_JOINT_PROFILE,
     ArmJointSample,
     ArmSide,
     JointArmMappingConfig,
 )
 from stator_teleop.inputs import (
     BackgroundPoller,
+    DynamixelSdkBus,
     GelloArmConfig,
     GelloArmInput,
     GelloGripperConfig,
@@ -132,13 +135,14 @@ class TestGelloPresetsAndConfig:
         cfg = ur6_gello_config()
         assert cfg.side == "left"
         assert cfg.joint_ids == (1, 2, 3, 4, 5, 6)
+        assert cfg.joint_names == UR6_JOINT_PROFILE.arms["left"].joint_names
         assert cfg.joint_names == (
-            "ur_joint1",
-            "ur_joint2",
-            "ur_joint3",
-            "ur_joint4",
-            "ur_joint5",
-            "ur_joint6",
+            "left_shoulder_pan_joint",
+            "left_shoulder_lift_joint",
+            "left_elbow_joint",
+            "left_wrist_1_joint",
+            "left_wrist_2_joint",
+            "left_wrist_3_joint",
         )
         # Official wuphilipp/gello_software UR 6-DOF sign vector.
         assert cfg.joint_signs == (1.0, 1.0, -1.0, 1.0, 1.0, 1.0)
@@ -165,6 +169,15 @@ class TestGelloPresetsAndConfig:
         )
         assert custom.side == "right"
         assert custom.port == "/dev/ttyUSB1"
+        assert custom.joint_names == UR6_JOINT_PROFILE.arms["right"].joint_names
+        assert custom.joint_names == (
+            "right_shoulder_pan_joint",
+            "right_shoulder_lift_joint",
+            "right_elbow_joint",
+            "right_wrist_1_joint",
+            "right_wrist_2_joint",
+            "right_wrist_3_joint",
+        )
         assert custom.joint_signs == (1.0, -1.0, 1.0, -1.0, 1.0, -1.0)
         assert custom.joint_offsets_rad == (0.1, -0.2, 0.3, -0.4, 0.5, -0.6)
         assert custom.gripper == gripper
@@ -938,6 +951,8 @@ class TestGelloYamlAndCli:
 
         ur6_arms = load_gello_yaml(ur6_path)
         assert [a.side for a in ur6_arms] == ["left", "right"]
+        assert ur6_arms[0].joint_names == UR6_JOINT_PROFILE.arms["left"].joint_names
+        assert ur6_arms[1].joint_names == UR6_JOINT_PROFILE.arms["right"].joint_names
         assert ur6_arms[0].joint_signs == (1.0, 1.0, -1.0, 1.0, 1.0, 1.0)
         assert ur6_arms[0].joint_offsets_rad == pytest.approx(
             (0.0, 3 * math.pi / 2, math.pi / 2, math.pi / 2, 0.0, 3 * math.pi / 2)
@@ -1755,3 +1770,171 @@ class TestGelloRelativeMetadataAndDirectionCorrection:
             )
         finally:
             adapter.close()
+
+    def test_dynamixel_open_and_gello_start_set_serial_timeout_to_prevent_busy_wait(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        class FakeSerial:
+            def __init__(self, timeout: float = 0.0) -> None:
+                self.timeout = timeout
+
+        created_handlers: list[Any] = []
+
+        class FakePortHandler:
+            def __init__(self, port: str) -> None:
+                self.port = port
+                self.ser: FakeSerial | None = None
+                self.closed = False
+                created_handlers.append(self)
+
+            def openPort(self) -> bool:
+                self.ser = FakeSerial(timeout=0.0)
+                return True
+
+            def setBaudRate(self, baudrate: int) -> bool:
+                # Mirror dynamixel_sdk PortHandler.setBaudRate() -> setupPort(),
+                # which recreates self.ser with timeout=0.
+                self.ser = FakeSerial(timeout=0.0)
+                return True
+
+            def closePort(self) -> None:
+                self.closed = True
+
+        class FakePacketHandler:
+            def __init__(self, protocol_version: float) -> None:
+                self.protocol_version = protocol_version
+
+            def write1ByteTxRx(
+                self, port_handler: Any, dxl_id: int, addr: int, val: int
+            ) -> tuple[int, int]:
+                return (0, 0)
+
+        class FakeGroupSyncRead:
+            def __init__(
+                self, port_handler: Any, packet_handler: Any, addr: int, length: int
+            ) -> None:
+                self.ids: list[int] = []
+
+            def addParam(self, dxl_id: int) -> bool:
+                self.ids.append(dxl_id)
+                return True
+
+            def txRxPacket(self) -> int:
+                return 0
+
+            def isAvailable(self, dxl_id: int, addr: int, length: int) -> bool:
+                return True
+
+            def getData(self, dxl_id: int, addr: int, length: int) -> int:
+                return 0
+
+            def clearParam(self) -> None:
+                self.ids.clear()
+
+        fake_dxl = types.ModuleType("dynamixel_sdk")
+        fake_dxl.COMM_SUCCESS = 0  # type: ignore[attr-defined]
+        fake_dxl.PortHandler = FakePortHandler  # type: ignore[attr-defined]
+        fake_dxl.PacketHandler = FakePacketHandler  # type: ignore[attr-defined]
+        fake_dxl.GroupSyncRead = FakeGroupSyncRead  # type: ignore[attr-defined]
+        monkeypatch.setitem(sys.modules, "dynamixel_sdk", fake_dxl)
+
+        cfg = ur6_gello_config("left", port="/dev/ttyUSB0")
+        bus = DynamixelSdkBus.open(cfg)
+        try:
+            assert len(created_handlers) == 1
+            assert created_handlers[0].ser is not None
+            assert created_handlers[0].ser.timeout == pytest.approx(0.01)
+        finally:
+            bus.close()
+
+        bus_custom = DynamixelSdkBus.open(cfg, serial_timeout_s=0.025)
+        try:
+            assert created_handlers[-1].ser is not None
+            assert created_handlers[-1].ser.timeout == pytest.approx(0.025)
+        finally:
+            bus_custom.close()
+
+        # GelloArmInput.start() also configures ser.timeout == 0.01 on opened ports.
+        adapter = GelloArmInput([cfg])
+        adapter.start()
+        try:
+            assert created_handlers[-1].ser is not None
+            assert created_handlers[-1].ser.timeout == pytest.approx(0.01)
+        finally:
+            adapter.close()
+
+        with pytest.raises(ValueError, match="serial_timeout_s"):
+            DynamixelSdkBus.open(cfg, serial_timeout_s=-0.01)
+
+    def test_default_gello_ur_is_side_aware_and_cli_passes_profile(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        dual = create_arm_input("gello-ur")
+        assert isinstance(dual, GelloArmInput)
+        assert list(dual.arm_configs) == ["left", "right"]
+        assert dual.arm_configs["left"].port == "/dev/ttyUSB0"
+        assert dual.arm_configs["right"].port == "/dev/ttyUSB1"
+        assert (
+            dual.arm_configs["left"].joint_names
+            == UR6_JOINT_PROFILE.arms["left"].joint_names
+        )
+        assert (
+            dual.arm_configs["right"].joint_names
+            == UR6_JOINT_PROFILE.arms["right"].joint_names
+        )
+
+        left_only = create_arm_input("gello-ur", profile="ur5e-left-o30i")
+        assert isinstance(left_only, GelloArmInput)
+        assert list(left_only.arm_configs) == ["left"]
+        assert left_only.arm_configs["left"].port == "/dev/ttyUSB0"
+
+        right_only = create_arm_input("gello-ur", profile=UR5E_RIGHT_O30I_PROFILE)
+        assert isinstance(right_only, GelloArmInput)
+        assert list(right_only.arm_configs) == ["right"]
+        assert right_only.arm_configs["right"].port == "/dev/ttyUSB0"
+        assert (
+            right_only.arm_configs["right"].joint_names
+            == UR6_JOINT_PROFILE.arms["right"].joint_names
+        )
+
+        right_custom = create_arm_input(
+            "gello-ur",
+            profile="ur5e-o30i",
+            sides=("right",),
+            right_port="/dev/ttyUSB7",
+        )
+        assert isinstance(right_custom, GelloArmInput)
+        assert list(right_custom.arm_configs) == ["right"]
+        assert right_custom.arm_configs["right"].port == "/dev/ttyUSB7"
+
+        captured: dict[str, Any] = {}
+
+        class _CapturingSession:
+            def __init__(
+                self, profile: Any, config: Any, sink: Any, **kwargs: Any
+            ) -> None:
+                captured["arm_input"] = kwargs.get("arm_input")
+
+            def run(self, **kwargs: Any) -> Any:
+                from stator_teleop.session.session import SessionStats
+
+                return SessionStats(ticks=1)
+
+        monkeypatch.setattr(cli_main_module, "TeleopSession", _CapturingSession)
+        rc = cli_main(
+            [
+                "run",
+                "--profile",
+                "ur5e-right-o30i",
+                "--arm-input",
+                "gello-ur",
+                "--no-tui",
+                "--max-ticks",
+                "1",
+            ]
+        )
+        assert rc == 0
+        cli_arm = captured["arm_input"]
+        assert isinstance(cli_arm, GelloArmInput)
+        assert list(cli_arm.arm_configs) == ["right"]
+        assert cli_arm.arm_configs["right"].port == "/dev/ttyUSB0"
