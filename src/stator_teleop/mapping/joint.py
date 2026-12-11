@@ -104,6 +104,11 @@ class JointArmMapper:
         self._last_now_s: float | None = None
         self._last_raw_positions: tuple[float, ...] | None = None
         self._last_filtered_q: np.ndarray | None = None
+        self._last_target_positions: tuple[float, ...] = ()
+        self._last_delta_max_rad: float | None = None
+        self._clamped_limits: bool = False
+        self._slew_clamped: bool = False
+        self._delta_clamped: bool = False
 
     @property
     def dof(self) -> int:
@@ -117,6 +122,26 @@ class JointArmMapper:
     def last_align_error_rad(self) -> float | None:
         return self._last_align_error_rad
 
+    @property
+    def last_target_positions(self) -> tuple[float, ...]:
+        return self._last_target_positions
+
+    @property
+    def last_delta_max_rad(self) -> float | None:
+        return self._last_delta_max_rad
+
+    @property
+    def clamped_limits(self) -> bool:
+        return self._clamped_limits
+
+    @property
+    def slew_clamped(self) -> bool:
+        return self._slew_clamped
+
+    @property
+    def delta_clamped(self) -> bool:
+        return self._delta_clamped
+
     def _clear_tracking(self) -> None:
         self._last_align_error_rad = None
         self._slew_q = None
@@ -129,6 +154,11 @@ class JointArmMapper:
         self._last_now_s = None
         self._last_raw_positions = None
         self._last_filtered_q = None
+        self._last_target_positions = ()
+        self._last_delta_max_rad = None
+        self._clamped_limits = False
+        self._slew_clamped = False
+        self._delta_clamped = False
         self._filter.reset()
 
     def reset(self) -> None:
@@ -165,6 +195,7 @@ class JointArmMapper:
         max_vel = self.config.max_target_velocity_rad_s
         if max_vel <= 0.0 or self._last_target_q is None:
             out = target_q.copy()
+            self._slew_clamped = False
         else:
             dt = (
                 max(0.0, float(now_s) - self._last_vel_now_s)
@@ -173,14 +204,20 @@ class JointArmMapper:
             )
             max_step = max_vel * dt
             diff = target_q - self._last_target_q
-            out = self._last_target_q + np.clip(diff, -max_step, max_step)
+            clipped = np.clip(diff, -max_step, max_step)
+            self._slew_clamped = bool(np.any(np.abs(diff) > max_step + 1e-12))
+            out = self._last_target_q + clipped
         self._last_target_q = out.copy()
         self._last_vel_now_s = float(now_s)
         return out
 
     def _to_tuple(self, q: np.ndarray) -> tuple[float, ...]:
         clamped = self._clamp(q)
-        return tuple(float(v) for v in clamped)
+        if bool(np.any(clamped != q)):
+            self._clamped_limits = True
+        out = tuple(float(v) for v in clamped)
+        self._last_target_positions = out
+        return out
 
     def _is_sample_valid(self, sample: ArmJointSample | None, now_s: float) -> bool:
         if (
@@ -235,9 +272,15 @@ class JointArmMapper:
         self._last_filtered_q = seeded
         self._state = "engaged"
         out_q = self._clamp(seeded) if clamp_output else seeded
+        self._clamped_limits = clamp_output and bool(np.any(out_q != seeded))
+        self._slew_clamped = False
+        self._delta_clamped = False
+        self._last_delta_max_rad = 0.0
         self._last_target_q = out_q.copy()
         self._last_vel_now_s = float(now_s)
-        return tuple(float(v) for v in out_q)
+        out = tuple(float(v) for v in out_q)
+        self._last_target_positions = out
+        return out
 
     def _parse_robot_joints(
         self, robot_joints: Sequence[float] | None
@@ -266,6 +309,9 @@ class JointArmMapper:
         raw_q = np.asarray(sample.positions, dtype=np.float64)
 
         if self._state == "aligning":
+            self._clamped_limits = False
+            self._slew_clamped = False
+            self._delta_clamped = False
             robot_q = self._parse_robot_joints(robot_joints)
             if robot_q is None:
                 return None
@@ -288,6 +334,7 @@ class JointArmMapper:
                 return self._to_tuple(self._slew_q)
 
             target_q = self._clamp(raw_q)
+            self._clamped_limits = bool(np.any(target_q != raw_q))
             dt = (
                 max(0.0, float(now_s) - self._last_slew_now_s)
                 if self._last_slew_now_s is not None
@@ -295,6 +342,7 @@ class JointArmMapper:
             )
             max_step = self.config.slew_rate_rad_s * dt
             diff = target_q - self._slew_q
+            self._slew_clamped = bool(np.any(np.abs(diff) > max_step + 1e-12))
             self._slew_q = self._slew_q + np.clip(diff, -max_step, max_step)
             self._last_slew_now_s = float(now_s)
 
@@ -303,6 +351,10 @@ class JointArmMapper:
             if rem_err <= self.config.start_align_tol_rad:
                 return self._engage_at(self._slew_q, sample, now_s)
             return self._to_tuple(self._slew_q)
+
+        self._clamped_limits = False
+        self._slew_clamped = False
+        self._delta_clamped = False
 
         if self.config.mode == "relative":
             if self._leader_anchor is None or self._robot_anchor is None:
@@ -314,21 +366,38 @@ class JointArmMapper:
                 if self._joint_sensitivity is not None
                 else raw_delta
             )
-            delta = (
-                np.clip(scaled, -self._max_relative_delta, self._max_relative_delta)
-                if self._max_relative_delta is not None
-                else scaled
-            )
+            if self._max_relative_delta is not None:
+                delta = np.clip(
+                    scaled, -self._max_relative_delta, self._max_relative_delta
+                )
+                self._delta_clamped = bool(np.any(delta != scaled))
+            else:
+                delta = scaled
+                self._delta_clamped = False
+            self._last_delta_max_rad = float(np.max(np.abs(delta)))
             desired = self._robot_anchor + delta
             robot_q = self._parse_robot_joints(robot_joints)
             ref_q = robot_q if robot_q is not None else self._last_target_q
             desired_clamped = self._escape_clamp(desired, ref_q)
+            clamped_desired = bool(np.any(desired_clamped != desired))
             filtered = self._filter_sample(sample, desired_clamped, now_s)
             filtered_clamped = self._escape_clamp(filtered, ref_q)
+            self._clamped_limits = clamped_desired or bool(
+                np.any(filtered_clamped != filtered)
+            )
             slewed = self._apply_velocity_slew(filtered_clamped, now_s)
-            return tuple(float(v) for v in slewed)
+            out = tuple(float(v) for v in slewed)
+            self._last_target_positions = out
+            return out
 
+        prev_target_q = self._last_target_q
         filtered = self._filter_sample(sample, raw_q, now_s)
         clamped = self._clamp(filtered)
+        self._clamped_limits = bool(np.any(clamped != filtered))
         slewed = self._apply_velocity_slew(clamped, now_s)
-        return self._to_tuple(slewed)
+        out = self._to_tuple(slewed)
+        if prev_target_q is not None:
+            self._last_delta_max_rad = float(np.max(np.abs(slewed - prev_target_q)))
+        else:
+            self._last_delta_max_rad = 0.0
+        return out

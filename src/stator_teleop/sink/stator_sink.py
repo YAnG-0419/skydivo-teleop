@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
+import threading
 from typing import Any
 
 from stator.client import RobotClient
@@ -13,6 +14,7 @@ from stator_teleop.core import (
     EpisodeOutcome,
     Pose,
     RobotStateSnapshot,
+    ServoTelemetry,
     TeleopCommand,
 )
 
@@ -42,6 +44,9 @@ class StatorControlSink:
         self._client: Any | None = None
         self._servo: Any | None = None
         self._lease_epoch: int | None = None
+        self._stats_lock = threading.Lock()
+        self._observe_errors: int = 0
+        self._send_errors: int = 0
 
     def __enter__(self) -> StatorControlSink:
         self.connect()
@@ -252,7 +257,12 @@ class StatorControlSink:
     ) -> RobotStateSnapshot:
         client = self._require_client()
         requested_groups = list(dict.fromkeys([*arm_groups, *hand_groups]))
-        snap = client.observe(groups=requested_groups, include_image_manifest=False)
+        try:
+            snap = client.observe(groups=requested_groups, include_image_manifest=False)
+        except Exception:
+            with self._stats_lock:
+                self._observe_errors += 1
+            raise
 
         arm_poses: dict[str, Pose] = {}
         arm_joints: dict[str, tuple[float, ...]] = {}
@@ -358,7 +368,50 @@ class StatorControlSink:
             setpoint=ServoSetpoint(targets=tuple(targets)),
             ttl_s=command.ttl_s,
         )
-        self._servo.send(servo_cmd)
+        try:
+            self._servo.send(servo_cmd)
+        except Exception:
+            with self._stats_lock:
+                self._send_errors += 1
+            raise
+
+    def servo_stats(self) -> ServoTelemetry | None:
+        """Read client-side servo RPC stats and observe/send error counters."""
+        servo = self._servo
+        with self._stats_lock:
+            observe_errors = self._observe_errors
+            send_errors = self._send_errors
+
+        if servo is None:
+            if observe_errors == 0 and send_errors == 0:
+                return None
+            return ServoTelemetry(
+                observe_errors=observe_errors,
+                send_errors=send_errors,
+            )
+
+        raw = getattr(servo, "stats", None)
+        if callable(raw):
+            raw = raw()
+        if raw is None:
+            return ServoTelemetry(
+                observe_errors=observe_errors,
+                send_errors=send_errors,
+            )
+
+        return ServoTelemetry(
+            frames_sent=int(getattr(raw, "frames_sent", 0)),
+            accepted_count=int(getattr(raw, "accepted_count", 0)),
+            rejected_count=int(getattr(raw, "rejected_count", 0)),
+            avg_rtt_ms=float(getattr(raw, "avg_rtt_ms", 0.0)),
+            p99_rtt_ms=float(getattr(raw, "p99_rtt_ms", 0.0)),
+            max_rtt_ms=float(getattr(raw, "max_rtt_ms", 0.0)),
+            last_rtt_ms=float(getattr(raw, "last_rtt_ms", 0.0)),
+            max_gap_ms=float(getattr(raw, "max_gap_ms", 0.0)),
+            last_error_code=str(getattr(raw, "last_error_code", "")),
+            observe_errors=observe_errors,
+            send_errors=send_errors,
+        )
 
     def stop(
         self, level: str = "controlled_stop", groups: Sequence[str] | None = None

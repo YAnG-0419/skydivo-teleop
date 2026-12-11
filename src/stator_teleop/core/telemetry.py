@@ -1,0 +1,121 @@
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Literal
+
+from .types import ArmControlSpace, ArmSide, ArmState, SessionPhase
+
+EventLevel = Literal["INFO", "WARN", "ERROR"]
+
+
+@dataclass(frozen=True, slots=True)
+class LoopTelemetry:
+    """Control-loop timing and throughput metrics for a teleop session."""
+
+    rate_hz: float
+    actual_hz: float
+    ticks: int
+    commands_sent: int
+    step_ms_avg: float
+    step_ms_max: float
+    overrun_count: int
+
+
+@dataclass(frozen=True, slots=True)
+class InputHealth:
+    """Read-only health snapshot for a background input poller or adapter channel."""
+
+    device: str
+    side: ArmSide | None
+    alive: bool
+    hz: float
+    sample_age_s: float | None
+    stale: bool
+    read_count: int
+    error_count: int
+    glitch_count: int = 0
+    dropped_count: int = 0
+    last_error: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ArmTelemetry:
+    """White-box telemetry snapshot for a single teleop arm mapper and its input."""
+
+    side: ArmSide
+    state: ArmState
+    control_space: ArmControlSpace
+    mapping_mode: str
+    align_error_rad: float | None
+    max_delta_rad: float | None
+    clamped_limits: bool
+    slew_clamped: bool
+    delta_clamped: bool
+    target_joints: tuple[float, ...]
+    input_health: InputHealth | None
+
+
+@dataclass(frozen=True, slots=True)
+class HandTelemetry:
+    """White-box telemetry snapshot for a single dexterous hand retargeting pipeline."""
+
+    side: ArmSide
+    clutched: bool
+    active: bool
+    retargeter: str
+    dof: int
+    min_rad: float | None
+    max_rad: float | None
+    retarget_drops: int
+    input_health: InputHealth | None
+
+
+@dataclass(frozen=True, slots=True)
+class ServoTelemetry:
+    """Client-side servo RPC throughput, latency, and error counters."""
+
+    frames_sent: int = 0
+    accepted_count: int = 0
+    rejected_count: int = 0
+    avg_rtt_ms: float = 0.0
+    p99_rtt_ms: float = 0.0
+    max_rtt_ms: float = 0.0
+    last_rtt_ms: float = 0.0
+    max_gap_ms: float = 0.0
+    last_error_code: str = ""
+    observe_errors: int = 0
+    send_errors: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class EventEntry:
+    """Timestamped operator trigger, state transition, or warning log entry."""
+
+    timestamp_s: float
+    level: EventLevel
+    source: str
+    message: str
+
+
+@dataclass(frozen=True, slots=True)
+class SessionSnapshot:
+    """Immutable thread-safe observability snapshot of a running TeleopSession."""
+
+    profile: str
+    target: str
+    phase: SessionPhase
+    trace_id: str
+    lease_epoch: int
+    recording_active: bool
+    recording_run_id: str | None
+    recording_elapsed_s: float | None
+    episodes_started: int
+    episodes_completed: int
+    episodes_discarded: int
+    hands_clutched: bool
+    hands_independent: bool
+    loop: LoopTelemetry
+    arms: dict[ArmSide, ArmTelemetry]
+    hands: dict[ArmSide, HandTelemetry]
+    servo: ServoTelemetry | None
+    events: tuple[EventEntry, ...]

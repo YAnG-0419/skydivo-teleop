@@ -1,24 +1,36 @@
 from __future__ import annotations
 
+from collections import deque
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, field, replace
 import logging
 from pathlib import Path
+import threading
 import time
 from typing import Any
+import uuid
 
 from stator_teleop.core import (
     ArmInputSample,
     ArmJointSample,
     ArmSide,
     ArmState,
+    ArmTelemetry,
     EmbodimentProfile,
     EpisodeOutcome,
+    EventEntry,
+    EventLevel,
     HandGroupProfile,
     HandInputFrame,
+    HandTelemetry,
+    InputHealth,
+    LoopTelemetry,
     Pose,
+    ServoTelemetry,
     SessionConfig,
     SessionPhase,
+    SessionSnapshot,
     TeleopCommand,
     TriggerEvent,
 )
@@ -34,6 +46,14 @@ from stator_teleop.sink import ControlSink, JsonlInputSidecar
 logger = logging.getLogger(__name__)
 
 
+def _trace_scope_cm(trace_id: str) -> AbstractContextManager[str]:
+    try:
+        from stator.core.tracing import trace_scope
+    except ImportError:
+        return nullcontext(trace_id)
+    return trace_scope(trace_id)
+
+
 @dataclass
 class SessionStats:
     """Mutable runtime counters and recording summaries for a TeleopSession."""
@@ -45,6 +65,7 @@ class SessionStats:
     episodes_discarded: int = 0
     takeovers: int = 0
     lease_epoch: int = 0
+    trace_id: str = ""
     recording_runs: list[dict[str, Any]] = field(default_factory=list)
 
 
@@ -149,6 +170,20 @@ class TeleopSession:
         self.stats = SessionStats()
         self._closed: bool = False
 
+        self._telemetry_lock = threading.Lock()
+        self._events: deque[EventEntry] = deque(maxlen=50)
+        self._step_ms_sum: float = 0.0
+        self._step_ms_count: int = 0
+        self._step_ms_max: float = 0.0
+        self._overrun_count: int = 0
+        self._step_stamps: deque[float] = deque(maxlen=60)
+        self._recording_started_monotonic_s: float | None = None
+        self._hand_last_positions: dict[ArmSide, tuple[float, ...]] = {}
+        self._hand_retarget_drops: dict[ArmSide, int] = {
+            side: 0 for side in profile.hands
+        }
+        self._hand_active: dict[ArmSide, bool] = {side: False for side in profile.hands}
+
     def __enter__(self) -> TeleopSession:
         return self
 
@@ -211,10 +246,26 @@ class TeleopSession:
             return [side] if side in self._arm_mappers else []
         return list(self._arm_mappers.keys())
 
+    def _ensure_trace_id(self) -> str:
+        if not self.stats.trace_id:
+            self.stats.trace_id = f"teleop-{uuid.uuid4().hex[:12]}"
+        return self.stats.trace_id
+
+    def _record_event(self, level: EventLevel, source: str, message: str) -> None:
+        entry = EventEntry(
+            timestamp_s=time.time(),
+            level=level,
+            source=source,
+            message=message,
+        )
+        with self._telemetry_lock:
+            self._events.append(entry)
+
     def start(self) -> None:
         if self.phase == "running":
             return
         self._closed = False
+        trace_id = self._ensure_trace_id()
         self.sink.connect()
         epoch = self.sink.acquire_lease(
             mode=self.config.acquire_mode,
@@ -234,10 +285,16 @@ class TeleopSession:
             trigger.start()
 
         self.phase = "running"
+        self._record_event(
+            "INFO",
+            "session",
+            f"Running profile={self.profile.name} lease={epoch} trace={trace_id}",
+        )
         logger.info(
-            "TeleopSession running (profile=%s lease_epoch=%d arms=%s hands_clutched=%s triggers=%s)",
+            "TeleopSession running (profile=%s lease_epoch=%d trace_id=%s arms=%s hands_clutched=%s triggers=%s)",
             self.profile.name,
             self.stats.lease_epoch,
+            trace_id,
             self.arm_states,
             self._hands_clutched,
             [t.name for t in self._triggers],
@@ -437,6 +494,9 @@ class TeleopSession:
             self._reset_hand_retargeters()
             self.sink.stop("controlled_stop", groups=self._active_groups() or None)
             self.phase = "stopped"
+            self._record_event(
+                "INFO", event.source or "trigger", "Trigger stop: stopping session"
+            )
             logger.info(
                 "Trigger %s (source=%s): stopping session",
                 kind,
@@ -444,6 +504,12 @@ class TeleopSession:
             )
             return False
 
+        side_suffix = f" side={event.side}" if event.side is not None else ""
+        self._record_event(
+            "INFO",
+            event.source or "trigger",
+            f"{kind}{side_suffix} -> arms={self.arm_states} hands={'HOLD' if self._hands_clutched else 'LIVE'}",
+        )
         logger.info(
             "Trigger %s (source=%s side=%s) -> arms=%s hands_clutched=%s recording=%s",
             kind,
@@ -493,27 +559,28 @@ class TeleopSession:
             merged.update(side_cfg)
         return merged
 
+    def _resolved_hand_retargeter_name(self, side: ArmSide) -> str:
+        explicit_side = self._explicit_hand_retargeters.get(side)
+        if explicit_side is not None:
+            return explicit_side.name
+        if self._explicit_hand_retargeter is not None:
+            return self._explicit_hand_retargeter.name
+        cached = [
+            ret.name
+            for (cached_side, _), ret in self._hand_retargeters.items()
+            if cached_side == side
+        ]
+        if cached:
+            return cached[-1]
+        return self.config.hand_retargeter_overrides.get(
+            side, self.config.hand_retargeter
+        )
+
     def _hand_retargeter_metadata(self) -> dict[str, Any]:
-        sides_meta: dict[str, str] = {}
-        for side in self.profile.hands:
-            explicit_side = self._explicit_hand_retargeters.get(side)
-            if explicit_side is not None:
-                sides_meta[side] = explicit_side.name
-                continue
-            if self._explicit_hand_retargeter is not None:
-                sides_meta[side] = self._explicit_hand_retargeter.name
-                continue
-            cached = [
-                ret.name
-                for (cached_side, _), ret in self._hand_retargeters.items()
-                if cached_side == side
-            ]
-            if cached:
-                sides_meta[side] = cached[-1]
-            else:
-                sides_meta[side] = self.config.hand_retargeter_overrides.get(
-                    side, self.config.hand_retargeter
-                )
+        sides_meta: dict[str, str] = {
+            side: self._resolved_hand_retargeter_name(side)
+            for side in self.profile.hands
+        }
         meta: dict[str, Any] = {
             "default": self.config.hand_retargeter,
             "sides": sides_meta,
@@ -559,159 +626,316 @@ class TeleopSession:
         if self.phase != "running":
             return None
 
-        tick_s = time.monotonic() if now_s is None else float(now_s)
-        self.stats.ticks += 1
+        step_t0 = time.perf_counter()
+        try:
+            tick_s = time.monotonic() if now_s is None else float(now_s)
+            self.stats.ticks += 1
 
-        for trigger in self._triggers:
-            for event in trigger.poll(tick_s):
-                if not self._handle_trigger(event):
-                    return None
+            for trigger in self._triggers:
+                for event in trigger.poll(tick_s):
+                    if not self._handle_trigger(event):
+                        return None
 
-        arm_targets: dict[str, Pose] = {}
-        arm_joint_targets: dict[str, tuple[float, ...]] = {}
-        hand_targets: dict[str, tuple[float, ...]] = {}
+            arm_targets: dict[str, Pose] = {}
+            arm_joint_targets: dict[str, tuple[float, ...]] = {}
+            hand_targets: dict[str, tuple[float, ...]] = {}
 
-        if self._arm_input is not None:
-            arm_samples = self._arm_input.poll(tick_s)
-            if self.sidecar is not None and not self.sidecar.closed:
-                for sample in arm_samples.values():
-                    self.sidecar.write_arm(sample)
+            if self._arm_input is not None:
+                arm_samples = self._arm_input.poll(tick_s)
+                if self.sidecar is not None and not self.sidecar.closed:
+                    for sample in arm_samples.values():
+                        self.sidecar.write_arm(sample)
 
-            groups_to_stop: list[str] = []
-            disengaged_sides: list[ArmSide] = []
-            for side, arm_prof in self.profile.arms.items():
-                mapper = self._arm_mappers[side]
-                sample = arm_samples.get(side)
-                if sample is None:
-                    continue
+                groups_to_stop: list[str] = []
+                disengaged_sides: list[ArmSide] = []
+                for side, arm_prof in self.profile.arms.items():
+                    mapper = self._arm_mappers[side]
+                    sample = arm_samples.get(side)
+                    if sample is None:
+                        continue
 
-                if self._clutch_override[side]:
-                    if mapper.state == "clutched":
-                        mapper.begin_align()
-                elif self.config.require_grip:
-                    if sample.gripped:
+                    if self._clutch_override[side]:
+                        if mapper.state == "clutched":
+                            mapper.begin_align()
+                    elif self.config.require_grip:
+                        if sample.gripped:
+                            if mapper.state == "clutched" and self.grip_released[side]:
+                                mapper.begin_align()
+                        else:
+                            self.grip_released[side] = True
+                            if mapper.state in ("aligning", "engaged", "paused"):
+                                was_active = mapper.state in ("aligning", "engaged")
+                                mapper.set_clutched()
+                                if was_active:
+                                    groups_to_stop.append(arm_prof.group)
+                                    disengaged_sides.append(side)
+                    else:
                         if mapper.state == "clutched" and self.grip_released[side]:
                             mapper.begin_align()
-                    else:
-                        self.grip_released[side] = True
-                        if mapper.state in ("aligning", "engaged", "paused"):
-                            was_active = mapper.state in ("aligning", "engaged")
-                            mapper.set_clutched()
-                            if was_active:
-                                groups_to_stop.append(arm_prof.group)
-                                disengaged_sides.append(side)
-                else:
-                    if mapper.state == "clutched" and self.grip_released[side]:
-                        mapper.begin_align()
 
-            if groups_to_stop:
-                self.sink.stop("controlled_stop", groups=groups_to_stop)
-            if disengaged_sides and not self._hands_independent:
-                self._reset_hand_retargeters(disengaged_sides)
+                if groups_to_stop:
+                    self.sink.stop("controlled_stop", groups=groups_to_stop)
+                if disengaged_sides and not self._hands_independent:
+                    self._reset_hand_retargeters(disengaged_sides)
 
-            any_aligning = any(
-                self._arm_mappers[side].state == "aligning"
-                for side in self.profile.arms
-            )
-            snapshot = (
-                self.sink.observe(self.profile.arm_groups(), ())
-                if any_aligning
-                else None
-            )
-
-            paused_groups: list[str] = []
-            paused_sides: list[ArmSide] = []
-            for side, arm_prof in self.profile.arms.items():
-                mapper = self._arm_mappers[side]
-                prev_state = mapper.state
-                sample = arm_samples.get(side)
-                if isinstance(mapper, JointArmMapper):
-                    joint_sample = (
-                        sample if isinstance(sample, ArmJointSample) else None
-                    )
-                    robot_joints = (
-                        snapshot.arm_joints.get(arm_prof.group)
-                        if snapshot is not None
-                        else None
-                    )
-                    target_q = mapper.step(joint_sample, robot_joints, tick_s)
-                    if target_q is not None:
-                        arm_joint_targets[arm_prof.group] = target_q
-                else:
-                    pose_sample = sample if isinstance(sample, ArmInputSample) else None
-                    robot_pose = (
-                        snapshot.arm_poses.get(arm_prof.group)
-                        if snapshot is not None
-                        else None
-                    )
-                    target_pose = mapper.step(pose_sample, robot_pose, tick_s)
-                    if target_pose is not None:
-                        arm_targets[arm_prof.group] = target_pose
-
-                if prev_state != "engaged" and mapper.state == "engaged":
-                    logger.info(
-                        "Arm %s (%s) engaged",
-                        side,
-                        arm_prof.group,
-                    )
-                if prev_state in ("aligning", "engaged") and mapper.state == "paused":
-                    logger.warning(
-                        "Arm %s (%s) paused (sample_present=%s)",
-                        side,
-                        arm_prof.group,
-                        sample is not None,
-                    )
-                    paused_groups.append(arm_prof.group)
-                    paused_sides.append(side)
-
-            if paused_groups:
-                self.sink.stop("controlled_stop", groups=paused_groups)
-            if paused_sides and not self._hands_independent:
-                self._reset_hand_retargeters(paused_sides)
-
-        if self._hand_input is not None:
-            hand_samples = self._hand_input.poll(tick_s)
-            if self.sidecar is not None and not self.sidecar.closed:
-                for sample in hand_samples.values():
-                    self.sidecar.write_hand(sample)
-
-            if not self._hands_clutched:
-                any_arm_engaged = any(
-                    m.state == "engaged" for m in self._arm_mappers.values()
+                any_aligning = any(
+                    self._arm_mappers[side].state == "aligning"
+                    for side in self.profile.arms
                 )
-                for side, sample in hand_samples.items():
-                    hand_prof = self.profile.hands.get(side)
-                    if hand_prof is None:
-                        continue
-                    if self._hands_independent:
-                        side_active = True
-                    elif self._arm_input is None:
-                        side_active = not self._hand_only_disengaged
-                    elif side in self._arm_mappers:
-                        side_active = self._arm_mappers[side].state == "engaged"
-                    else:
-                        side_active = any_arm_engaged
-                    if not side_active:
-                        continue
-                    retargeter = self._get_hand_retargeter(side, sample, hand_prof)
-                    positions = retargeter.retarget(sample, hand_prof)
-                    if positions is not None:
-                        hand_targets[hand_prof.group] = positions
+                snapshot = (
+                    self.sink.observe(self.profile.arm_groups(), ())
+                    if any_aligning
+                    else None
+                )
 
-        cmd = TeleopCommand(
-            arm_poses=arm_targets,
-            arm_joints=arm_joint_targets,
-            hand_joints=hand_targets,
-            ttl_s=self.config.servo_ttl_s,
-            max_linear_step_m=self.config.max_linear_step_m,
-            max_angular_step_rad=self.config.max_angular_step_rad,
-            max_joint_step_rad=self.config.max_joint_step_rad,
+                paused_groups: list[str] = []
+                paused_sides: list[ArmSide] = []
+                for side, arm_prof in self.profile.arms.items():
+                    mapper = self._arm_mappers[side]
+                    prev_state = mapper.state
+                    sample = arm_samples.get(side)
+                    if isinstance(mapper, JointArmMapper):
+                        joint_sample = (
+                            sample if isinstance(sample, ArmJointSample) else None
+                        )
+                        robot_joints = (
+                            snapshot.arm_joints.get(arm_prof.group)
+                            if snapshot is not None
+                            else None
+                        )
+                        target_q = mapper.step(joint_sample, robot_joints, tick_s)
+                        if target_q is not None:
+                            arm_joint_targets[arm_prof.group] = target_q
+                    else:
+                        pose_sample = (
+                            sample if isinstance(sample, ArmInputSample) else None
+                        )
+                        robot_pose = (
+                            snapshot.arm_poses.get(arm_prof.group)
+                            if snapshot is not None
+                            else None
+                        )
+                        target_pose = mapper.step(pose_sample, robot_pose, tick_s)
+                        if target_pose is not None:
+                            arm_targets[arm_prof.group] = target_pose
+
+                    if prev_state != "engaged" and mapper.state == "engaged":
+                        self._record_event(
+                            "INFO",
+                            f"arm.{side}",
+                            f"Arm {side} ({arm_prof.group}) engaged",
+                        )
+                        logger.info(
+                            "Arm %s (%s) engaged",
+                            side,
+                            arm_prof.group,
+                        )
+                    if (
+                        prev_state in ("aligning", "engaged")
+                        and mapper.state == "paused"
+                    ):
+                        self._record_event(
+                            "WARN",
+                            f"arm.{side}",
+                            f"Arm {side} ({arm_prof.group}) paused (sample_present={sample is not None})",
+                        )
+                        logger.warning(
+                            "Arm %s (%s) paused (sample_present=%s)",
+                            side,
+                            arm_prof.group,
+                            sample is not None,
+                        )
+                        paused_groups.append(arm_prof.group)
+                        paused_sides.append(side)
+
+                if paused_groups:
+                    self.sink.stop("controlled_stop", groups=paused_groups)
+                if paused_sides and not self._hands_independent:
+                    self._reset_hand_retargeters(paused_sides)
+
+            if self._hand_input is not None:
+                hand_samples = self._hand_input.poll(tick_s)
+                if self.sidecar is not None and not self.sidecar.closed:
+                    for sample in hand_samples.values():
+                        self.sidecar.write_hand(sample)
+
+                active_hands: dict[ArmSide, bool] = {
+                    side: False for side in self.profile.hands
+                }
+                if not self._hands_clutched:
+                    any_arm_engaged = any(
+                        m.state == "engaged" for m in self._arm_mappers.values()
+                    )
+                    for side, sample in hand_samples.items():
+                        hand_prof = self.profile.hands.get(side)
+                        if hand_prof is None:
+                            continue
+                        if self._hands_independent:
+                            side_active = True
+                        elif self._arm_input is None:
+                            side_active = not self._hand_only_disengaged
+                        elif side in self._arm_mappers:
+                            side_active = self._arm_mappers[side].state == "engaged"
+                        else:
+                            side_active = any_arm_engaged
+                        if not side_active:
+                            continue
+                        active_hands[side] = True
+                        retargeter = self._get_hand_retargeter(side, sample, hand_prof)
+                        positions = retargeter.retarget(sample, hand_prof)
+                        if positions is not None:
+                            hand_targets[hand_prof.group] = positions
+                            with self._telemetry_lock:
+                                self._hand_last_positions[side] = positions
+                        else:
+                            with self._telemetry_lock:
+                                self._hand_retarget_drops[side] = (
+                                    self._hand_retarget_drops.get(side, 0) + 1
+                                )
+                with self._telemetry_lock:
+                    self._hand_active = active_hands
+
+            cmd = TeleopCommand(
+                arm_poses=arm_targets,
+                arm_joints=arm_joint_targets,
+                hand_joints=hand_targets,
+                ttl_s=self.config.servo_ttl_s,
+                max_linear_step_m=self.config.max_linear_step_m,
+                max_angular_step_rad=self.config.max_angular_step_rad,
+                max_joint_step_rad=self.config.max_joint_step_rad,
+            )
+            if not cmd.is_empty():
+                self.sink.send_servo(cmd)
+                self.stats.commands_sent += 1
+                return cmd
+            return None
+        finally:
+            step_ms = (time.perf_counter() - step_t0) * 1000.0
+            now_mono = time.monotonic()
+            with self._telemetry_lock:
+                self._step_ms_sum += step_ms
+                self._step_ms_count += 1
+                if step_ms > self._step_ms_max:
+                    self._step_ms_max = step_ms
+                self._step_stamps.append(now_mono)
+
+    def snapshot(self) -> SessionSnapshot:
+        """Return an immutable thread-safe observability snapshot for dashboards/logs."""
+        arm_diag_fn = getattr(self._arm_input, "diagnostics", None)
+        arm_diag: Mapping[ArmSide, InputHealth] = (
+            arm_diag_fn() if callable(arm_diag_fn) else {}
         )
-        if not cmd.is_empty():
-            self.sink.send_servo(cmd)
-            self.stats.commands_sent += 1
-            return cmd
-        return None
+        hand_diag_fn = getattr(self._hand_input, "diagnostics", None)
+        hand_diag: Mapping[ArmSide, InputHealth] = (
+            hand_diag_fn() if callable(hand_diag_fn) else {}
+        )
+        servo_stats_fn = getattr(self.sink, "servo_stats", None)
+        servo_telemetry: ServoTelemetry | None = (
+            servo_stats_fn() if callable(servo_stats_fn) else None
+        )
+
+        now_mono = time.monotonic()
+        with self._telemetry_lock:
+            step_count = self._step_ms_count
+            step_ms_avg = self._step_ms_sum / step_count if step_count > 0 else 0.0
+            step_ms_max = self._step_ms_max
+            overrun_count = self._overrun_count
+            stamps = tuple(self._step_stamps)
+            events = tuple(self._events)
+            rec_started = self._recording_started_monotonic_s
+            hand_last_positions = dict(self._hand_last_positions)
+            hand_retarget_drops = dict(self._hand_retarget_drops)
+            hand_active = dict(self._hand_active)
+
+        actual_hz = 0.0
+        if len(stamps) >= 2:
+            span = stamps[-1] - stamps[0]
+            if span > 0.0:
+                actual_hz = (len(stamps) - 1) / span
+
+        loop_telemetry = LoopTelemetry(
+            rate_hz=float(self.config.rate_hz),
+            actual_hz=actual_hz,
+            ticks=self.stats.ticks,
+            commands_sent=self.stats.commands_sent,
+            step_ms_avg=step_ms_avg,
+            step_ms_max=step_ms_max,
+            overrun_count=overrun_count,
+        )
+
+        arms: dict[ArmSide, ArmTelemetry] = {}
+        for side, arm_prof in self.profile.arms.items():
+            mapper = self._arm_mappers[side]
+            if isinstance(mapper, JointArmMapper):
+                arms[side] = ArmTelemetry(
+                    side=side,
+                    state=mapper.state,
+                    control_space=arm_prof.control_space,
+                    mapping_mode=mapper.config.mode,
+                    align_error_rad=mapper.last_align_error_rad,
+                    max_delta_rad=mapper.last_delta_max_rad,
+                    clamped_limits=mapper.clamped_limits,
+                    slew_clamped=mapper.slew_clamped,
+                    delta_clamped=mapper.delta_clamped,
+                    target_joints=mapper.last_target_positions,
+                    input_health=arm_diag.get(side),
+                )
+            else:
+                arms[side] = ArmTelemetry(
+                    side=side,
+                    state=mapper.state,
+                    control_space=arm_prof.control_space,
+                    mapping_mode="incremental",
+                    align_error_rad=mapper.last_align_error_rad,
+                    max_delta_rad=mapper.last_delta_rot_rad,
+                    clamped_limits=False,
+                    slew_clamped=False,
+                    delta_clamped=False,
+                    target_joints=(),
+                    input_health=arm_diag.get(side),
+                )
+
+        hands: dict[ArmSide, HandTelemetry] = {}
+        for side, hand_prof in self.profile.hands.items():
+            last_q = hand_last_positions.get(side)
+            min_rad = min(last_q) if last_q else None
+            max_rad = max(last_q) if last_q else None
+            hands[side] = HandTelemetry(
+                side=side,
+                clutched=self._hands_clutched,
+                active=bool(hand_active.get(side, False) and not self._hands_clutched),
+                retargeter=self._resolved_hand_retargeter_name(side),
+                dof=len(hand_prof.canonical_joints),
+                min_rad=min_rad,
+                max_rad=max_rad,
+                retarget_drops=hand_retarget_drops.get(side, 0),
+                input_health=hand_diag.get(side),
+            )
+
+        recording_elapsed_s: float | None = None
+        if self.recording_active and rec_started is not None:
+            recording_elapsed_s = max(0.0, now_mono - rec_started)
+
+        return SessionSnapshot(
+            profile=self.profile.name,
+            target=self.config.target,
+            phase=self.phase,
+            trace_id=self.stats.trace_id,
+            lease_epoch=self.stats.lease_epoch,
+            recording_active=self.recording_active,
+            recording_run_id=self.active_run_id,
+            recording_elapsed_s=recording_elapsed_s,
+            episodes_started=self.stats.episodes_started,
+            episodes_completed=self.stats.episodes_completed,
+            episodes_discarded=self.stats.episodes_discarded,
+            hands_clutched=self._hands_clutched,
+            hands_independent=self._hands_independent,
+            loop=loop_telemetry,
+            arms=arms,
+            hands=hands,
+            servo=servo_telemetry,
+            events=events,
+        )
 
     def run(
         self,
@@ -722,44 +946,49 @@ class TeleopSession:
         clock_fn: Callable[[], float] = time.monotonic,
     ) -> SessionStats:
         period_s = 1.0 / self.config.rate_hz
-        try:
-            self.start()
-            start_s = clock_fn()
-            next_tick_s = start_s
-            while self.phase == "running":
-                if max_ticks is not None and self.stats.ticks >= max_ticks:
-                    break
-                now_s = clock_fn()
-                if duration_s is not None and (now_s - start_s) >= duration_s:
-                    break
+        trace_id = self._ensure_trace_id()
+        with _trace_scope_cm(trace_id):
+            try:
+                self.start()
+                start_s = clock_fn()
+                next_tick_s = start_s
+                while self.phase == "running":
+                    if max_ticks is not None and self.stats.ticks >= max_ticks:
+                        break
+                    now_s = clock_fn()
+                    if duration_s is not None and (now_s - start_s) >= duration_s:
+                        break
 
-                self.step(now_s)
+                    self.step(now_s)
 
-                if self.phase != "running":
-                    break
-                if max_ticks is not None and self.stats.ticks >= max_ticks:
-                    break
+                    if self.phase != "running":
+                        break
+                    if max_ticks is not None and self.stats.ticks >= max_ticks:
+                        break
 
-                next_tick_s += period_s
-                after_s = clock_fn()
-                if duration_s is not None and (after_s - start_s) >= duration_s:
-                    break
+                    next_tick_s += period_s
+                    after_s = clock_fn()
+                    if duration_s is not None and (after_s - start_s) >= duration_s:
+                        break
 
-                remaining = next_tick_s - after_s
-                if remaining > 0.0:
-                    if duration_s is not None:
-                        remaining = min(
-                            remaining,
-                            max(0.0, (start_s + duration_s) - after_s),
-                        )
+                    remaining = next_tick_s - after_s
                     if remaining > 0.0:
-                        sleep_fn(remaining)
-                else:
-                    next_tick_s = after_s
-        except KeyboardInterrupt:
-            pass
-        finally:
-            self.close()
+                        if duration_s is not None:
+                            remaining = min(
+                                remaining,
+                                max(0.0, (start_s + duration_s) - after_s),
+                            )
+                        if remaining > 0.0:
+                            sleep_fn(remaining)
+                    else:
+                        if remaining < 0.0:
+                            with self._telemetry_lock:
+                                self._overrun_count += 1
+                        next_tick_s = after_s
+            except KeyboardInterrupt:
+                pass
+            finally:
+                self.close()
         return self.stats
 
     def start_episode(
@@ -785,6 +1014,7 @@ class TeleopSession:
             **self.config.recording.metadata,
             **(dict(extra_metadata) if extra_metadata is not None else {}),
             "profile": self.profile.name,
+            "trace_id": self._ensure_trace_id(),
             "input_devices": input_devices,
             "hand_retargeters": self._hand_retargeter_metadata(),
         }
@@ -801,7 +1031,10 @@ class TeleopSession:
 
         self.recording_active = True
         self.active_run_id = effective_run_id
+        with self._telemetry_lock:
+            self._recording_started_monotonic_s = time.monotonic()
         self.stats.episodes_started += 1
+        self._record_event("INFO", "recorder", f"Episode started: {effective_run_id}")
 
         self.sink.mark_recording(
             "episode_start",
@@ -862,6 +1095,8 @@ class TeleopSession:
         finally:
             self.recording_active = False
             self.active_run_id = None
+            with self._telemetry_lock:
+                self._recording_started_monotonic_s = None
 
         summary: dict[str, Any] = dict(res)
         if run_id is not None:
@@ -877,6 +1112,15 @@ class TeleopSession:
             self.stats.episodes_discarded += 1
         elif outcome in ("success", "fail"):
             self.stats.episodes_completed += 1
+
+        ev_level: EventLevel = (
+            "WARN" if outcome in ("discard", "fail", "aborted") else "INFO"
+        )
+        self._record_event(
+            ev_level,
+            "recorder",
+            f"Episode stopped ({outcome}): {run_id or 'unknown'}",
+        )
 
         return res
 
@@ -921,3 +1165,7 @@ class TeleopSession:
             self.sink.close()
         finally:
             self.phase = "stopped"
+            with self._telemetry_lock:
+                self._recording_started_monotonic_s = None
+                self._hand_active = {side: False for side in self.profile.hands}
+            self._record_event("INFO", "session", "Session closed")

@@ -12,7 +12,7 @@ from typing import Any, Protocol
 
 import yaml
 
-from stator_teleop.core import ArmJointSample, ArmSide, JointMappingMode
+from stator_teleop.core import ArmJointSample, ArmSide, InputHealth, JointMappingMode
 from stator_teleop.inputs.background import BackgroundPoller
 
 logger = logging.getLogger(__name__)
@@ -769,6 +769,8 @@ class DynamixelSdkBus:
         self._port_lock = port_lock if port_lock is not None else threading.Lock()
         self._closed = False
         self._motor_ids: tuple[int, ...] = config.all_motor_ids
+        self._comm_error_count: int = 0
+        self._last_comm_error: str | None = None
 
         # Strictly read-only sync-read batch (joint_ids + optional gripper servo).
         sync_read = dxl_module.GroupSyncRead(
@@ -843,6 +845,14 @@ class DynamixelSdkBus:
                             dxl_error,
                         )
 
+    @property
+    def comm_error_count(self) -> int:
+        return self._comm_error_count
+
+    @property
+    def last_comm_error(self) -> str | None:
+        return self._last_comm_error
+
     def read_raw_radians(self) -> tuple[float, ...] | None:
         if self._closed:
             return None
@@ -851,6 +861,8 @@ class DynamixelSdkBus:
                 return None
             comm_result = self._sync_read.txRxPacket()
             if comm_result != self._dxl.COMM_SUCCESS:
+                self._comm_error_count += 1
+                self._last_comm_error = f"comm_result={comm_result}"
                 logger.warning(
                     "GELLO read-only sync read failed for %s on %s (comm_result=%s)",
                     self._config.side,
@@ -864,6 +876,8 @@ class DynamixelSdkBus:
                 if not self._sync_read.isAvailable(
                     dxl_id, ADDR_PRESENT_POSITION, LEN_PRESENT_POSITION
                 ):
+                    self._comm_error_count += 1
+                    self._last_comm_error = f"servo {dxl_id} data unavailable"
                     return None
                 raw_ticks = self._sync_read.getData(
                     dxl_id, ADDR_PRESENT_POSITION, LEN_PRESENT_POSITION
@@ -917,6 +931,16 @@ class _ArmSignalProcessor:
         self._expected_len = self._dof + (1 if cfg.gripper is not None else 0)
         self._effective_offsets: list[float] = list(cfg.joint_offsets_rad)
         self._prev_unwrapped_raw: tuple[float, ...] | None = None
+        self._glitch_count: int = 0
+        self._dropped_count: int = 0
+
+    @property
+    def glitch_count(self) -> int:
+        return self._glitch_count
+
+    @property
+    def dropped_count(self) -> int:
+        return self._dropped_count
 
     def process(
         self, raw: Sequence[float] | None, *, gripped: bool
@@ -924,6 +948,7 @@ class _ArmSignalProcessor:
         if raw is None:
             return None
         if len(raw) != self._expected_len:
+            self._dropped_count += 1
             logger.warning(
                 "Dropping GELLO reading for %s: expected %d values, got %d",
                 self._cfg.side,
@@ -935,6 +960,7 @@ class _ArmSignalProcessor:
         validated: list[float] = []
         for idx, val in enumerate(raw):
             if isinstance(val, bool) or not isinstance(val, int | float):
+                self._dropped_count += 1
                 logger.warning(
                     "Dropping GELLO reading for %s: non-numeric value at index %d",
                     self._cfg.side,
@@ -943,6 +969,7 @@ class _ArmSignalProcessor:
                 return None
             val_f = float(val)
             if not math.isfinite(val_f):
+                self._dropped_count += 1
                 logger.warning(
                     "Dropping GELLO reading for %s: non-finite value at index %d",
                     self._cfg.side,
@@ -976,6 +1003,7 @@ class _ArmSignalProcessor:
                     )
                 )
                 if max_jump > self._cfg.max_joint_jump_rad:
+                    self._glitch_count += 1
                     logger.warning(
                         "Rejecting GELLO glitch jump for %s: max_jump=%.3f rad > %.3f rad",
                         self._cfg.side,
@@ -990,6 +1018,7 @@ class _ArmSignalProcessor:
         ):
             q = sign * (val_f - offset)
             if not math.isfinite(q):
+                self._dropped_count += 1
                 logger.warning(
                     "Dropping GELLO reading for %s: non-finite mapped angle at joint %d",
                     self._cfg.side,
@@ -1071,6 +1100,7 @@ class GelloArmInput:
         }
         self._buses: dict[ArmSide, DynamixelBus] = {}
         self._pollers: dict[ArmSide, BackgroundPoller[ArmJointSample]] = {}
+        self._processors: dict[ArmSide, _ArmSignalProcessor] = {}
         self._started = False
 
     @property
@@ -1189,9 +1219,11 @@ class GelloArmInput:
             raise
 
         pollers: dict[ArmSide, BackgroundPoller[ArmJointSample]] = {}
+        processors: dict[ArmSide, _ArmSignalProcessor] = {}
         for cfg in self._arms:
             bus = buses[cfg.side]
             processor = _ArmSignalProcessor(cfg)
+            processors[cfg.side] = processor
 
             def _make_read_fn(
                 arm_cfg: GelloArmConfig,
@@ -1215,6 +1247,7 @@ class GelloArmInput:
 
         self._buses = buses
         self._pollers = pollers
+        self._processors = processors
         self._started = True
 
     def poll(self, now_s: float) -> dict[ArmSide, ArmJointSample]:
@@ -1243,6 +1276,47 @@ class GelloArmInput:
             )
         return samples
 
+    def diagnostics(self) -> dict[ArmSide, InputHealth]:
+        """Return per-arm read-only health snapshots without blocking I/O."""
+        out: dict[ArmSide, InputHealth] = {}
+        for cfg in self._arms:
+            poller = self._pollers.get(cfg.side)
+            proc = self._processors.get(cfg.side)
+            bus = self._buses.get(cfg.side)
+            glitch_count = proc.glitch_count if proc is not None else 0
+            dropped_count = proc.dropped_count if proc is not None else 0
+            comm_errors = int(getattr(bus, "comm_error_count", 0))
+            last_comm_error = getattr(bus, "last_comm_error", None)
+            if poller is None:
+                out[cfg.side] = InputHealth(
+                    device=self.name,
+                    side=cfg.side,
+                    alive=False,
+                    hz=0.0,
+                    sample_age_s=None,
+                    stale=True,
+                    read_count=0,
+                    error_count=comm_errors,
+                    glitch_count=glitch_count,
+                    dropped_count=dropped_count,
+                    last_error=(
+                        str(last_comm_error) if last_comm_error is not None else None
+                    ),
+                )
+            else:
+                out[cfg.side] = poller.health(
+                    self.name,
+                    cfg.side,
+                    cfg.stale_timeout_s,
+                    glitch_count=glitch_count,
+                    dropped_count=dropped_count,
+                    extra_error_count=comm_errors,
+                    extra_last_error=(
+                        str(last_comm_error) if last_comm_error is not None else None
+                    ),
+                )
+        return out
+
     @staticmethod
     def _close_bus(bus: Any) -> None:
         close_fn = getattr(bus, "close", None)
@@ -1253,6 +1327,7 @@ class GelloArmInput:
         for poller in self._pollers.values():
             poller.stop()
         self._pollers.clear()
+        self._processors.clear()
         for bus in self._buses.values():
             self._close_bus(bus)
         self._buses.clear()

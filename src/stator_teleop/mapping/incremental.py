@@ -98,10 +98,34 @@ class IncrementalArmMapper:
         self._last_now_s: float | None = None
         self._last_raw_pose: Pose | None = None
         self._last_filtered_pose: Pose | None = None
+        self._last_target_pose: Pose | None = None
+        self._last_align_error_rad: float | None = None
+        self._last_delta_pos_m: float | None = None
+        self._last_delta_rot_rad: float | None = None
 
     @property
     def state(self) -> ArmState:
         return self._state
+
+    @property
+    def is_anchored(self) -> bool:
+        return self._operator_ref is not None and self._robot_ref is not None
+
+    @property
+    def last_target_pose(self) -> Pose | None:
+        return self._last_target_pose
+
+    @property
+    def last_align_error_rad(self) -> float | None:
+        return self._last_align_error_rad
+
+    @property
+    def last_delta_pos_m(self) -> float | None:
+        return self._last_delta_pos_m
+
+    @property
+    def last_delta_rot_rad(self) -> float | None:
+        return self._last_delta_rot_rad
 
     def _clear_tracking(self) -> None:
         self._operator_ref = None
@@ -110,6 +134,10 @@ class IncrementalArmMapper:
         self._last_now_s = None
         self._last_raw_pose = None
         self._last_filtered_pose = None
+        self._last_target_pose = None
+        self._last_align_error_rad = None
+        self._last_delta_pos_m = None
+        self._last_delta_rot_rad = None
         self._filter.reset()
 
     def reset(self) -> None:
@@ -189,6 +217,10 @@ class IncrementalArmMapper:
             self._operator_ref = op_pose
             self._robot_ref = robot_ref
             self._state = "engaged"
+            self._last_align_error_rad = 0.0
+            self._last_delta_pos_m = 0.0
+            self._last_delta_rot_rad = 0.0
+            self._last_target_pose = robot_ref
             return robot_ref
 
         assert self._operator_ref is not None
@@ -210,4 +242,8 @@ class IncrementalArmMapper:
         q_target = quat_normalize(
             quat_multiply(dq_base, self._robot_ref.quaternion_xyzw())
         )
-        return Pose.from_arrays(self.base_frame, p_target, q_target)
+        target = Pose.from_arrays(self.base_frame, p_target, q_target)
+        self._last_target_pose = target
+        self._last_delta_pos_m = float(np.linalg.norm(self.config.position_scale * dp))
+        self._last_delta_rot_rad = float(2.0 * math.acos(min(1.0, abs(float(dq[3])))))
+        return target

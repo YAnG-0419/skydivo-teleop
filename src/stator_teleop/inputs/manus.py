@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+from collections import deque
 from collections.abc import Callable, Sequence
 import inspect
 import logging
 import math
 from pathlib import Path
+import threading
 import time
 from typing import Any, Literal
 
@@ -14,6 +16,7 @@ from stator_teleop.core import (
     MANUS_25_KEYPOINT_NAMES,
     ArmSide,
     HumanHandFrame,
+    InputHealth,
 )
 from stator_teleop.inputs.background import BackgroundPoller
 
@@ -352,6 +355,15 @@ class ManusHandInput:
         self._last_frame_key: dict[ArmSide, tuple[str, Any]] = {}
         self._seen_seq: dict[ArmSide, int] = {}
         self._last_logged_error: dict[ArmSide, Exception] = {}
+        self._diag_lock = threading.Lock()
+        self._dropped_count: dict[ArmSide, int] = {side: 0 for side in self._sides}
+        self._side_read_count: dict[ArmSide, int] = {side: 0 for side in self._sides}
+        self._side_stamps: dict[ArmSide, deque[float]] = {
+            side: deque(maxlen=32) for side in self._sides
+        }
+        self._side_last_stamp_s: dict[ArmSide, float | None] = {
+            side: None for side in self._sides
+        }
 
     @property
     def name(self) -> str:
@@ -407,6 +419,11 @@ class ManusHandInput:
         self._last_frame_key.clear()
         self._seen_seq.clear()
         self._last_logged_error.clear()
+        with self._diag_lock:
+            self._dropped_count = {side: 0 for side in self._sides}
+            self._side_read_count = {side: 0 for side in self._sides}
+            self._side_stamps = {side: deque(maxlen=32) for side in self._sides}
+            self._side_last_stamp_s = {side: None for side in self._sides}
         self._pollers.clear()
         self._poller_by_side.clear()
 
@@ -473,6 +490,8 @@ class ManusHandInput:
                         raw_frame, fallback_stamp_s=now_bg
                     )
                 except ValueError as exc:
+                    with self._diag_lock:
+                        self._dropped_count[side] = self._dropped_count.get(side, 0) + 1
                     logger.warning(
                         "Dropping invalid ManusHandInput frame for %s: %s",
                         side,
@@ -480,6 +499,8 @@ class ManusHandInput:
                     )
                     continue
                 if converted.side != side:
+                    with self._diag_lock:
+                        self._dropped_count[side] = self._dropped_count.get(side, 0) + 1
                     logger.warning(
                         "Dropping mismatched ManusHandInput frame: "
                         "requested %s, got %s",
@@ -489,6 +510,11 @@ class ManusHandInput:
                     continue
                 seq += 1
                 local_latest[side] = (converted, now_bg, seq)
+                with self._diag_lock:
+                    self._side_read_count[side] = self._side_read_count.get(side, 0) + 1
+                    self._side_last_stamp_s[side] = now_bg
+                    stamps = self._side_stamps.setdefault(side, deque(maxlen=32))
+                    stamps.append(now_bg)
                 if frame_key is not None:
                     local_frame_key[side] = frame_key
                 updated = True
@@ -566,6 +592,10 @@ class ManusHandInput:
                             raw_frame, fallback_stamp_s=now_f
                         )
                     except ValueError as exc:
+                        with self._diag_lock:
+                            self._dropped_count[side] = (
+                                self._dropped_count.get(side, 0) + 1
+                            )
                         logger.warning(
                             "Dropping invalid ManusHandInput frame for %s: %s",
                             side,
@@ -573,6 +603,10 @@ class ManusHandInput:
                         )
                     else:
                         if converted.side != side:
+                            with self._diag_lock:
+                                self._dropped_count[side] = (
+                                    self._dropped_count.get(side, 0) + 1
+                                )
                             logger.warning(
                                 "Dropping mismatched ManusHandInput frame: "
                                 "requested %s, got %s",
@@ -582,6 +616,16 @@ class ManusHandInput:
                         else:
                             self._latest[side] = converted
                             self._last_fresh_s[side] = now_f
+                            stamp_clock = float(self._clock_fn())
+                            with self._diag_lock:
+                                self._side_read_count[side] = (
+                                    self._side_read_count.get(side, 0) + 1
+                                )
+                                self._side_last_stamp_s[side] = stamp_clock
+                                stamps = self._side_stamps.setdefault(
+                                    side, deque(maxlen=32)
+                                )
+                                stamps.append(stamp_clock)
                             if frame_key is not None:
                                 self._last_frame_key[side] = frame_key
 
@@ -607,6 +651,57 @@ class ManusHandInput:
         if self._background:
             return self._poll_background(now_f)
         return self._poll_sync(now_f)
+
+    def diagnostics(self) -> dict[ArmSide, InputHealth]:
+        """Return per-side read-only health snapshots without blocking I/O."""
+        now = float(self._clock_fn())
+        out: dict[ArmSide, InputHealth] = {}
+        with self._diag_lock:
+            dropped_by_side = dict(self._dropped_count)
+            reads_by_side = dict(self._side_read_count)
+            last_stamp_by_side = dict(self._side_last_stamp_s)
+            stamps_by_side = {
+                side: tuple(stamps) for side, stamps in self._side_stamps.items()
+            }
+
+        for side in self._sides:
+            poller = self._poller_by_side.get(side)
+            last_stamp = last_stamp_by_side.get(side)
+            stamps = stamps_by_side.get(side, ())
+            sample_age_s = (
+                max(0.0, now - last_stamp) if last_stamp is not None else None
+            )
+            stale = sample_age_s is None or sample_age_s > self._stale_timeout_s
+            hz = 0.0
+            if not stale and len(stamps) >= 2:
+                span = stamps[-1] - stamps[0]
+                if span > 0.0:
+                    hz = (len(stamps) - 1) / span
+
+            if poller is not None:
+                p_health = poller.health(self.name, side, self._stale_timeout_s)
+                alive = p_health.alive
+                error_count = p_health.error_count
+                last_error = p_health.last_error
+            else:
+                alive = self._started and not self._background
+                error_count = 0
+                last_error = None
+
+            out[side] = InputHealth(
+                device=self.name,
+                side=side,
+                alive=alive,
+                hz=hz,
+                sample_age_s=sample_age_s,
+                stale=stale,
+                read_count=reads_by_side.get(side, 0),
+                error_count=error_count,
+                glitch_count=0,
+                dropped_count=dropped_by_side.get(side, 0),
+                last_error=last_error,
+            )
+        return out
 
     def close(self) -> None:
         pollers = list(self._pollers)
