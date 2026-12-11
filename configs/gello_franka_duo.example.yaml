@@ -1,0 +1,55 @@
+# Dual Franka FR3 7-DOF GELLO leader arms (OpenRB-150, Dynamixel Protocol 2.0)
+# Verified against liliang-team/gello-teleoperation and wuphilipp/gello_software.
+#
+# Run `stator-teleop calibrate-gello --preset franka7 --side left --port <PORT> --output <FILE>`
+# and repeat for `--side right` to populate site-specific pi/2 joint_offsets.
+# Leave `gripper` omitted when MANUS/Wuji or Sharpa owns dexterous hands.
+
+arms:
+  - side: left
+    port: /dev/serial/by-id/usb-ROBOTIS_OpenRB-150_4303A73A5157375037202020FF100616-if00
+    baudrate: 57600
+    joint_ids: [1, 2, 3, 4, 5, 6, 7]
+    joint_signs: [1.0, -1.0, 1.0, -1.0, 1.0, 1.0, 1.0]
+    joint_offsets: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    start_joints: [-1.57, -0.80, 1.80, -3.00, 1.40, 1.50, -2.10]
+    joint_names:
+      - left_fr3v2_joint1
+      - left_fr3v2_joint2
+      - left_fr3v2_joint3
+      - left_fr3v2_joint4
+      - left_fr3v2_joint5
+      - left_fr3v2_joint6
+      - left_fr3v2_joint7
+    stale_timeout_s: 0.25
+    max_joint_jump_rad: 0.35
+    disable_torque_on_start: true
+    # Optional GELLO trigger gripper servo (ID 8); omit when MANUS/Wuji owns hands:
+    # gripper:
+    #   motor_id: 8
+    #   open_deg: 20.0
+    #   close_deg: -22.0
+
+  - side: right
+    port: /dev/serial/by-id/usb-ROBOTIS_OpenRB-150_17E84ADC5157375037202020FF10131E-if00
+    baudrate: 57600
+    joint_ids: [1, 2, 3, 4, 5, 6, 7]
+    joint_signs: [1.0, -1.0, 1.0, -1.0, 1.0, 1.0, 1.0]
+    joint_offsets: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    start_joints: [1.57, -0.80, -1.80, -3.00, -1.40, 1.50, 2.10]
+    joint_names:
+      - right_fr3v2_joint1
+      - right_fr3v2_joint2
+      - right_fr3v2_joint3
+      - right_fr3v2_joint4
+      - right_fr3v2_joint5
+      - right_fr3v2_joint6
+      - right_fr3v2_joint7
+    stale_timeout_s: 0.25
+    max_joint_jump_rad: 0.35
+    disable_torque_on_start: true
+    # Optional GELLO trigger gripper servo (ID 8); omit when MANUS/Wuji owns hands:
+    # gripper:
+    #   motor_id: 8
+    #   open_deg: 20.0
+    #   close_deg: -22.0

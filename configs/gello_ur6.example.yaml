@@ -1,0 +1,77 @@
+# Dual UR 6-DOF GELLO leader arms (Dynamixel Protocol 2.0)
+# Verified against official wuphilipp/gello_software/gello/agents/gello_agent.py.
+#
+# Replace port paths with your /dev/serial/by-id/... devices and re-run
+# `stator-teleop calibrate-gello --preset ur6 --side left --port <PORT> --gripper-id 7 --output <FILE>`
+# after any mechanical reassembly.
+
+arms:
+  - side: left
+    port: /dev/ttyUSB0
+    baudrate: 57600
+    joint_ids: [1, 2, 3, 4, 5, 6]
+    joint_signs: [1.0, 1.0, -1.0, 1.0, 1.0, 1.0]
+    # Official UR left offsets: [0, 3*pi/2, pi/2, pi/2, 0, 3*pi/2]
+    joint_offsets:
+      - 0.0
+      - 4.71238898038469
+      - 1.5707963267948966
+      - 1.5707963267948966
+      - 0.0
+      - 4.71238898038469
+    start_joints:
+      - 0.0
+      - -1.5707963267948966
+      - 1.5707963267948966
+      - -1.5707963267948966
+      - -1.5707963267948966
+      - 0.0
+    joint_names:
+      - ur_joint1
+      - ur_joint2
+      - ur_joint3
+      - ur_joint4
+      - ur_joint5
+      - ur_joint6
+    stale_timeout_s: 0.25
+    max_joint_jump_rad: 0.35
+    disable_torque_on_start: true
+    gripper:
+      motor_id: 7
+      open_deg: 20.0
+      close_deg: -22.0
+
+  - side: right
+    port: /dev/ttyUSB1
+    baudrate: 57600
+    joint_ids: [1, 2, 3, 4, 5, 6]
+    joint_signs: [1.0, 1.0, -1.0, 1.0, 1.0, 1.0]
+    # Official UR right offsets: [pi, 5*pi/2, 5*pi/2, 5*pi/2, pi, 3*pi/2]
+    joint_offsets:
+      - 3.141592653589793
+      - 7.853981633974483
+      - 7.853981633974483
+      - 7.853981633974483
+      - 3.141592653589793
+      - 4.71238898038469
+    start_joints:
+      - 0.0
+      - -1.5707963267948966
+      - 1.5707963267948966
+      - -1.5707963267948966
+      - -1.5707963267948966
+      - 0.0
+    joint_names:
+      - ur_joint1
+      - ur_joint2
+      - ur_joint3
+      - ur_joint4
+      - ur_joint5
+      - ur_joint6
+    stale_timeout_s: 0.25
+    max_joint_jump_rad: 0.35
+    disable_torque_on_start: true
+    gripper:
+      motor_id: 7
+      open_deg: 286.0
+      close_deg: 248.0

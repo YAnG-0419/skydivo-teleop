@@ -121,11 +121,14 @@ class ArmJointSample:
     gripped: bool
     stamp_s: float
     joint_names: tuple[str, ...] = ()
+    gripper: float | None = None
 
     def is_valid(self) -> bool:
         if not self.positions or not math.isfinite(self.stamp_s):
             return False
         if self.joint_names and len(self.joint_names) != len(self.positions):
+            return False
+        if self.gripper is not None and not math.isfinite(self.gripper):
             return False
         return all(math.isfinite(v) for v in self.positions)
 

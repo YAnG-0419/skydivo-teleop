@@ -101,6 +101,9 @@ class JsonlInputSidecar:
                     "gripped": bool(sample.gripped),
                     "joint_names": list(sample.joint_names),
                     "positions": [float(v) for v in sample.positions],
+                    "gripper": (
+                        None if sample.gripper is None else float(sample.gripper)
+                    ),
                 }
             )
         else:

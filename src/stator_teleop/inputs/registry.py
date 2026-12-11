@@ -78,7 +78,23 @@ def create_trigger_source(name: str, **kwargs: Any) -> TriggerSource | None:
     return _TRIGGER_SOURCES[name](**kwargs)
 
 
+def _default_gello(**kwargs: Any) -> GelloArmInput:
+    config_path = kwargs.pop("config_path", None)
+    if config_path is not None:
+        return GelloArmInput.from_yaml(config_path, **kwargs)
+    arms = kwargs.pop("arms", None)
+    if arms is not None:
+        return GelloArmInput(arms, **kwargs)
+    raise ValueError(
+        "gello arm input requires config_path (YAML) or arms; "
+        "use 'gello-franka' or 'gello-ur' for built-in defaults"
+    )
+
+
 def _default_gello_franka(**kwargs: Any) -> GelloArmInput:
+    config_path = kwargs.pop("config_path", None)
+    if config_path is not None:
+        return GelloArmInput.from_yaml(config_path, **kwargs)
     left_port = str(kwargs.pop("left_port", "/dev/ttyUSB0"))
     right_port = str(kwargs.pop("right_port", "/dev/ttyUSB1"))
     return GelloArmInput(
@@ -91,6 +107,9 @@ def _default_gello_franka(**kwargs: Any) -> GelloArmInput:
 
 
 def _default_gello_ur(**kwargs: Any) -> GelloArmInput:
+    config_path = kwargs.pop("config_path", None)
+    if config_path is not None:
+        return GelloArmInput.from_yaml(config_path, **kwargs)
     left_port = str(kwargs.pop("left_port", "/dev/ttyUSB0"))
     right_port = str(kwargs.pop("right_port", "/dev/ttyUSB1"))
     return GelloArmInput(
@@ -104,6 +123,7 @@ def _default_gello_ur(**kwargs: Any) -> GelloArmInput:
 
 register_arm_input("synthetic", SyntheticArmInput)
 register_arm_input("pico", PicoArmInput)
+register_arm_input("gello", _default_gello)
 register_arm_input("gello-franka", _default_gello_franka)
 register_arm_input("gello-ur", _default_gello_ur)
 
