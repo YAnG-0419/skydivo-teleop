@@ -68,4 +68,18 @@ class ControlSink(Protocol):
         metadata_update: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]: ...
 
+    def list_tools(self) -> tuple[str, ...]:
+        return ()
+
+    def call_tool(
+        self, name: str, payload: Mapping[str, Any] | None = None
+    ) -> dict[str, Any]: ...
+
+    def disconnect(self) -> None:
+        return None
+
+    @property
+    def lease_error(self) -> Exception | None:
+        return None
+
     def close(self) -> None: ...

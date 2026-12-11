@@ -17,6 +17,7 @@ from stator_teleop.core import (
     ArmSide,
     ArmState,
     ArmTelemetry,
+    ConnectionState,
     EmbodimentProfile,
     EpisodeOutcome,
     EventEntry,
@@ -41,7 +42,7 @@ from stator_teleop.mapping import (
     JointArmMapper,
     resolve_hand_retargeter,
 )
-from stator_teleop.sink import ControlSink, JsonlInputSidecar
+from stator_teleop.sink import ControlSink, JsonlInputSidecar, is_transport_error
 
 logger = logging.getLogger(__name__)
 
@@ -52,6 +53,29 @@ def _trace_scope_cm(trace_id: str) -> AbstractContextManager[str]:
     except ImportError:
         return nullcontext(trace_id)
     return trace_scope(trace_id)
+
+
+@dataclass(frozen=True, slots=True)
+class _ConnectResult:
+    ok: bool
+    generation: int
+    lease_epoch: int = 0
+    tools: tuple[str, ...] = ()
+    error: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class _ToolCallOutcome:
+    tool_name: str
+    ok: bool
+    detail: str
+    transport_error: Exception | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class _ToolActionResult:
+    action: str
+    outcomes: tuple[_ToolCallOutcome, ...]
 
 
 @dataclass
@@ -86,6 +110,8 @@ class TeleopSession:
     ) -> None:
         if config.rate_hz <= 0.0:
             raise ValueError("SessionConfig.rate_hz must be > 0")
+        if config.reconnect_interval_s <= 0.0:
+            raise ValueError("SessionConfig.reconnect_interval_s must be > 0")
         self.profile = profile
         self.config = config
         self.sink = sink
@@ -171,6 +197,25 @@ class TeleopSession:
         self._closed: bool = False
 
         self._telemetry_lock = threading.Lock()
+        self._worker_lock = threading.Lock()
+        self._sink_lifecycle_lock = threading.Lock()
+        self._connection_state: ConnectionState = "disconnected"
+        self._connection_error: str | None = None
+        self._next_retry_at: float | None = None
+        self._next_retry_mono: float | None = None
+        self._has_connected_once: bool = False
+        self._available_tools: tuple[str, ...] = ()
+        self._free_drive_active: bool = False
+        self._pending_action: str | None = None
+        self._connect_generation: int = 0
+        self._connect_in_flight: bool = False
+        self._connect_thread: threading.Thread | None = None
+        self._connect_result: _ConnectResult | None = None
+        self._disconnect_thread: threading.Thread | None = None
+        self._tool_in_flight: bool = False
+        self._tool_thread: threading.Thread | None = None
+        self._tool_result: _ToolActionResult | None = None
+
         self._events: deque[EventEntry] = deque(maxlen=50)
         self._step_ms_sum: float = 0.0
         self._step_ms_count: int = 0
@@ -208,6 +253,482 @@ class TeleopSession:
     @property
     def hands_clutched(self) -> bool:
         return self._hands_clutched
+
+    @property
+    def connection_state(self) -> ConnectionState:
+        return self._connection_state
+
+    @property
+    def free_drive_active(self) -> bool:
+        return self._free_drive_active
+
+    @property
+    def available_tools(self) -> tuple[str, ...]:
+        return self._available_tools
+
+    @property
+    def pending_action(self) -> str | None:
+        return self._pending_action
+
+    def _sink_list_tools(self) -> tuple[str, ...]:
+        list_fn = getattr(self.sink, "list_tools", None)
+        if not callable(list_fn):
+            return ()
+        try:
+            tools = list_fn()
+        except Exception:
+            return ()
+        return tuple(str(t) for t in tools)
+
+    def _sink_call_tool(
+        self, name: str, payload: Mapping[str, Any] | None = None
+    ) -> dict[str, Any]:
+        call_fn = getattr(self.sink, "call_tool", None)
+        if not callable(call_fn):
+            raise RuntimeError(f"ControlSink does not support call_tool({name!r})")
+        result = call_fn(name, dict(payload) if payload is not None else {})
+        return dict(result) if isinstance(result, Mapping) else {}
+
+    def _sink_disconnect(self) -> None:
+        disconnect_fn = getattr(self.sink, "disconnect", None)
+        if callable(disconnect_fn):
+            try:
+                disconnect_fn()
+            except Exception:
+                pass
+            return
+        try:
+            self.sink.close()
+        except Exception:
+            pass
+
+    def _sink_lease_error(self) -> Exception | None:
+        err = getattr(self.sink, "lease_error", None)
+        return err if isinstance(err, Exception) else None
+
+    def _matching_arm_tools(self, suffix: str) -> tuple[str, ...]:
+        return tuple(
+            tool_name
+            for side in ("left", "right")
+            if (tool_name := f"arm.{side}.{suffix}") in self._available_tools
+        )
+
+    def _clutch_arms_locally(self, sides: Sequence[ArmSide] | None = None) -> None:
+        target_sides = (
+            list(self._arm_mappers.keys())
+            if sides is None
+            else [s for s in sides if s in self._arm_mappers]
+        )
+        for side in target_sides:
+            self._clutch_override[side] = False
+            self.grip_released[side] = False
+            self._arm_mappers[side].set_clutched()
+        if sides is None:
+            self._global_pedal_clutched = False
+        else:
+            self._global_pedal_clutched = any(self._clutch_override.values())
+
+    def _clutch_all_locally(self) -> None:
+        self._clutch_arms_locally()
+        self._hands_clutched = True
+        self._hand_only_disengaged = True
+        self._reset_hand_retargeters()
+
+    def _close_local_adapters(self) -> None:
+        for adapter in (self._arm_input, self._hand_input, *self._triggers):
+            if adapter is not None:
+                try:
+                    adapter.close()
+                except Exception:
+                    pass
+
+    def _launch_connect_worker(self) -> None:
+        with self._worker_lock:
+            if self._connect_in_flight or self._closed:
+                return
+            self._connect_in_flight = True
+            self._connect_result = None
+            generation = self._connect_generation
+        with self._telemetry_lock:
+            self._connection_state = "connecting"
+            self._next_retry_at = None
+            self._next_retry_mono = None
+        if self.phase != "stopped":
+            self.phase = "connecting"
+        trace_id = self._ensure_trace_id()
+        thread = threading.Thread(
+            target=self._connect_worker,
+            args=(generation, trace_id),
+            name="teleop-sink-connect",
+            daemon=True,
+        )
+        with self._worker_lock:
+            self._connect_thread = thread
+        thread.start()
+
+    def _connect_worker(self, generation: int, trace_id: str) -> None:
+        result: _ConnectResult
+        with _trace_scope_cm(trace_id):
+            with self._sink_lifecycle_lock:
+                if self._closed or generation != self._connect_generation:
+                    with self._worker_lock:
+                        self._connect_in_flight = False
+                    return
+                try:
+                    self.sink.connect()
+                    epoch = self.sink.acquire_lease(
+                        mode=self.config.acquire_mode,
+                        stop_on_takeover=self.config.stop_on_takeover,
+                    )
+                    tools = self._sink_list_tools()
+                    active_groups = self._active_groups()
+                    if active_groups:
+                        self.sink.start_servo(
+                            active_groups, ttl_s=self.config.servo_ttl_s
+                        )
+                    if self._closed or generation != self._connect_generation:
+                        self._sink_disconnect()
+                        with self._worker_lock:
+                            self._connect_in_flight = False
+                        return
+                    result = _ConnectResult(
+                        ok=True,
+                        generation=generation,
+                        lease_epoch=epoch,
+                        tools=tools,
+                        error=None,
+                    )
+                except Exception as exc:
+                    self._sink_disconnect()
+                    result = _ConnectResult(
+                        ok=False,
+                        generation=generation,
+                        error=f"{type(exc).__name__}: {exc}",
+                    )
+        with self._worker_lock:
+            self._connect_in_flight = False
+            if generation == self._connect_generation and not self._closed:
+                self._connect_result = result
+
+    def _launch_disconnect_worker(self) -> None:
+        def _run_disconnect() -> None:
+            with self._sink_lifecycle_lock:
+                self._sink_disconnect()
+
+        thread = threading.Thread(
+            target=_run_disconnect,
+            name="teleop-sink-disconnect",
+            daemon=True,
+        )
+        with self._worker_lock:
+            self._disconnect_thread = thread
+        thread.start()
+
+    def _drain_connect_result(self, tick_s: float) -> None:
+        with self._worker_lock:
+            result = self._connect_result
+            self._connect_result = None
+        if result is None or result.generation != self._connect_generation:
+            return
+
+        if result.ok:
+            was_reconnect = self._has_connected_once
+            self._has_connected_once = True
+            self.stats.lease_epoch = result.lease_epoch
+            with self._telemetry_lock:
+                self._connection_state = "connected"
+                self._connection_error = None
+                self._next_retry_at = None
+                self._next_retry_mono = None
+                self._available_tools = result.tools
+                self._free_drive_active = False
+            self.phase = "running"
+            if was_reconnect or self.config.start_clutched:
+                self._clutch_all_locally()
+            verb = "Reconnected" if was_reconnect else "Connected"
+            self._record_event(
+                "INFO",
+                "session",
+                f"{verb} to {self.config.target} (lease={result.lease_epoch}, tools={len(result.tools)})",
+            )
+            logger.info(
+                "%s to %s (profile=%s lease_epoch=%d tools=%d)",
+                verb,
+                self.config.target,
+                self.profile.name,
+                result.lease_epoch,
+                len(result.tools),
+            )
+            if (
+                not was_reconnect
+                and self.config.recording.enabled
+                and not self.recording_active
+            ):
+                try:
+                    self.start_episode(run_id=self.config.recording.run_id)
+                except Exception as exc:
+                    self._handle_sink_error(
+                        exc, tick_s=tick_s, context="start_episode", clutch_arms=False
+                    )
+            return
+
+        retry_s = self.config.reconnect_interval_s
+        with self._telemetry_lock:
+            self._connection_state = "reconnecting"
+            self._connection_error = result.error
+            self._next_retry_at = tick_s + retry_s
+            self._next_retry_mono = time.monotonic() + retry_s
+        self.phase = "connecting"
+        self._record_event(
+            "WARN",
+            "connection",
+            f"Server unreachable ({result.error}); retrying in {retry_s:.1f}s",
+        )
+        logger.warning(
+            "Connect to %s failed (%s); retrying in %.1fs",
+            self.config.target,
+            result.error,
+            retry_s,
+        )
+
+    def _launch_tool_worker(
+        self,
+        *,
+        action: str,
+        pending_label: str,
+        calls: Sequence[tuple[str, dict[str, Any]]],
+        pre_stop_groups: Sequence[str] = (),
+    ) -> None:
+        with self._worker_lock:
+            if self._tool_in_flight or self._closed:
+                return
+            self._tool_in_flight = True
+            self._tool_result = None
+        with self._telemetry_lock:
+            self._pending_action = pending_label
+        trace_id = self._ensure_trace_id()
+        call_list = tuple((name, dict(payload)) for name, payload in calls)
+        stop_groups = tuple(pre_stop_groups)
+        thread = threading.Thread(
+            target=self._tool_worker,
+            args=(action, call_list, stop_groups, trace_id),
+            name=f"teleop-tool-{action}",
+            daemon=True,
+        )
+        with self._worker_lock:
+            self._tool_thread = thread
+        thread.start()
+
+    def _tool_worker(
+        self,
+        action: str,
+        calls: tuple[tuple[str, dict[str, Any]], ...],
+        pre_stop_groups: tuple[str, ...],
+        trace_id: str,
+    ) -> None:
+        outcomes: list[_ToolCallOutcome] = []
+        with _trace_scope_cm(trace_id):
+            if pre_stop_groups:
+                try:
+                    self.sink.stop("controlled_stop", groups=pre_stop_groups)
+                except Exception as exc:
+                    if is_transport_error(exc):
+                        outcomes.append(
+                            _ToolCallOutcome(
+                                tool_name="stop",
+                                ok=False,
+                                detail=str(exc),
+                                transport_error=exc,
+                            )
+                        )
+                        with self._worker_lock:
+                            self._tool_in_flight = False
+                            if not self._closed:
+                                self._tool_result = _ToolActionResult(
+                                    action=action, outcomes=tuple(outcomes)
+                                )
+                        return
+                    logger.warning(
+                        "Best-effort stop before %s ignored non-transport error: %s",
+                        action,
+                        exc,
+                    )
+
+            for tool_name, payload in calls:
+                if self._closed:
+                    break
+                try:
+                    res = self._sink_call_tool(tool_name, payload)
+                    msg = str(res.get("message") or "ok")
+                    outcomes.append(
+                        _ToolCallOutcome(tool_name=tool_name, ok=True, detail=msg)
+                    )
+                except Exception as exc:
+                    outcomes.append(
+                        _ToolCallOutcome(
+                            tool_name=tool_name,
+                            ok=False,
+                            detail=str(exc),
+                            transport_error=exc if is_transport_error(exc) else None,
+                        )
+                    )
+                    if is_transport_error(exc):
+                        break
+
+        with self._worker_lock:
+            self._tool_in_flight = False
+            if not self._closed:
+                self._tool_result = _ToolActionResult(
+                    action=action, outcomes=tuple(outcomes)
+                )
+
+    def _drain_tool_result(self, tick_s: float) -> None:
+        with self._worker_lock:
+            result = self._tool_result
+            self._tool_result = None
+        if result is None:
+            return
+
+        with self._telemetry_lock:
+            self._pending_action = None
+
+        transport_err: Exception | None = None
+        for outcome in result.outcomes:
+            if outcome.ok:
+                self._record_event(
+                    "INFO", "tool", f"{outcome.tool_name}: {outcome.detail}"
+                )
+                logger.info("Tool %s succeeded: %s", outcome.tool_name, outcome.detail)
+            else:
+                self._record_event(
+                    "WARN", "tool", f"{outcome.tool_name} failed: {outcome.detail}"
+                )
+                logger.warning("Tool %s failed: %s", outcome.tool_name, outcome.detail)
+                if outcome.transport_error is not None and transport_err is None:
+                    transport_err = outcome.transport_error
+
+        if transport_err is not None:
+            self._handle_transport_drop(transport_err, tick_s, context=result.action)
+            return
+
+        any_ok = any(o.ok for o in result.outcomes)
+        all_ok = bool(result.outcomes) and all(o.ok for o in result.outcomes)
+        if result.action == "recover_arms":
+            if any_ok:
+                with self._telemetry_lock:
+                    self._free_drive_active = False
+        elif result.action == "teach_on":
+            if any_ok:
+                with self._telemetry_lock:
+                    self._free_drive_active = True
+                if all_ok:
+                    self._record_event(
+                        "INFO",
+                        "teach",
+                        "Teach mode (free-drive) ON — arms safe to move by hand; press 'g' to exit",
+                    )
+                else:
+                    self._record_event(
+                        "WARN",
+                        "teach",
+                        "Teach mode partially enabled; press 'g' to exit before engaging arms",
+                    )
+        elif result.action == "teach_off":
+            if all_ok:
+                with self._telemetry_lock:
+                    self._free_drive_active = False
+                self._clutch_arms_locally()
+                self._record_event(
+                    "INFO",
+                    "teach",
+                    "Teach mode OFF — arms clutched and holding in place",
+                )
+            else:
+                self._record_event(
+                    "WARN",
+                    "teach",
+                    "Teach mode disable failed on at least one arm; retry 'g' or recover 'f'",
+                )
+
+    def _handle_transport_drop(
+        self, exc: Exception, tick_s: float, *, context: str
+    ) -> None:
+        if self._connection_state == "reconnecting" and self.phase == "connecting":
+            return
+        self._clutch_all_locally()
+        if self.recording_active:
+            if self.sidecar is not None:
+                try:
+                    self.sidecar.close()
+                except Exception:
+                    pass
+                self.sidecar = None
+            self.recording_active = False
+            self.active_run_id = None
+            with self._telemetry_lock:
+                self._recording_started_monotonic_s = None
+            self._record_event(
+                "WARN",
+                "recorder",
+                "Recording interrupted by server disconnect; local sidecar closed",
+            )
+
+        retry_s = self.config.reconnect_interval_s
+        err_text = f"{type(exc).__name__}: {exc}"
+        with self._worker_lock:
+            self._connect_generation += 1
+            self._connect_result = None
+        with self._telemetry_lock:
+            self._connection_state = "reconnecting"
+            self._connection_error = err_text
+            self._next_retry_at = tick_s + retry_s
+            self._next_retry_mono = time.monotonic() + retry_s
+            self._free_drive_active = False
+            self._pending_action = None
+            self._hand_active = {side: False for side in self.profile.hands}
+        self.phase = "connecting"
+        self._record_event(
+            "ERROR",
+            "connection",
+            f"Disconnected during {context} ({err_text}); clutching safely, retrying in {retry_s:.1f}s",
+        )
+        logger.error(
+            "Transport/lease drop during %s (%s); clutching safely and reconnecting in %.1fs",
+            context,
+            err_text,
+            retry_s,
+        )
+        self._launch_disconnect_worker()
+
+    def _handle_sink_error(
+        self,
+        exc: Exception,
+        *,
+        tick_s: float,
+        context: str,
+        sides: Sequence[ArmSide] | None = None,
+        clutch_arms: bool = True,
+    ) -> bool:
+        """Handle a sink RPC exception without crashing the session.
+
+        Returns True if the error caused a transport disconnect transition.
+        """
+        if is_transport_error(exc):
+            self._handle_transport_drop(exc, tick_s, context=context)
+            return True
+        if clutch_arms:
+            self._clutch_arms_locally(sides)
+        self._record_event(
+            "WARN",
+            "sink",
+            f"{context} failed ({exc}) — press 'f' to recover or 'g' for teach mode",
+        )
+        logger.warning(
+            "Non-transport sink error during %s: %s (arms clutched; press 'f' to recover or 'g' for teach mode)",
+            context,
+            exc,
+        )
+        return False
 
     def _active_arm_groups(self) -> tuple[str, ...]:
         if self._arm_input is None:
@@ -262,20 +783,10 @@ class TeleopSession:
             self._events.append(entry)
 
     def start(self) -> None:
-        if self.phase == "running":
+        if self.phase in ("running", "connecting"):
             return
         self._closed = False
         trace_id = self._ensure_trace_id()
-        self.sink.connect()
-        epoch = self.sink.acquire_lease(
-            mode=self.config.acquire_mode,
-            stop_on_takeover=self.config.stop_on_takeover,
-        )
-        self.stats.lease_epoch = epoch
-
-        active_groups = self._active_groups()
-        if active_groups:
-            self.sink.start_servo(active_groups, ttl_s=self.config.servo_ttl_s)
 
         if self._arm_input is not None:
             self._arm_input.start()
@@ -284,6 +795,56 @@ class TeleopSession:
         for trigger in self._triggers:
             trigger.start()
 
+        if self.config.wait_for_server:
+            with self._telemetry_lock:
+                self._connection_state = "connecting"
+                self._connection_error = None
+                self._next_retry_at = None
+                self._next_retry_mono = None
+                self._available_tools = ()
+                self._free_drive_active = False
+                self._pending_action = None
+            self.phase = "connecting"
+            self._record_event(
+                "INFO",
+                "session",
+                f"Connecting to {self.config.target} (profile={self.profile.name} trace={trace_id})",
+            )
+            logger.info(
+                "TeleopSession starting non-blocking connect (profile=%s target=%s trace_id=%s triggers=%s)",
+                self.profile.name,
+                self.config.target,
+                trace_id,
+                [t.name for t in self._triggers],
+            )
+            self._launch_connect_worker()
+            return
+
+        try:
+            self.sink.connect()
+            epoch = self.sink.acquire_lease(
+                mode=self.config.acquire_mode,
+                stop_on_takeover=self.config.stop_on_takeover,
+            )
+            self.stats.lease_epoch = epoch
+            tools = self._sink_list_tools()
+
+            active_groups = self._active_groups()
+            if active_groups:
+                self.sink.start_servo(active_groups, ttl_s=self.config.servo_ttl_s)
+        except Exception:
+            self._close_local_adapters()
+            raise
+
+        self._has_connected_once = True
+        with self._telemetry_lock:
+            self._connection_state = "connected"
+            self._connection_error = None
+            self._next_retry_at = None
+            self._next_retry_mono = None
+            self._available_tools = tools
+            self._free_drive_active = False
+            self._pending_action = None
         self.phase = "running"
         self._record_event(
             "INFO",
@@ -307,7 +868,10 @@ class TeleopSession:
         if self.sidecar is not None and not self.sidecar.closed:
             self.sidecar.write_trigger(event)
 
-    def _engage_clutch(self, event: TriggerEvent) -> None:
+    def _engage_clutch(
+        self, event: TriggerEvent, *, tick_s: float | None = None
+    ) -> None:
+        now_s = event.stamp_s if tick_s is None else tick_s
         sides = self._target_sides(event.side)
         if event.side is None:
             self._global_pedal_clutched = True
@@ -319,12 +883,20 @@ class TeleopSession:
             if mapper.state != "engaged":
                 mapper.begin_align()
         if self.recording_active:
-            self.sink.mark_recording(
-                "clutch_engage",
-                {"source": event.source, "side": event.side},
-            )
+            try:
+                self.sink.mark_recording(
+                    "clutch_engage",
+                    {"source": event.source, "side": event.side},
+                )
+            except Exception as exc:
+                self._handle_sink_error(
+                    exc, tick_s=now_s, context="mark_recording", clutch_arms=False
+                )
 
-    def _release_clutch(self, event: TriggerEvent) -> None:
+    def _release_clutch(
+        self, event: TriggerEvent, *, tick_s: float | None = None
+    ) -> None:
+        now_s = event.stamp_s if tick_s is None else tick_s
         sides = self._target_sides(event.side)
         for side in sides:
             self._clutch_override[side] = False
@@ -343,19 +915,154 @@ class TeleopSession:
             include_hands=include_hands,
         )
         if stop_groups or include_hands:
-            self.sink.stop("controlled_stop", groups=stop_groups or None)
+            try:
+                self.sink.stop("controlled_stop", groups=stop_groups or None)
+            except Exception as exc:
+                if self._handle_sink_error(
+                    exc, tick_s=now_s, context="stop", sides=sides
+                ):
+                    return
         if include_hands:
             self._reset_hand_retargeters(None if event.side is None else (event.side,))
 
         if self.recording_active:
-            self.sink.mark_recording(
-                "clutch_release",
-                {"source": event.source, "side": event.side},
-            )
+            try:
+                self.sink.mark_recording(
+                    "clutch_release",
+                    {"source": event.source, "side": event.side},
+                )
+            except Exception as exc:
+                self._handle_sink_error(
+                    exc, tick_s=now_s, context="mark_recording", clutch_arms=False
+                )
 
-    def _handle_trigger(self, event: TriggerEvent) -> bool:
+    def _handle_trigger(
+        self, event: TriggerEvent, *, tick_s: float | None = None
+    ) -> bool:
         """Process a single TriggerEvent. Returns False if the session stopped."""
+        now_s = event.stamp_s if tick_s is None else tick_s
         kind = event.kind
+        source = event.source or "trigger"
+
+        if kind == "stop":
+            self._write_sidecar_trigger(event)
+            self._clutch_all_locally()
+            if self._connection_state == "connected":
+                try:
+                    self.sink.stop(
+                        "controlled_stop", groups=self._active_groups() or None
+                    )
+                except Exception as exc:
+                    logger.warning("Ignoring stop RPC error during shutdown: %s", exc)
+            self.phase = "stopped"
+            self._record_event("INFO", source, "Trigger stop: stopping session")
+            logger.info(
+                "Trigger %s (source=%s): stopping session",
+                kind,
+                event.source,
+            )
+            return False
+
+        if kind == "reconnect":
+            self._write_sidecar_trigger(event)
+            if self._connection_state == "connected":
+                self._record_event("INFO", source, "Already connected to server")
+            elif self._connect_in_flight:
+                self._record_event("INFO", source, "Connect attempt already in flight")
+            else:
+                self._record_event(
+                    "INFO", source, f"Reconnecting to {self.config.target} now"
+                )
+                self._launch_connect_worker()
+            return True
+
+        if self._connection_state != "connected":
+            self._record_event(
+                "WARN",
+                source,
+                f"Ignoring {kind}: server not connected (press 'x' to retry or 'q' to quit)",
+            )
+            return True
+
+        if kind == "recover_arms":
+            self._write_sidecar_trigger(event)
+            if self._tool_in_flight:
+                self._record_event(
+                    "WARN",
+                    source,
+                    f"Action already in progress: {self._pending_action}",
+                )
+                return True
+            self._clutch_arms_locally()
+            recover_tools = self._matching_arm_tools("recover")
+            if not recover_tools:
+                self._record_event(
+                    "WARN", source, "No arm.*.recover tools exposed by workcell"
+                )
+                return True
+            self._record_event(
+                "INFO",
+                source,
+                f"Recovering arms ({', '.join(recover_tools)})...",
+            )
+            self._launch_tool_worker(
+                action="recover_arms",
+                pending_label="RECOVERING",
+                calls=[(name, {}) for name in recover_tools],
+            )
+            return True
+
+        if kind == "teach_toggle":
+            self._write_sidecar_trigger(event)
+            if self._tool_in_flight:
+                self._record_event(
+                    "WARN",
+                    source,
+                    f"Action already in progress: {self._pending_action}",
+                )
+                return True
+            fd_tools = self._matching_arm_tools("free_drive")
+            if not fd_tools:
+                self._record_event(
+                    "WARN", source, "No arm.*.free_drive tools exposed by workcell"
+                )
+                return True
+            if not self._free_drive_active:
+                self._clutch_arms_locally()
+                self._record_event(
+                    "INFO",
+                    source,
+                    f"Enabling teach mode ({', '.join(fd_tools)})...",
+                )
+                self._launch_tool_worker(
+                    action="teach_on",
+                    pending_label="TEACH ON",
+                    calls=[(name, {"data": True}) for name in fd_tools],
+                    pre_stop_groups=self._active_arm_groups(),
+                )
+            else:
+                self._record_event(
+                    "INFO",
+                    source,
+                    f"Disabling teach mode ({', '.join(fd_tools)})...",
+                )
+                self._launch_tool_worker(
+                    action="teach_off",
+                    pending_label="TEACH OFF",
+                    calls=[(name, {"data": False}) for name in fd_tools],
+                )
+            return True
+
+        if (self._free_drive_active or self._pending_action == "TEACH ON") and kind in (
+            "clutch_hold",
+            "clutch_toggle",
+            "left_clutch_toggle",
+            "right_clutch_toggle",
+        ):
+            self._record_event(
+                "WARN", source, "Exit teach mode (g) before engaging arms"
+            )
+            return True
 
         if kind == "episode_start" or (
             kind == "record_toggle" and not self.recording_active
@@ -365,22 +1072,31 @@ class TeleopSession:
                 run_id = payload.get("run_id")
                 extra_tags = payload.get("tags")
                 extra_metadata = payload.get("metadata")
-                self.start_episode(
-                    run_id=str(run_id) if run_id is not None else None,
-                    extra_tags=extra_tags if isinstance(extra_tags, Mapping) else None,
-                    extra_metadata=(
-                        extra_metadata if isinstance(extra_metadata, Mapping) else None
-                    ),
-                )
+                try:
+                    self.start_episode(
+                        run_id=str(run_id) if run_id is not None else None,
+                        extra_tags=extra_tags
+                        if isinstance(extra_tags, Mapping)
+                        else None,
+                        extra_metadata=(
+                            extra_metadata
+                            if isinstance(extra_metadata, Mapping)
+                            else None
+                        ),
+                    )
+                except Exception as exc:
+                    self._handle_sink_error(
+                        exc, tick_s=now_s, context="start_episode", clutch_arms=False
+                    )
             self._write_sidecar_trigger(event)
             return True
 
         self._write_sidecar_trigger(event)
 
         if kind == "clutch_hold":
-            self._engage_clutch(event)
+            self._engage_clutch(event, tick_s=now_s)
         elif kind == "clutch_release":
-            self._release_clutch(event)
+            self._release_clutch(event, tick_s=now_s)
         elif kind == "clutch_toggle":
             sides = self._target_sides(event.side)
             if sides:
@@ -392,9 +1108,9 @@ class TeleopSession:
             else:
                 engaged = self.pedal_clutched
             if engaged:
-                self._release_clutch(event)
+                self._release_clutch(event, tick_s=now_s)
             else:
-                self._engage_clutch(event)
+                self._engage_clutch(event, tick_s=now_s)
         elif kind in ("left_clutch_toggle", "right_clutch_toggle"):
             side: ArmSide = "left" if kind == "left_clutch_toggle" else "right"
             side_event = TriggerEvent(
@@ -412,102 +1128,129 @@ class TeleopSession:
                     for s in sides
                 )
                 if engaged:
-                    self._release_clutch(side_event)
+                    self._release_clutch(side_event, tick_s=now_s)
                 else:
-                    self._engage_clutch(side_event)
+                    self._engage_clutch(side_event, tick_s=now_s)
         elif kind == "hand_clutch_toggle":
             self._hands_independent = True
             if self._hands_clutched:
                 self._hands_clutched = False
                 self._hand_only_disengaged = False
                 if self.recording_active:
-                    self.sink.mark_recording(
-                        "hand_clutch_engage",
-                        {"source": event.source, "side": event.side},
-                    )
+                    try:
+                        self.sink.mark_recording(
+                            "hand_clutch_engage",
+                            {"source": event.source, "side": event.side},
+                        )
+                    except Exception as exc:
+                        self._handle_sink_error(
+                            exc,
+                            tick_s=now_s,
+                            context="mark_recording",
+                            clutch_arms=False,
+                        )
             else:
                 self._hands_clutched = True
                 self._hand_only_disengaged = True
                 hand_groups = self._active_hand_groups()
                 if hand_groups:
-                    self.sink.stop("controlled_stop", groups=hand_groups)
+                    try:
+                        self.sink.stop("controlled_stop", groups=hand_groups)
+                    except Exception as exc:
+                        if self._handle_sink_error(
+                            exc, tick_s=now_s, context="stop", clutch_arms=False
+                        ):
+                            return True
                 self._reset_hand_retargeters()
                 if self.recording_active:
-                    self.sink.mark_recording(
-                        "hand_clutch_release",
-                        {"source": event.source, "side": event.side},
-                    )
+                    try:
+                        self.sink.mark_recording(
+                            "hand_clutch_release",
+                            {"source": event.source, "side": event.side},
+                        )
+                    except Exception as exc:
+                        self._handle_sink_error(
+                            exc,
+                            tick_s=now_s,
+                            context="mark_recording",
+                            clutch_arms=False,
+                        )
         elif kind == "record_toggle":
             if self.recording_active:
                 reason = event.payload.get("outcome_reason")
-                self.stop_episode(
-                    outcome="success",
-                    outcome_reason=str(reason) if reason is not None else None,
-                )
+                try:
+                    self.stop_episode(
+                        outcome="success",
+                        outcome_reason=str(reason) if reason is not None else None,
+                    )
+                except Exception as exc:
+                    self._handle_sink_error(
+                        exc, tick_s=now_s, context="stop_episode", clutch_arms=False
+                    )
         elif kind == "takeover":
-            epoch = self.sink.acquire_lease(
-                mode="takeover",
-                stop_on_takeover=True,
-            )
-            self.stats.lease_epoch = epoch
-            self.stats.takeovers += 1
-            active_groups = self._active_groups()
-            if active_groups:
-                self.sink.start_servo(active_groups, ttl_s=self.config.servo_ttl_s)
-            for mapper in self._arm_mappers.values():
-                if mapper.state == "engaged":
-                    mapper.begin_align()
-            if self.recording_active:
-                self.sink.mark_recording(
-                    "takeover",
-                    {"source": event.source, "lease_epoch": epoch},
+            try:
+                epoch = self.sink.acquire_lease(
+                    mode="takeover",
+                    stop_on_takeover=True,
                 )
+                self.stats.lease_epoch = epoch
+                self.stats.takeovers += 1
+                active_groups = self._active_groups()
+                if active_groups:
+                    self.sink.start_servo(active_groups, ttl_s=self.config.servo_ttl_s)
+                for mapper in self._arm_mappers.values():
+                    if mapper.state == "engaged":
+                        mapper.begin_align()
+                if self.recording_active:
+                    self.sink.mark_recording(
+                        "takeover",
+                        {"source": event.source, "lease_epoch": epoch},
+                    )
+            except Exception as exc:
+                self._handle_sink_error(exc, tick_s=now_s, context="takeover")
+                return True
         elif kind == "episode_success":
             if self.recording_active:
                 reason = event.payload.get("outcome_reason")
-                self.stop_episode(
-                    outcome="success",
-                    outcome_reason=str(reason) if reason is not None else None,
-                )
+                try:
+                    self.stop_episode(
+                        outcome="success",
+                        outcome_reason=str(reason) if reason is not None else None,
+                    )
+                except Exception as exc:
+                    self._handle_sink_error(
+                        exc, tick_s=now_s, context="stop_episode", clutch_arms=False
+                    )
         elif kind == "episode_discard":
             if self.recording_active:
                 reason = event.payload.get("outcome_reason")
-                self.stop_episode(
-                    outcome="discard",
-                    outcome_reason=(
-                        str(reason) if reason is not None else "operator_discard"
-                    ),
-                )
+                try:
+                    self.stop_episode(
+                        outcome="discard",
+                        outcome_reason=(
+                            str(reason) if reason is not None else "operator_discard"
+                        ),
+                    )
+                except Exception as exc:
+                    self._handle_sink_error(
+                        exc, tick_s=now_s, context="stop_episode", clutch_arms=False
+                    )
         elif kind == "mode_next":
             if self.recording_active:
-                self.sink.mark_recording(
-                    "mode_next",
-                    {"source": event.source, "payload": dict(event.payload)},
-                )
-        elif kind == "stop":
-            for side, mapper in self._arm_mappers.items():
-                mapper.set_clutched()
-                self._clutch_override[side] = False
-            self._global_pedal_clutched = False
-            self._hands_clutched = True
-            self._hand_only_disengaged = True
-            self._reset_hand_retargeters()
-            self.sink.stop("controlled_stop", groups=self._active_groups() or None)
-            self.phase = "stopped"
-            self._record_event(
-                "INFO", event.source or "trigger", "Trigger stop: stopping session"
-            )
-            logger.info(
-                "Trigger %s (source=%s): stopping session",
-                kind,
-                event.source,
-            )
-            return False
+                try:
+                    self.sink.mark_recording(
+                        "mode_next",
+                        {"source": event.source, "payload": dict(event.payload)},
+                    )
+                except Exception as exc:
+                    self._handle_sink_error(
+                        exc, tick_s=now_s, context="mark_recording", clutch_arms=False
+                    )
 
         side_suffix = f" side={event.side}" if event.side is not None else ""
         self._record_event(
             "INFO",
-            event.source or "trigger",
+            source,
             f"{kind}{side_suffix} -> arms={self.arm_states} hands={'HOLD' if self._hands_clutched else 'LIVE'}",
         )
         logger.info(
@@ -623,7 +1366,7 @@ class TeleopSession:
         return retargeter
 
     def step(self, now_s: float | None = None) -> TeleopCommand | None:
-        if self.phase != "running":
+        if self.phase not in ("connecting", "running"):
             return None
 
         step_t0 = time.perf_counter()
@@ -631,14 +1374,36 @@ class TeleopSession:
             tick_s = time.monotonic() if now_s is None else float(now_s)
             self.stats.ticks += 1
 
+            self._drain_connect_result(tick_s)
+            self._drain_tool_result(tick_s)
+
+            if self._connection_state == "connected":
+                lease_err = self._sink_lease_error()
+                if lease_err is not None:
+                    self._handle_transport_drop(lease_err, tick_s, context="lease")
+
             for trigger in self._triggers:
                 for event in trigger.poll(tick_s):
-                    if not self._handle_trigger(event):
+                    if not self._handle_trigger(event, tick_s=tick_s):
                         return None
+
+            if self._connection_state != "connected":
+                if self._arm_input is not None:
+                    self._arm_input.poll(tick_s)
+                if self._hand_input is not None:
+                    self._hand_input.poll(tick_s)
+                if (
+                    not self._connect_in_flight
+                    and self._next_retry_at is not None
+                    and tick_s >= self._next_retry_at
+                ):
+                    self._launch_connect_worker()
+                return TeleopCommand()
 
             arm_targets: dict[str, Pose] = {}
             arm_joint_targets: dict[str, tuple[float, ...]] = {}
             hand_targets: dict[str, tuple[float, ...]] = {}
+            teach_locked = self._free_drive_active or self._pending_action == "TEACH ON"
 
             if self._arm_input is not None:
                 arm_samples = self._arm_input.poll(tick_s)
@@ -654,6 +1419,8 @@ class TeleopSession:
                     if sample is None:
                         continue
 
+                    if teach_locked:
+                        continue
                     if self._clutch_override[side]:
                         if mapper.state == "clutched":
                             mapper.begin_align()
@@ -674,7 +1441,16 @@ class TeleopSession:
                             mapper.begin_align()
 
                 if groups_to_stop:
-                    self.sink.stop("controlled_stop", groups=groups_to_stop)
+                    try:
+                        self.sink.stop("controlled_stop", groups=groups_to_stop)
+                    except Exception as exc:
+                        if self._handle_sink_error(
+                            exc,
+                            tick_s=tick_s,
+                            context="stop",
+                            sides=disengaged_sides,
+                        ):
+                            return TeleopCommand()
                 if disengaged_sides and not self._hands_independent:
                     self._reset_hand_retargeters(disengaged_sides)
 
@@ -682,11 +1458,16 @@ class TeleopSession:
                     self._arm_mappers[side].state == "aligning"
                     for side in self.profile.arms
                 )
-                snapshot = (
-                    self.sink.observe(self.profile.arm_groups(), ())
-                    if any_aligning
-                    else None
-                )
+                snapshot = None
+                if any_aligning:
+                    try:
+                        snapshot = self.sink.observe(self.profile.arm_groups(), ())
+                    except Exception as exc:
+                        if self._handle_sink_error(
+                            exc, tick_s=tick_s, context="observe"
+                        ):
+                            return TeleopCommand()
+                        snapshot = None
 
                 paused_groups: list[str] = []
                 paused_sides: list[ArmSide] = []
@@ -749,7 +1530,13 @@ class TeleopSession:
                         paused_sides.append(side)
 
                 if paused_groups:
-                    self.sink.stop("controlled_stop", groups=paused_groups)
+                    try:
+                        self.sink.stop("controlled_stop", groups=paused_groups)
+                    except Exception as exc:
+                        if self._handle_sink_error(
+                            exc, tick_s=tick_s, context="stop", sides=paused_sides
+                        ):
+                            return TeleopCommand()
                 if paused_sides and not self._hands_independent:
                     self._reset_hand_retargeters(paused_sides)
 
@@ -805,7 +1592,23 @@ class TeleopSession:
                 max_joint_step_rad=self.config.max_joint_step_rad,
             )
             if not cmd.is_empty():
-                self.sink.send_servo(cmd)
+                try:
+                    self.sink.send_servo(cmd)
+                except Exception as exc:
+                    affected_sides = [
+                        side
+                        for side, arm_prof in self.profile.arms.items()
+                        if arm_prof.group in cmd.arm_poses
+                        or arm_prof.group in cmd.arm_joints
+                    ]
+                    if self._handle_sink_error(
+                        exc,
+                        tick_s=tick_s,
+                        context="send_servo",
+                        sides=affected_sides or None,
+                    ):
+                        return TeleopCommand()
+                    return None
                 self.stats.commands_sent += 1
                 return cmd
             return None
@@ -846,6 +1649,12 @@ class TeleopSession:
             hand_last_positions = dict(self._hand_last_positions)
             hand_retarget_drops = dict(self._hand_retarget_drops)
             hand_active = dict(self._hand_active)
+            conn_state = self._connection_state
+            conn_error = self._connection_error
+            next_retry_mono = self._next_retry_mono
+            free_drive_active = self._free_drive_active
+            available_tools = self._available_tools
+            pending_action = self._pending_action
 
         actual_hz = 0.0
         if len(stamps) >= 2:
@@ -866,6 +1675,9 @@ class TeleopSession:
         arms: dict[ArmSide, ArmTelemetry] = {}
         for side, arm_prof in self.profile.arms.items():
             mapper = self._arm_mappers[side]
+            arm_free_drive = bool(
+                free_drive_active and f"arm.{side}.free_drive" in available_tools
+            )
             if isinstance(mapper, JointArmMapper):
                 arms[side] = ArmTelemetry(
                     side=side,
@@ -879,6 +1691,7 @@ class TeleopSession:
                     delta_clamped=mapper.delta_clamped,
                     target_joints=mapper.last_target_positions,
                     input_health=arm_diag.get(side),
+                    free_drive=arm_free_drive,
                 )
             else:
                 arms[side] = ArmTelemetry(
@@ -893,6 +1706,7 @@ class TeleopSession:
                     delta_clamped=False,
                     target_joints=(),
                     input_health=arm_diag.get(side),
+                    free_drive=arm_free_drive,
                 )
 
         hands: dict[ArmSide, HandTelemetry] = {}
@@ -916,6 +1730,10 @@ class TeleopSession:
         if self.recording_active and rec_started is not None:
             recording_elapsed_s = max(0.0, now_mono - rec_started)
 
+        next_retry_s: float | None = None
+        if conn_state == "reconnecting" and next_retry_mono is not None:
+            next_retry_s = max(0.0, next_retry_mono - now_mono)
+
         return SessionSnapshot(
             profile=self.profile.name,
             target=self.config.target,
@@ -935,6 +1753,12 @@ class TeleopSession:
             hands=hands,
             servo=servo_telemetry,
             events=events,
+            connection_state=conn_state,
+            connection_error=conn_error,
+            next_retry_s=next_retry_s,
+            free_drive_active=free_drive_active,
+            available_tools=available_tools,
+            pending_action=pending_action,
         )
 
     def run(
@@ -952,7 +1776,7 @@ class TeleopSession:
                 self.start()
                 start_s = clock_fn()
                 next_tick_s = start_s
-                while self.phase == "running":
+                while self.phase in ("connecting", "running"):
                     if max_ticks is not None and self.stats.ticks >= max_ticks:
                         break
                     now_s = clock_fn()
@@ -961,7 +1785,7 @@ class TeleopSession:
 
                     self.step(now_s)
 
-                    if self.phase != "running":
+                    if self.phase not in ("connecting", "running"):
                         break
                     if max_ticks is not None and self.stats.ticks >= max_ticks:
                         break
@@ -1129,14 +1953,36 @@ class TeleopSession:
             self.phase = "stopped"
             return
         self._closed = True
+        with self._worker_lock:
+            self._connect_generation += 1
+            connect_thread = self._connect_thread
+            tool_thread = self._tool_thread
+            disconnect_thread = self._disconnect_thread
+
+        for worker in (tool_thread, connect_thread, disconnect_thread):
+            if worker is not None and worker.is_alive():
+                worker.join(timeout=0.5)
+
+        if self._free_drive_active and self._connection_state == "connected":
+            for tool_name in self._matching_arm_tools("free_drive"):
+                try:
+                    self._sink_call_tool(tool_name, {"data": False})
+                except Exception:
+                    pass
+            with self._telemetry_lock:
+                self._free_drive_active = False
 
         if self.recording_active:
-            try:
-                self.stop_episode(
-                    outcome="aborted",
-                    outcome_reason="session_closed",
-                )
-            except Exception:
+            if self._connection_state == "connected":
+                try:
+                    self.stop_episode(
+                        outcome="aborted",
+                        outcome_reason="session_closed",
+                    )
+                except Exception:
+                    self.recording_active = False
+                    self.active_run_id = None
+            else:
                 self.recording_active = False
                 self.active_run_id = None
 
@@ -1147,25 +1993,21 @@ class TeleopSession:
                 pass
             self.sidecar = None
 
-        for side, mapper in self._arm_mappers.items():
-            mapper.set_clutched()
-            self._clutch_override[side] = False
-        self._global_pedal_clutched = False
-        self._hands_clutched = True
-        self._hand_only_disengaged = True
-
-        for adapter in (self._arm_input, self._hand_input, *self._triggers):
-            if adapter is not None:
-                try:
-                    adapter.close()
-                except Exception:
-                    pass
+        self._clutch_all_locally()
+        self._close_local_adapters()
 
         try:
             self.sink.close()
+        except Exception:
+            pass
         finally:
             self.phase = "stopped"
             with self._telemetry_lock:
+                self._connection_state = "disconnected"
+                self._next_retry_at = None
+                self._next_retry_mono = None
+                self._pending_action = None
+                self._free_drive_active = False
                 self._recording_started_monotonic_s = None
                 self._hand_active = {side: False for side in self.profile.hands}
             self._record_event("INFO", "session", "Session closed")

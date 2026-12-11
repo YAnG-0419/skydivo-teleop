@@ -13,7 +13,8 @@ ArmControlSpace = Literal["cartesian", "joint"]
 JointMappingMode = Literal["absolute", "relative"]
 HandUnit = Literal["rad", "normalized"]
 ArmState = Literal["idle", "clutched", "aligning", "engaged", "paused"]
-SessionPhase = Literal["idle", "running", "paused", "stopped"]
+SessionPhase = Literal["idle", "connecting", "running", "paused", "stopped"]
+ConnectionState = Literal["disconnected", "connecting", "connected", "reconnecting"]
 AcquireMode = Literal["exclusive", "handoff", "takeover"]
 EpisodeOutcome = Literal["success", "fail", "aborted", "discard"]
 TriggerKind = Literal[
@@ -30,6 +31,9 @@ TriggerKind = Literal[
     "takeover",
     "stop",
     "mode_next",
+    "recover_arms",
+    "teach_toggle",
+    "reconnect",
 ]
 
 MANUS_25_KEYPOINT_NAMES: tuple[str, ...] = (

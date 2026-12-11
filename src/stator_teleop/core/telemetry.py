@@ -3,7 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Literal
 
-from .types import ArmControlSpace, ArmSide, ArmState, SessionPhase
+from .types import ArmControlSpace, ArmSide, ArmState, ConnectionState, SessionPhase
 
 EventLevel = Literal["INFO", "WARN", "ERROR"]
 
@@ -53,6 +53,7 @@ class ArmTelemetry:
     delta_clamped: bool
     target_joints: tuple[float, ...]
     input_health: InputHealth | None
+    free_drive: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -119,3 +120,9 @@ class SessionSnapshot:
     hands: dict[ArmSide, HandTelemetry]
     servo: ServoTelemetry | None
     events: tuple[EventEntry, ...]
+    connection_state: ConnectionState = "connected"
+    connection_error: str | None = None
+    next_retry_s: float | None = None
+    free_drive_active: bool = False
+    available_tools: tuple[str, ...] = ()
+    pending_action: str | None = None

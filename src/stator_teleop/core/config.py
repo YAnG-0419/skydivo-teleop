@@ -62,6 +62,8 @@ class SessionConfig:
     max_joint_step_rad: float | None = 0.25
     require_grip: bool = True
     start_clutched: bool = False
+    wait_for_server: bool = False
+    reconnect_interval_s: float = 2.0
     arm_mapping: ArmMappingConfig = field(default_factory=ArmMappingConfig)
     recording: RecordingConfig = field(default_factory=RecordingConfig)
     joint_arm_mapping: JointArmMappingConfig = field(

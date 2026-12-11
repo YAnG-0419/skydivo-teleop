@@ -6,7 +6,12 @@ from typing import Any
 
 from stator.client import RobotClient
 from stator.core.control import ServoCommand, ServoSetpoint, ServoTarget, ToolCallResult
-from stator.core.errors import StatorValidationError
+from stator.core.errors import (
+    StatorLeaseError,
+    StatorTimeoutUnknownError,
+    StatorTransportError,
+    StatorValidationError,
+)
 from stator.core.geometry import Pose3D as StatorPose3D
 from stator_teleop.core import (
     AcquireMode,
@@ -23,6 +28,30 @@ _REQUIRED_RECORDER_TOOLS: tuple[str, ...] = (
     "recorder.mark",
     "recorder.stop",
 )
+
+_TRANSPORT_GRPC_CODES: frozenset[str] = frozenset({"UNAVAILABLE", "DEADLINE_EXCEEDED"})
+
+
+def is_transport_error(exc: BaseException) -> bool:
+    """Return True if *exc* indicates a transport disconnect rather than a robot/controller fault."""
+    if isinstance(exc, StatorTransportError):
+        return True
+    if isinstance(exc, (StatorTimeoutUnknownError, StatorLeaseError)):
+        return False
+    if isinstance(exc, ConnectionError):
+        return True
+    code = getattr(exc, "status_code", None)
+    if code is None:
+        code_fn = getattr(exc, "code", None)
+        if callable(code_fn):
+            try:
+                code = code_fn()
+            except Exception:
+                code = None
+    code_name = getattr(code, "name", None)
+    if isinstance(code_name, str) and code_name.upper() in _TRANSPORT_GRPC_CODES:
+        return True
+    return False
 
 
 class StatorControlSink:
@@ -87,7 +116,7 @@ class StatorControlSink:
 
     def connect(self) -> None:
         if self._client is not None:
-            return
+            self.disconnect()
         client = self._client_factory(
             target=self._target,
             client_id=self._client_id,
@@ -104,6 +133,43 @@ class StatorControlSink:
                 pass
             raise
         self._client = client
+
+    def disconnect(self) -> None:
+        """Tear down servo and client safely so connect() can be retried cleanly."""
+        self._close_servo(suppress_errors=True)
+        client = self._client
+        self._client = None
+        self._lease_epoch = None
+        if client is not None:
+            try:
+                client.close()
+            except Exception:
+                pass
+
+    @property
+    def lease_error(self) -> Exception | None:
+        client = self._client
+        if client is None:
+            return None
+        err = getattr(client, "lease_error", None)
+        return err if isinstance(err, Exception) else None
+
+    def list_tools(self) -> tuple[str, ...]:
+        client = self._client
+        if client is None:
+            return ()
+        try:
+            tool_specs = client.tools.list()
+        except Exception:
+            return ()
+        return tuple(str(tool.name) for tool in tool_specs)
+
+    def call_tool(
+        self, name: str, payload: Mapping[str, Any] | None = None
+    ) -> dict[str, Any]:
+        client = self._require_client()
+        res = client.tools.call(name, dict(payload) if payload is not None else {})
+        return self._unwrap_tool_result(name, res)
 
     def check_capabilities(
         self,
