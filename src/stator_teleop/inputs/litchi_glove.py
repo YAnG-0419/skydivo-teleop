@@ -1,14 +1,17 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
 import inspect
 import logging
 import math
+import time
 from typing import Any
 
 import numpy as np
 
 from stator_teleop.core import MANUS_25_KEYPOINT_NAMES, ArmSide, HumanHandFrame
+from stator_teleop.inputs.background import BackgroundPoller
 
 logger = logging.getLogger(__name__)
 
@@ -268,6 +271,14 @@ def _open_sdk_reader(
     )
 
 
+@dataclass(frozen=True, slots=True)
+class _PolledGloveSample:
+    frame: HumanHandFrame
+    source_stamp: float | None
+    bg_stamp_s: float
+    seq: int
+
+
 class LitchiGloveHandInput:
     """Read-only Litchi self-developed glove hand input adapter."""
 
@@ -279,11 +290,16 @@ class LitchiGloveHandInput:
         scale_to_meters: float = 1.0,
         stale_timeout_s: float = 0.25,
         reader_factory: GloveReaderFactory | None = None,
+        background: bool = True,
+        poll_interval_s: float = 0.001,
+        clock_fn: Callable[[], float] = time.monotonic,
     ) -> None:
         if not math.isfinite(scale_to_meters) or scale_to_meters <= 0.0:
             raise ValueError("scale_to_meters must be finite and > 0.0")
         if not math.isfinite(stale_timeout_s) or stale_timeout_s <= 0.0:
             raise ValueError("stale_timeout_s must be finite and > 0.0")
+        if not math.isfinite(poll_interval_s) or poll_interval_s < 0.0:
+            raise ValueError("poll_interval_s must be finite and >= 0.0")
 
         validated_sides: list[ArmSide] = []
         for side in sides:
@@ -309,12 +325,22 @@ class LitchiGloveHandInput:
         self._scale_to_meters = float(scale_to_meters)
         self._stale_timeout_s = float(stale_timeout_s)
         self._reader_factory = reader_factory
+        self._background = bool(background)
+        self._poll_interval_s = float(poll_interval_s)
+        self._clock_fn = clock_fn
 
         self._readers: dict[ArmSide, Any] = {}
+        self._pollers: list[BackgroundPoller[dict[ArmSide, _PolledGloveSample]]] = []
+        self._poller_by_side: dict[
+            ArmSide, BackgroundPoller[dict[ArmSide, _PolledGloveSample]]
+        ] = {}
         self._started = False
         self._last_frame: dict[ArmSide, HumanHandFrame] = {}
         self._last_fresh_s: dict[ArmSide, float] = {}
+        self._last_bg_stamp_s: dict[ArmSide, float] = {}
         self._last_source_stamp: dict[ArmSide, float] = {}
+        self._seen_seq: dict[ArmSide, int] = {}
+        self._last_logged_error: dict[ArmSide, Exception] = {}
 
     @property
     def name(self) -> str:
@@ -360,10 +386,146 @@ class LitchiGloveHandInput:
             raise
 
         self._readers = opened
-        self._started = True
         self._last_frame.clear()
         self._last_fresh_s.clear()
+        self._last_bg_stamp_s.clear()
         self._last_source_stamp.clear()
+        self._seen_seq.clear()
+        self._last_logged_error.clear()
+        self._pollers.clear()
+        self._poller_by_side.clear()
+
+        if self._background:
+            unique_readers: list[Any] = []
+            seen_ids: set[int] = set()
+            sides_by_reader_id: dict[int, list[ArmSide]] = {}
+            for side in self._sides:
+                reader = opened.get(side)
+                if reader is None:
+                    continue
+                rid = id(reader)
+                if rid not in seen_ids:
+                    seen_ids.add(rid)
+                    unique_readers.append(reader)
+                sides_by_reader_id.setdefault(rid, []).append(side)
+
+            started_pollers: list[
+                BackgroundPoller[dict[ArmSide, _PolledGloveSample]]
+            ] = []
+            try:
+                for idx, reader in enumerate(unique_readers):
+                    group_sides = tuple(sides_by_reader_id.get(id(reader), ()))
+                    if not group_sides:
+                        continue
+                    poller: BackgroundPoller[dict[ArmSide, _PolledGloveSample]] = (
+                        BackgroundPoller(
+                            self._make_reader_poller_fn(reader, group_sides),
+                            name=f"litchi-glove-poller-{idx}",
+                            interval_s=self._poll_interval_s,
+                            clock_fn=self._clock_fn,
+                        )
+                    )
+                    poller.start()
+                    started_pollers.append(poller)
+                    for side in group_sides:
+                        self._poller_by_side[side] = poller
+            except Exception:
+                for poller in reversed(started_pollers):
+                    poller.stop()
+                self._poller_by_side.clear()
+                for reader in opened.values():
+                    try:
+                        _close_reader(reader)
+                    except Exception:
+                        logger.warning(
+                            "Failed to close Litchi glove reader during start rollback",
+                            exc_info=True,
+                        )
+                self._readers.clear()
+                raise
+            self._pollers = started_pollers
+
+        self._started = True
+
+    def _make_reader_poller_fn(
+        self,
+        reader: Any,
+        sides: tuple[ArmSide, ...],
+    ) -> Callable[[], dict[ArmSide, _PolledGloveSample] | None]:
+        local_latest: dict[ArmSide, _PolledGloveSample] = {}
+        local_source_stamp: dict[ArmSide, float] = {}
+        seq = 0
+
+        def _read_once() -> dict[ArmSide, _PolledGloveSample] | None:
+            nonlocal seq
+            updated = False
+            for side in sides:
+                bg_now = float(self._clock_fn())
+                try:
+                    raw = _read_raw_frame(reader, bg_now)
+                except Exception as exc:
+                    logger.warning(
+                        "LitchiGloveHandInput reader error for %s: %s",
+                        side,
+                        exc,
+                    )
+                    continue
+
+                if raw is None:
+                    continue
+
+                try:
+                    positions, orientations, source_stamp, schema_id = (
+                        _unpack_raw_frame(raw)
+                    )
+                except Exception as exc:
+                    logger.warning(
+                        "Dropping malformed LitchiGloveHandInput frame for %s: %s",
+                        side,
+                        exc,
+                    )
+                    continue
+
+                effective_stamp = source_stamp if source_stamp is not None else bg_now
+                try:
+                    frame = normalize_glove_skeleton(
+                        positions,
+                        side=side,
+                        stamp_s=effective_stamp,
+                        orientations_xyzw=orientations,
+                        scale_to_meters=self._scale_to_meters,
+                        schema_id=schema_id,
+                    )
+                except Exception as exc:
+                    logger.warning(
+                        "Dropping invalid LitchiGloveHandInput skeleton for %s: %s",
+                        side,
+                        exc,
+                    )
+                    continue
+
+                if source_stamp is not None:
+                    prev_source = local_source_stamp.get(side)
+                    if prev_source is not None and source_stamp <= prev_source:
+                        continue
+                    local_source_stamp[side] = source_stamp
+                else:
+                    local_source_stamp.pop(side, None)
+
+                seq += 1
+                local_latest[side] = _PolledGloveSample(
+                    frame=frame,
+                    source_stamp=source_stamp,
+                    bg_stamp_s=bg_now,
+                    seq=seq,
+                )
+                updated = True
+
+            if not updated:
+                return None
+            return dict(local_latest)
+
+        return _read_once
 
     def _expire_if_stale(self, side: ArmSide, now_f: float) -> HumanHandFrame | None:
         cached = self._last_frame.get(side)
@@ -371,25 +533,75 @@ class LitchiGloveHandInput:
         if cached is None or last_fresh is None:
             self._last_frame.pop(side, None)
             self._last_fresh_s.pop(side, None)
+            self._last_bg_stamp_s.pop(side, None)
             return None
 
         if now_f < last_fresh or (now_f - last_fresh) > self._stale_timeout_s:
             self._last_frame.pop(side, None)
             self._last_fresh_s.pop(side, None)
+            self._last_bg_stamp_s.pop(side, None)
             return None
 
         if now_f >= cached.stamp_s and (now_f - cached.stamp_s) > self._stale_timeout_s:
             self._last_frame.pop(side, None)
             self._last_fresh_s.pop(side, None)
+            self._last_bg_stamp_s.pop(side, None)
             return None
 
         return cached
 
-    def poll(self, now_s: float) -> dict[ArmSide, HumanHandFrame]:
-        if not self._started or not math.isfinite(now_s):
-            return {}
+    def _poll_background(self, now_f: float) -> dict[ArmSide, HumanHandFrame]:
+        out: dict[ArmSide, HumanHandFrame] = {}
+        bg_now = float(self._clock_fn())
 
-        now_f = float(now_s)
+        for side in self._sides:
+            poller = self._poller_by_side.get(side)
+            if poller is None:
+                continue
+
+            snap, _, bg_err = poller.snapshot()
+            if bg_err is not None and bg_err is not self._last_logged_error.get(side):
+                self._last_logged_error[side] = bg_err
+                logger.warning(
+                    "LitchiGloveHandInput background reader error for %s: %s",
+                    side,
+                    bg_err,
+                )
+
+            if snap is not None and side in snap:
+                sample = snap[side]
+                if sample.seq != self._seen_seq.get(side):
+                    self._seen_seq[side] = sample.seq
+                    if (
+                        sample.source_stamp is not None
+                        and now_f >= sample.source_stamp
+                        and (now_f - sample.source_stamp) > self._stale_timeout_s
+                    ):
+                        self._last_frame.pop(side, None)
+                        self._last_fresh_s.pop(side, None)
+                        self._last_bg_stamp_s.pop(side, None)
+                    else:
+                        self._last_frame[side] = sample.frame
+                        self._last_fresh_s[side] = now_f
+                        self._last_bg_stamp_s[side] = sample.bg_stamp_s
+
+            cached = self._expire_if_stale(side, now_f)
+            last_bg = self._last_bg_stamp_s.get(side)
+            if (
+                cached is None
+                or last_bg is None
+                or bg_now < last_bg
+                or (bg_now - last_bg) > self._stale_timeout_s
+            ):
+                self._last_frame.pop(side, None)
+                self._last_fresh_s.pop(side, None)
+                self._last_bg_stamp_s.pop(side, None)
+                continue
+            out[side] = cached
+
+        return out
+
+    def _poll_sync(self, now_f: float) -> dict[ArmSide, HumanHandFrame]:
         out: dict[ArmSide, HumanHandFrame] = {}
 
         for side in self._sides:
@@ -472,14 +684,38 @@ class LitchiGloveHandInput:
 
         return out
 
+    def poll(self, now_s: float) -> dict[ArmSide, HumanHandFrame]:
+        if not self._started or not math.isfinite(now_s):
+            return {}
+
+        now_f = float(now_s)
+        if self._background:
+            return self._poll_background(now_f)
+        return self._poll_sync(now_f)
+
     def close(self) -> None:
-        readers = list(self._readers.values())
+        pollers = list(self._pollers)
+        self._pollers.clear()
+        self._poller_by_side.clear()
+        for poller in pollers:
+            poller.stop()
+
+        unique_readers: list[Any] = []
+        seen_ids: set[int] = set()
+        for reader in self._readers.values():
+            rid = id(reader)
+            if rid not in seen_ids:
+                seen_ids.add(rid)
+                unique_readers.append(reader)
         self._readers.clear()
         self._started = False
         self._last_frame.clear()
         self._last_fresh_s.clear()
+        self._last_bg_stamp_s.clear()
         self._last_source_stamp.clear()
-        for reader in readers:
+        self._seen_seq.clear()
+        self._last_logged_error.clear()
+        for reader in unique_readers:
             try:
                 _close_reader(reader)
             except Exception:

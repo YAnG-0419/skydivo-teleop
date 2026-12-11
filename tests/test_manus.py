@@ -292,6 +292,7 @@ class TestManusHandInput:
             sides=("left", "right"),
             stale_timeout_s=0.25,
             glove_factory=lambda _side: glove,
+            background=False,
         )
         assert adapter.name == "manus"
 
@@ -332,6 +333,7 @@ class TestManusHandInput:
             sides=("left", "right"),
             stale_timeout_s=0.25,
             glove_factory=lambda _side: glove,
+            background=False,
         )
         adapter.start()
 
@@ -382,6 +384,7 @@ class TestManusHandInput:
             sides=("left",),
             stale_timeout_s=0.25,
             glove_factory=lambda _side: glove,
+            background=False,
         )
         adapter.start()
 
@@ -407,7 +410,11 @@ class TestManusHandInput:
             created[side] = handle
             return handle
 
-        adapter = ManusHandInput(sides=("left", "right"), glove_factory=factory)
+        adapter = ManusHandInput(
+            sides=("left", "right"),
+            glove_factory=factory,
+            background=False,
+        )
         adapter.start()
         assert created["left"].opened is True
         assert created["right"].opened is True

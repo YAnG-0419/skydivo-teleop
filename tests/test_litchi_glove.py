@@ -271,6 +271,7 @@ class TestLitchiGloveHandInput:
             scale_to_meters=0.001,
             stale_timeout_s=0.25,
             reader_factory=factory,
+            background=False,
         )
         assert adapter.name == "litchi_glove"
         assert adapter.poll(10.0) == {}  # before start()
@@ -333,6 +334,7 @@ class TestLitchiGloveHandInput:
             reader_factory=lambda side, _cfg: (
                 left_reader if side == "left" else right_reader
             ),
+            background=False,
         )
         adapter.start()
 
@@ -388,6 +390,7 @@ class TestLitchiGloveHandInput:
             reader_factory=lambda side, _cfg: (
                 left_reader if side == "left" else right_reader
             ),
+            background=False,
         )
         adapter.start()
 
@@ -444,6 +447,7 @@ class TestLitchiGloveHandInput:
             reader_factory=lambda side, _cfg: (
                 poll_reader if side == "left" else (lambda: _make_manus25())
             ),
+            background=False,
         )
         adapter.start()
         frames = adapter.poll(5.0)
@@ -495,6 +499,7 @@ class TestLitchiGloveHandInput:
         adapter = LitchiGloveHandInput(
             sides=("right",),
             device_configs={"right": {"baudrate": 921600}},
+            background=False,
         )
         adapter.start()
         assert opened == [("right", {"baudrate": 921600})]

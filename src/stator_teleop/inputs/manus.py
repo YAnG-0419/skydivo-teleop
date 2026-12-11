@@ -5,6 +5,7 @@ import inspect
 import logging
 import math
 from pathlib import Path
+import time
 from typing import Any, Literal
 
 import numpy as np
@@ -14,6 +15,7 @@ from stator_teleop.core import (
     ArmSide,
     HumanHandFrame,
 )
+from stator_teleop.inputs.background import BackgroundPoller
 
 logger = logging.getLogger(__name__)
 
@@ -298,6 +300,9 @@ class ManusHandInput:
         calibration_dir: str | Path | None = None,
         stale_timeout_s: float = 0.25,
         glove_factory: Callable[[ArmSide], Any] | None = None,
+        background: bool = True,
+        poll_interval_s: float = 0.001,
+        clock_fn: Callable[[], float] = time.monotonic,
     ) -> None:
         if transport not in _VALID_TRANSPORTS:
             raise ValueError(
@@ -306,6 +311,8 @@ class ManusHandInput:
             )
         if not math.isfinite(stale_timeout_s) or stale_timeout_s <= 0.0:
             raise ValueError("stale_timeout_s must be finite and > 0.0")
+        if not math.isfinite(poll_interval_s) or poll_interval_s < 0.0:
+            raise ValueError("poll_interval_s must be finite and >= 0.0")
         if zmq_endpoint is not None and not str(zmq_endpoint).strip():
             raise ValueError("zmq_endpoint must be non-empty when provided")
         if calibration_dir is not None and not str(calibration_dir).strip():
@@ -326,13 +333,25 @@ class ManusHandInput:
         self._calibration_dir = calibration_dir
         self._stale_timeout_s = float(stale_timeout_s)
         self._glove_factory = glove_factory
+        self._background = bool(background)
+        self._poll_interval_s = float(poll_interval_s)
+        self._clock_fn = clock_fn
 
         self._started = False
         self._gloves: dict[ArmSide, Any] = {}
         self._unique_gloves: list[Any] = []
+        self._pollers: list[
+            BackgroundPoller[dict[ArmSide, tuple[HumanHandFrame, float, int]]]
+        ] = []
+        self._poller_by_side: dict[
+            ArmSide, BackgroundPoller[dict[ArmSide, tuple[HumanHandFrame, float, int]]]
+        ] = {}
         self._latest: dict[ArmSide, HumanHandFrame] = {}
         self._last_fresh_s: dict[ArmSide, float] = {}
+        self._last_bg_stamp_s: dict[ArmSide, float] = {}
         self._last_frame_key: dict[ArmSide, tuple[str, Any]] = {}
+        self._seen_seq: dict[ArmSide, int] = {}
+        self._last_logged_error: dict[ArmSide, Exception] = {}
 
     @property
     def name(self) -> str:
@@ -384,8 +403,100 @@ class ManusHandInput:
         self._unique_gloves = unique_gloves
         self._latest.clear()
         self._last_fresh_s.clear()
+        self._last_bg_stamp_s.clear()
         self._last_frame_key.clear()
+        self._seen_seq.clear()
+        self._last_logged_error.clear()
+        self._pollers.clear()
+        self._poller_by_side.clear()
+
+        if self._background:
+            sides_by_glove_id: dict[int, list[ArmSide]] = {}
+            for side in self._sides:
+                sides_by_glove_id.setdefault(id(gloves_by_side[side]), []).append(side)
+
+            started_pollers: list[
+                BackgroundPoller[dict[ArmSide, tuple[HumanHandFrame, float, int]]]
+            ] = []
+            try:
+                for idx, glove in enumerate(unique_gloves):
+                    group_sides = tuple(sides_by_glove_id.get(id(glove), ()))
+                    if not group_sides:
+                        continue
+                    poller: BackgroundPoller[
+                        dict[ArmSide, tuple[HumanHandFrame, float, int]]
+                    ] = BackgroundPoller(
+                        self._make_glove_reader(glove, group_sides),
+                        name=f"manus-poller-{idx}",
+                        interval_s=self._poll_interval_s,
+                        clock_fn=self._clock_fn,
+                    )
+                    poller.start()
+                    started_pollers.append(poller)
+                    for side in group_sides:
+                        self._poller_by_side[side] = poller
+            except Exception:
+                for poller in reversed(started_pollers):
+                    poller.stop()
+                self._poller_by_side.clear()
+                for glove in reversed(unique_gloves):
+                    _disconnect_glove_quietly(glove)
+                self._gloves.clear()
+                self._unique_gloves.clear()
+                raise
+            self._pollers = started_pollers
+
         self._started = True
+
+    def _make_glove_reader(
+        self,
+        glove: Any,
+        sides: tuple[ArmSide, ...],
+    ) -> Callable[[], dict[ArmSide, tuple[HumanHandFrame, float, int]] | None]:
+        local_latest: dict[ArmSide, tuple[HumanHandFrame, float, int]] = {}
+        local_frame_key: dict[ArmSide, tuple[str, Any]] = {}
+        seq = 0
+
+        def _read_once() -> dict[ArmSide, tuple[HumanHandFrame, float, int]] | None:
+            nonlocal seq
+            updated = False
+            for side in sides:
+                raw_frame = _read_glove_nonblocking(glove, side)
+                if raw_frame is None:
+                    continue
+                frame_key = _frame_dedup_key(raw_frame)
+                if frame_key is not None and frame_key == local_frame_key.get(side):
+                    continue
+                now_bg = float(self._clock_fn())
+                try:
+                    converted = manus_frame_to_human_hand(
+                        raw_frame, fallback_stamp_s=now_bg
+                    )
+                except ValueError as exc:
+                    logger.warning(
+                        "Dropping invalid ManusHandInput frame for %s: %s",
+                        side,
+                        exc,
+                    )
+                    continue
+                if converted.side != side:
+                    logger.warning(
+                        "Dropping mismatched ManusHandInput frame: "
+                        "requested %s, got %s",
+                        side,
+                        converted.side,
+                    )
+                    continue
+                seq += 1
+                local_latest[side] = (converted, now_bg, seq)
+                if frame_key is not None:
+                    local_frame_key[side] = frame_key
+                updated = True
+            if not updated:
+                return None
+            return dict(local_latest)
+
+        return _read_once
 
     def _build_sdk_glove(self, manus_sdk: Any) -> Any:
         kwargs: dict[str, Any] = {}
@@ -397,13 +508,51 @@ class ManusHandInput:
             kwargs["endpoint"] = self._zmq_endpoint
         return manus_sdk.ManusZmqGlove(**kwargs)
 
-    def poll(self, now_s: float) -> dict[ArmSide, HumanHandFrame]:
-        if not self._started:
-            raise RuntimeError("ManusHandInput is not started; call start() first")
-        if not math.isfinite(now_s):
-            return {}
+    def _poll_background(self, now_f: float) -> dict[ArmSide, HumanHandFrame]:
+        out: dict[ArmSide, HumanHandFrame] = {}
+        bg_now = float(self._clock_fn())
 
-        now_f = float(now_s)
+        for side in self._sides:
+            poller = self._poller_by_side.get(side)
+            if poller is None:
+                continue
+            snap, _, bg_err = poller.snapshot()
+            if bg_err is not None and bg_err is not self._last_logged_error.get(side):
+                self._last_logged_error[side] = bg_err
+                logger.warning(
+                    "ManusHandInput background reader error for %s: %s",
+                    side,
+                    bg_err,
+                )
+
+            if snap is not None and side in snap:
+                frame, bg_stamp_s, seq = snap[side]
+                if seq != self._seen_seq.get(side):
+                    self._seen_seq[side] = seq
+                    self._latest[side] = frame
+                    self._last_fresh_s[side] = now_f
+                    self._last_bg_stamp_s[side] = bg_stamp_s
+
+            cached = self._latest.get(side)
+            last_fresh = self._last_fresh_s.get(side)
+            last_bg = self._last_bg_stamp_s.get(side)
+            if cached is None or last_fresh is None or last_bg is None:
+                continue
+            if (
+                now_f < last_fresh
+                or (now_f - last_fresh) > self._stale_timeout_s
+                or bg_now < last_bg
+                or (bg_now - last_bg) > self._stale_timeout_s
+            ):
+                self._latest.pop(side, None)
+                self._last_fresh_s.pop(side, None)
+                self._last_bg_stamp_s.pop(side, None)
+                continue
+            out[side] = cached
+
+        return out
+
+    def _poll_sync(self, now_f: float) -> dict[ArmSide, HumanHandFrame]:
         out: dict[ArmSide, HumanHandFrame] = {}
 
         for side in self._sides:
@@ -448,13 +597,33 @@ class ManusHandInput:
 
         return out
 
+    def poll(self, now_s: float) -> dict[ArmSide, HumanHandFrame]:
+        if not self._started:
+            raise RuntimeError("ManusHandInput is not started; call start() first")
+        if not math.isfinite(now_s):
+            return {}
+
+        now_f = float(now_s)
+        if self._background:
+            return self._poll_background(now_f)
+        return self._poll_sync(now_f)
+
     def close(self) -> None:
+        pollers = list(self._pollers)
+        self._pollers.clear()
+        self._poller_by_side.clear()
+        for poller in pollers:
+            poller.stop()
+
         gloves = list(self._unique_gloves)
         self._gloves.clear()
         self._unique_gloves.clear()
         self._latest.clear()
         self._last_fresh_s.clear()
+        self._last_bg_stamp_s.clear()
         self._last_frame_key.clear()
+        self._seen_seq.clear()
+        self._last_logged_error.clear()
         self._started = False
         for glove in gloves:
             _disconnect_glove_quietly(glove)

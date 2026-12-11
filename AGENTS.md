@@ -19,5 +19,6 @@ Zero-ROS human teleoperation, retargeting, and operator interaction layer over `
 | --- | --- |
 | Zero ROS, zero ML, zero haptic/force-control imports (`TELEOP001`–`TELEOP003`) | `just arch-check` (`plumb.toml`) |
 | Acyclic Shearing Layers L0→L5 (`TELEOP004`–`TELEOP010`) | `just arch-check` (`plumb.toml`) |
+| Non-blocking `poll()` / `step()` control loops (`TELEOP011`) | `just arch-check` (`tools/teleop_rules.py`) + `tests/test_nonblocking_contract.py` |
 | Python formatting and lint | `just format-check` / `just lint` (`ruff.toml`) |
 | Markdown links & documented `just` recipes (`DOC001`–`DOC002`) | `just arch-check` (`plumb.toml`) |

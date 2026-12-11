@@ -1,5 +1,6 @@
 [plumb]
 extra_exclude_dirs = [".venv", "dist", "build", "logs", ".pytest_cache", ".ruff_cache"]
+plugins = ["tools/teleop_rules.py"]
 
 [[rules]]
 id = "teleop.zero_ros"
@@ -169,6 +170,18 @@ forbidden_prefixes = [
 ]
 description = "Layer 4 (session/) must not depend on cli/."
 fix_hint = "Pass parsed configuration objects from stator_teleop.cli into stator_teleop.session."
+
+[[rules]]
+id = "teleop.nonblocking_poll_step"
+code = "TELEOP011"
+type = "teleop.nonblocking_poll_step"
+include_globs = [
+    "src/stator_teleop/inputs/**/*.py",
+    "src/stator_teleop/session/**/*.py",
+]
+description = "Forbid blocking I/O, sleep, or waits inside input poll() and session step() control-loop paths."
+rationale = "Control-loop ticks must remain strictly non-blocking so slow or stalled hardware devices never stall the teleop loop."
+fix_hint = "Move blocking device I/O or waits into BackgroundPoller (src/stator_teleop/inputs/background.py) started in start() and read poller.snapshot() inside poll()."
 
 [[rules]]
 id = "docs.broken_links"
