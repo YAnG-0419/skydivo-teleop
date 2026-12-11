@@ -44,4 +44,10 @@ addopts = "-q"
 [[tool.uv.index]]
 name = "litchi"
 url = "https://pypi.litchibot.top/simple"
-default = true
+explicit = true
+
+[tool.uv.sources]
+stator-api = { index = "litchi" }
+stator-client = { index = "litchi" }
+stator-core = { index = "litchi" }
+plumb-arch = { url = "https://github.com/boilcy/plumb/releases/download/v0.2.0/plumb_arch-0.2.0-py3-none-any.whl" }
