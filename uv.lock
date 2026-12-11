@@ -162,23 +162,23 @@ wheels = [
 
 [[package]]
 name = "litchi-hardware-core"
-version = "0.3.0"
+version = "0.3.1"
 source = { registry = "https://pypi.litchibot.top/simple" }
 wheels = [
-    { url = "https://pypi.litchibot.top/packages/litchi_hardware_core-0.3.0-py3-none-any.whl", hash = "sha256:9ba9fc11aec703a34aab3e45f10607372d0f481d05eaa7c9104a54fde77fb667" },
+    { url = "https://pypi.litchibot.top/packages/litchi_hardware_core-0.3.1-py3-none-any.whl", hash = "sha256:d5ef985e26d4aec557135a309cb28c159b8693c14f13cd12b83cb13a2c7c8dd2" },
 ]
 
 [[package]]
 name = "litchi-hardware-manus"
-version = "0.3.0"
+version = "0.3.1"
 source = { registry = "https://pypi.litchibot.top/simple" }
 dependencies = [
     { name = "litchi-hardware-core" },
     { name = "pyzmq" },
 ]
 wheels = [
-    { url = "https://pypi.litchibot.top/packages/litchi_hardware_manus-0.3.0-py3-none-linux_aarch64.whl", hash = "sha256:f4b33e06face307976e3fe0713590fce57ce05c54dd220ffef665e3ac960541c" },
-    { url = "https://pypi.litchibot.top/packages/litchi_hardware_manus-0.3.0-py3-none-linux_x86_64.whl", hash = "sha256:18ef97f67e699d507b25652be4b87fa9044acb4f36cd5f3ea0c6a6896fa0a1bc" },
+    { url = "https://pypi.litchibot.top/packages/litchi_hardware_manus-0.3.1-py3-none-linux_aarch64.whl", hash = "sha256:1d9be4b4a9b57febbe20a28db3a62cc0d9c1cb5e106d5b630a20953c7c626967" },
+    { url = "https://pypi.litchibot.top/packages/litchi_hardware_manus-0.3.1-py3-none-linux_x86_64.whl", hash = "sha256:bc66622378f35c2a3ec613f33b734f1e8accb474d854c83549bd19f510730d42" },
 ]
 
 [[package]]
@@ -674,10 +674,10 @@ requires-dist = [
     { name = "eclipse-zenoh", marker = "extra == 'zenoh'", specifier = ">=1.0" },
     { name = "evdev", marker = "sys_platform == 'linux' and extra == 'all'", specifier = ">=1.7" },
     { name = "evdev", marker = "sys_platform == 'linux' and extra == 'pedal'", specifier = ">=1.7" },
-    { name = "litchi-hardware-core", marker = "sys_platform == 'linux' and extra == 'all'", specifier = "==0.3.0", index = "https://pypi.litchibot.top/simple" },
-    { name = "litchi-hardware-core", marker = "sys_platform == 'linux' and extra == 'manus'", specifier = "==0.3.0", index = "https://pypi.litchibot.top/simple" },
-    { name = "litchi-hardware-manus", marker = "sys_platform == 'linux' and extra == 'all'", specifier = "==0.3.0", index = "https://pypi.litchibot.top/simple" },
-    { name = "litchi-hardware-manus", marker = "sys_platform == 'linux' and extra == 'manus'", specifier = "==0.3.0", index = "https://pypi.litchibot.top/simple" },
+    { name = "litchi-hardware-core", marker = "sys_platform == 'linux' and extra == 'all'", specifier = "==0.3.1", index = "https://pypi.litchibot.top/simple" },
+    { name = "litchi-hardware-core", marker = "sys_platform == 'linux' and extra == 'manus'", specifier = "==0.3.1", index = "https://pypi.litchibot.top/simple" },
+    { name = "litchi-hardware-manus", marker = "sys_platform == 'linux' and extra == 'all'", specifier = "==0.3.1", index = "https://pypi.litchibot.top/simple" },
+    { name = "litchi-hardware-manus", marker = "sys_platform == 'linux' and extra == 'manus'", specifier = "==0.3.1", index = "https://pypi.litchibot.top/simple" },
     { name = "numpy", specifier = ">=1.26,<3" },
     { name = "pyyaml", specifier = ">=6.0,<7" },
     { name = "rich", specifier = ">=13.7,<15" },
