@@ -4,7 +4,7 @@
 # Launch with:
 #   stator-teleop run --profile franka-wuji --arm-input gello \
 #     --gello-config configs/gello_franka_car.yaml \
-#     --joint-mode relative --max-target-velocity 0.8 --start-clutched \
+#     --joint-mode relative --start-clutched \
 #     --hand-input manus --trigger pedal --trigger keyboard --pedal-keymap colleague
 
 arms:
@@ -25,6 +25,7 @@ arms:
       - left_fr3v2_joint7
     joint_sensitivity: [0.7, 0.7, 1.0, 1.0, 1.0, 1.0, 1.0]
     max_relative_delta: [1.5, 1.5, 1.5, 1.5, 1.5, 1.5, 1.5]
+    max_target_velocity: [0.8, 0.8, 1.0, 1.0, 2.0, 2.0, 3.0]
     default_gripped: false
     mapping_mode: relative
     stale_timeout_s: 0.25
@@ -49,6 +50,7 @@ arms:
       - right_fr3v2_joint7
     joint_sensitivity: [0.7, 0.7, 1.0, 1.0, 1.0, 1.0, 1.0]
     max_relative_delta: [5.80, 3.67, 5.80, 2.96, 5.75, 4.18, 6.10]
+    max_target_velocity: [0.8, 0.8, 1.0, 1.0, 2.0, 2.0, 3.0]
     default_gripped: false
     mapping_mode: relative
     stale_timeout_s: 0.25

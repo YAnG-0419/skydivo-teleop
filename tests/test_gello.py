@@ -1730,6 +1730,13 @@ class TestGelloRelativeMetadataAndDirectionCorrection:
             4.18,
             6.10,
         )
+        expected_max_vel = (0.8, 0.8, 1.0, 1.0, 2.0, 2.0, 3.0)
+        assert left_cfg.max_target_velocity == expected_max_vel
+        assert right_cfg.max_target_velocity == expected_max_vel
+        assert adapter.side_max_target_velocity == {
+            "left": expected_max_vel,
+            "right": expected_max_vel,
+        }
         assert left_cfg.default_gripped is False
         assert right_cfg.default_gripped is False
         assert left_cfg.mapping_mode == "relative"
