@@ -20,7 +20,6 @@ from stator_teleop.cli import main as cli_main
 from stator_teleop.cli.main import run_calibrate_gello
 from stator_teleop.core import (
     FRANKA_SHARPA_PROFILE,
-    UR6_JOINT_PROFILE,
     ArmJointSample,
     ArmSide,
     JointArmMappingConfig,
@@ -133,7 +132,6 @@ class TestGelloPresetsAndConfig:
         cfg = ur6_gello_config()
         assert cfg.side == "left"
         assert cfg.joint_ids == (1, 2, 3, 4, 5, 6)
-        assert cfg.joint_names == UR6_JOINT_PROFILE.arms["left"].joint_names
         assert cfg.joint_names == (
             "ur_joint1",
             "ur_joint2",

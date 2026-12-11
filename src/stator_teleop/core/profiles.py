@@ -72,13 +72,36 @@ LINKER_G20_UNPREFIXED_JOINTS: tuple[str, ...] = (
     "pinky_finger_tip",
 )
 
-_UR6_JOINTS: tuple[str, ...] = (
-    "ur_joint1",
-    "ur_joint2",
-    "ur_joint3",
-    "ur_joint4",
-    "ur_joint5",
-    "ur_joint6",
+LINKER_O30I_UNPREFIXED_JOINTS: tuple[str, ...] = (
+    "thumb_cmc_roll",
+    "thumb_cmc_yaw",
+    "index_mcp_roll",
+    "middle_mcp_roll",
+    "ring_mcp_roll",
+    "pinky_mcp_roll",
+    "thumb_mcp",
+    "index_mcp_pitch",
+    "middle_mcp_pitch",
+    "ring_mcp_pitch",
+    "pinky_mcp_pitch",
+    "index_pip",
+    "middle_pip",
+    "ring_pip",
+    "pinky_pip",
+    "thumb_ip",
+    "index_dip",
+    "middle_dip",
+    "ring_dip",
+    "pinky_dip",
+)
+
+UR6_UNPREFIXED_JOINTS: tuple[str, ...] = (
+    "shoulder_pan_joint",
+    "shoulder_lift_joint",
+    "elbow_joint",
+    "wrist_1_joint",
+    "wrist_2_joint",
+    "wrist_3_joint",
 )
 
 
@@ -164,6 +187,23 @@ def _wuji_hand(side: ArmSide) -> HandGroupProfile:
     )
 
 
+def _ur_arm(side: ArmSide) -> ArmGroupProfile:
+    return ArmGroupProfile(
+        side=side,
+        group=f"{side}_arm",
+        base_frame="robot_root",
+        tip_frame=f"{side}_tool0",
+        control_space="joint",
+        joint_names=tuple(f"{side}_{j}" for j in UR6_UNPREFIXED_JOINTS),
+    )
+
+
+def _ur_arms(
+    sides: Sequence[ArmSide] = ("left", "right"),
+) -> dict[ArmSide, ArmGroupProfile]:
+    return {side: _ur_arm(side) for side in sides}
+
+
 def _linker_g20_hand(side: ArmSide) -> HandGroupProfile:
     dof = len(LINKER_G20_UNPREFIXED_JOINTS)
     return HandGroupProfile(
@@ -172,6 +212,19 @@ def _linker_g20_hand(side: ArmSide) -> HandGroupProfile:
         canonical_joints=tuple(f"{side}_{j}" for j in LINKER_G20_UNPREFIXED_JOINTS),
         home_positions=(0.0,) * dof,
         hand_model="linker_g20",
+        unit="normalized",
+        joint_limits=((0.0, 1.0),) * dof,
+    )
+
+
+def _linker_o30i_hand(side: ArmSide) -> HandGroupProfile:
+    dof = len(LINKER_O30I_UNPREFIXED_JOINTS)
+    return HandGroupProfile(
+        side=side,
+        group=f"{side}_hand",
+        canonical_joints=tuple(f"{side}_{j}" for j in LINKER_O30I_UNPREFIXED_JOINTS),
+        home_positions=(0.0,) * dof,
+        hand_model="linker_o30i",
         unit="normalized",
         joint_limits=((0.0, 1.0),) * dof,
     )
@@ -260,26 +313,43 @@ FRANKA_RIGHT_WUJI_PROFILE = EmbodimentProfile(
 
 UR6_JOINT_PROFILE = EmbodimentProfile(
     name="ur6-joint",
-    operator_frame="base_link",
-    arms={
-        "left": ArmGroupProfile(
-            side="left",
-            group="left_arm",
-            base_frame="base_link",
-            tip_frame="left_tool0",
-            control_space="joint",
-            joint_names=_UR6_JOINTS,
-        ),
-        "right": ArmGroupProfile(
-            side="right",
-            group="right_arm",
-            base_frame="base_link",
-            tip_frame="right_tool0",
-            control_space="joint",
-            joint_names=_UR6_JOINTS,
-        ),
-    },
+    operator_frame="robot_root",
+    arms=_ur_arms(),
     hands={},
+)
+
+UR5E_O30I_PROFILE = EmbodimentProfile(
+    name="ur5e-o30i",
+    operator_frame="robot_root",
+    arms=_ur_arms(),
+    hands={
+        "left": _linker_o30i_hand("left"),
+        "right": _linker_o30i_hand("right"),
+    },
+)
+
+UR7E_O30I_PROFILE = EmbodimentProfile(
+    name="ur7e-o30i",
+    operator_frame="robot_root",
+    arms=_ur_arms(),
+    hands={
+        "left": _linker_o30i_hand("left"),
+        "right": _linker_o30i_hand("right"),
+    },
+)
+
+UR5E_LEFT_O30I_PROFILE = EmbodimentProfile(
+    name="ur5e-left-o30i",
+    operator_frame="robot_root",
+    arms=_ur_arms(("left",)),
+    hands={"left": _linker_o30i_hand("left")},
+)
+
+UR5E_RIGHT_O30I_PROFILE = EmbodimentProfile(
+    name="ur5e-right-o30i",
+    operator_frame="robot_root",
+    arms=_ur_arms(("right",)),
+    hands={"right": _linker_o30i_hand("right")},
 )
 
 PROFILES: dict[str, EmbodimentProfile] = {
@@ -292,6 +362,10 @@ PROFILES: dict[str, EmbodimentProfile] = {
     FRANKA_LEFT_WUJI_PROFILE.name: FRANKA_LEFT_WUJI_PROFILE,
     FRANKA_RIGHT_WUJI_PROFILE.name: FRANKA_RIGHT_WUJI_PROFILE,
     UR6_JOINT_PROFILE.name: UR6_JOINT_PROFILE,
+    UR5E_O30I_PROFILE.name: UR5E_O30I_PROFILE,
+    UR7E_O30I_PROFILE.name: UR7E_O30I_PROFILE,
+    UR5E_LEFT_O30I_PROFILE.name: UR5E_LEFT_O30I_PROFILE,
+    UR5E_RIGHT_O30I_PROFILE.name: UR5E_RIGHT_O30I_PROFILE,
 }
 
 

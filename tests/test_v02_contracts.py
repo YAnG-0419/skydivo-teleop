@@ -366,14 +366,26 @@ def test_v02_profiles_and_register_profile() -> None:
     assert len(FRANKA_LSHARPA_RG20_PROFILE.hands["right"].joint_limits) == 16
     assert FRANKA_LSHARPA_RG20_PROFILE.hands["right"].joint_limits[0] == (0.0, 1.0)
 
+    assert UR6_JOINT_PROFILE.operator_frame == "robot_root"
+    assert UR6_JOINT_PROFILE.arms["left"].base_frame == "robot_root"
+    assert UR6_JOINT_PROFILE.arms["left"].tip_frame == "left_tool0"
     assert UR6_JOINT_PROFILE.arms["left"].control_space == "joint"
     assert UR6_JOINT_PROFILE.arms["left"].joint_names == (
-        "ur_joint1",
-        "ur_joint2",
-        "ur_joint3",
-        "ur_joint4",
-        "ur_joint5",
-        "ur_joint6",
+        "left_shoulder_pan_joint",
+        "left_shoulder_lift_joint",
+        "left_elbow_joint",
+        "left_wrist_1_joint",
+        "left_wrist_2_joint",
+        "left_wrist_3_joint",
+    )
+    assert UR6_JOINT_PROFILE.arms["right"].tip_frame == "right_tool0"
+    assert UR6_JOINT_PROFILE.arms["right"].joint_names == (
+        "right_shoulder_pan_joint",
+        "right_shoulder_lift_joint",
+        "right_elbow_joint",
+        "right_wrist_1_joint",
+        "right_wrist_2_joint",
+        "right_wrist_3_joint",
     )
     assert UR6_JOINT_PROFILE.hands == {}
 

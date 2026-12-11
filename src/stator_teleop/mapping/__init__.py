@@ -24,6 +24,7 @@ from .retarget_hands import (
     extract_human_finger_angles,
     make_synthetic_human_hand_frame,
 )
+from .retarget_o30i import LinkerO30iRetargeter
 from .se3 import (
     openxr_to_torso_pose,
     quat_conjugate,
@@ -44,6 +45,7 @@ __all__ = [
     "IncrementalArmMapper",
     "JointArmMapper",
     "LinkerG20Retargeter",
+    "LinkerO30iRetargeter",
     "LowPassHandRetargeter",
     "OneEuroPoseFilter",
     "OneEuroVectorFilter",

@@ -40,9 +40,11 @@ L0  _version.py Package version constant
   - `franka-wuji`: Dual FR3 7-DOF joint-space (`servo_joint`) + dual 20-DOF Wuji hands (`rad`).
   - `franka-lsharpa-rg20`: Dual FR3 7-DOF joint-space (`servo_joint`) + left 22-DOF Sharpa (`rad`) + right 16-DOF Linker G20 (`normalized [0,1]`).
   - `ur6-joint`: Dual UR 6-DOF joint-space (`servo_joint`).
+  - `ur5e-o30i` / `ur7e-o30i`: Dual UR5e/UR7e 6-DOF joint-space (`servo_joint`) + dual 20-DOF LinkerHand O30i (`normalized [0,1]`).
+  - `ur5e-left-o30i` / `ur5e-right-o30i`: Single-arm UR5e 6-DOF joint-space + single 20-DOF LinkerHand O30i.
 - **Arm Inputs**: Pico VR (`xrobotoolkit_sdk`), GELLO (`gello` / `gello-franka` 7-DOF & `gello-ur` 6-DOF read-only Dynamixel Protocol 2.0 with `BackgroundPoller`, startup torque-disable `TORQUE_ENABLE=0`, optional gripper channel, YAML calibration via `calibrate-gello`, and leader/follower alignment gate), Synthetic Cartesian & Joint operators.
 - **Hand Inputs**: AvatarEXO wireless Sharpa glove (`zenoh`), Manus MetaGlove (`litchi-hardware-manus` → 25-keypoint `HumanHandFrame`), Litchi self-developed glove (`litchi_glove_sdk` 21/25-keypoint → `HumanHandFrame`), Synthetic Sharpa & Synthetic Skeleton hands.
-- **Hand Retargeters (`stator-teleop list-devices`)**: `auto`, `sharpa-direct`, `direct-joint`, `sharpa-skeleton` (22-DOF rad), `wuji-skeleton` (20-DOF rad), `linker_g20-skeleton` (16-DOF `[0,1]`).
+- **Hand Retargeters (`stator-teleop list-devices`)**: `auto`, `sharpa-direct`, `direct-joint`, `sharpa-skeleton` (22-DOF rad), `wuji-skeleton` (20-DOF rad), `linker_g20-skeleton` (16-DOF `[0,1]`), `linker_o30i-skeleton` (20-DOF `[0,1]`).
 - **Trigger Sources**: USB foot pedal (`evdev`), Keyboard, Scripted triggers (`CLUTCH_HOLD`, `CLUTCH_RELEASE`, `EPISODE_START`, `EPISODE_SUCCESS`, `EPISODE_DISCARD`, `TAKEOVER`, `STOP`, `MODE_NEXT`).
 
 ## Quickstart
