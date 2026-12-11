@@ -5,7 +5,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from .types import AcquireMode
+from .types import AcquireMode, ArmSide
 
 
 @dataclass(frozen=True, slots=True)
@@ -63,3 +63,8 @@ class SessionConfig:
         default_factory=JointArmMappingConfig
     )
     hand_retargeter: str = "auto"
+    hand_retargeter_overrides: Mapping[ArmSide, str] = field(default_factory=dict)
+    hand_retargeter_config: Mapping[str, Any] = field(default_factory=dict)
+    hand_retargeter_side_configs: Mapping[ArmSide, Mapping[str, Any]] = field(
+        default_factory=dict
+    )

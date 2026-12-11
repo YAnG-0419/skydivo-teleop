@@ -543,6 +543,9 @@ def test_hand_retargeter_registry_and_direct_mappers() -> None:
                 return None
             return (0.25,) * len(profile.canonical_joints)
 
+        def reset(self) -> None:
+            return None
+
     from stator_teleop.mapping import registry as retarget_registry
 
     prev_wuji = retarget_registry._HAND_RETARGETERS.get("wuji-skeleton")
@@ -954,3 +957,333 @@ def test_v02_registries_cli_list_devices_and_synthetic_skeleton(
     assert q_open is not None and q_closed is not None
     assert len(q_closed) == 20
     assert max(q_closed) > max(q_open) + 0.4
+
+
+class _RecordingCaptureSink(_JointCapableFakeSink):
+    def __init__(self, arm_joints: Mapping[str, tuple[float, ...]]) -> None:
+        super().__init__(arm_joints=arm_joints)
+        self.started_recordings: list[dict[str, Any]] = []
+        self.stopped_recordings: list[dict[str, Any]] = []
+        self.marks: list[tuple[str, dict[str, Any]]] = []
+
+    def start_recording(
+        self,
+        *,
+        run_id: str | None = None,
+        collection_mode: str = "teleop",
+        tags: Mapping[str, str] | None = None,
+        metadata: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        self.started_recordings.append(
+            {
+                "run_id": run_id,
+                "collection_mode": collection_mode,
+                "tags": dict(tags) if tags is not None else {},
+                "metadata": dict(metadata) if metadata is not None else {},
+            }
+        )
+        return {"run_id": run_id or "run_capture_1", "status": "recording"}
+
+    def mark_recording(
+        self, kind: str, payload: Mapping[str, Any] | None = None
+    ) -> dict[str, Any]:
+        self.marks.append((kind, dict(payload) if payload is not None else {}))
+        return {"ok": True}
+
+    def stop_recording(
+        self,
+        *,
+        outcome: EpisodeOutcome | None = None,
+        outcome_reason: str | None = None,
+        tags_update: Mapping[str, str] | None = None,
+        metadata_update: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        self.stopped_recordings.append(
+            {
+                "outcome": outcome,
+                "outcome_reason": outcome_reason,
+                "tags_update": dict(tags_update) if tags_update is not None else None,
+                "metadata_update": (
+                    dict(metadata_update) if metadata_update is not None else None
+                ),
+            }
+        )
+        return {"status": "stopped", "outcome": outcome}
+
+
+class _StatefulCustomRetargeter:
+    def __init__(
+        self,
+        *,
+        name: str = "colleague-custom-sharpa",
+        scale: float = 1.0,
+        bias: float = 0.0,
+    ) -> None:
+        self.name = name
+        self.supported_models = ("sharpa",)
+        self.scale = float(scale)
+        self.bias = float(bias)
+        self.reset_count = 0
+        self.call_count = 0
+        self.last_value: float | None = None
+
+    def retarget(
+        self,
+        sample: HandInputFrame,
+        profile: HandGroupProfile,
+    ) -> tuple[float, ...] | None:
+        if not isinstance(sample, HumanHandFrame):
+            return None
+        self.call_count += 1
+        val = self.bias + self.scale * 0.1 * self.call_count
+        self.last_value = val
+        return (val,) * len(profile.canonical_joints)
+
+    def reset(self) -> None:
+        self.reset_count += 1
+        self.last_value = None
+
+
+def test_hand_retargeter_per_side_override_config_reset_and_episode_metadata(
+    tmp_path: Path,
+) -> None:
+    from stator_teleop.core import TriggerEvent
+    from stator_teleop.mapping import registry as retarget_registry
+
+    created_instances: list[_StatefulCustomRetargeter] = []
+
+    def _factory(scale: float = 1.0, bias: float = 0.0) -> _StatefulCustomRetargeter:
+        inst = _StatefulCustomRetargeter(scale=scale, bias=bias)
+        created_instances.append(inst)
+        return inst
+
+    class _QueueTrigger:
+        name = "test-queue-trigger"
+
+        def __init__(self) -> None:
+            self.events: list[TriggerEvent] = []
+
+        def start(self) -> None:
+            pass
+
+        def poll(self, now_s: float) -> list[TriggerEvent]:
+            out = list(self.events)
+            self.events.clear()
+            return out
+
+        def close(self) -> None:
+            pass
+
+    class _ToggleArmInput:
+        name = "test-toggle-arm"
+
+        def __init__(self) -> None:
+            self.gripped = True
+
+        def start(self) -> None:
+            pass
+
+        def poll(self, now_s: float) -> dict[ArmSide, ArmJointSample]:
+            return {
+                "left": ArmJointSample("left", (0.0,) * 7, self.gripped, now_s),
+                "right": ArmJointSample("right", (0.0,) * 7, self.gripped, now_s),
+            }
+
+        def close(self) -> None:
+            pass
+
+    class _DualHumanHandInput:
+        name = "test-dual-human-hand"
+
+        def start(self) -> None:
+            pass
+
+        def poll(self, now_s: float) -> dict[ArmSide, HumanHandFrame]:
+            return {
+                "left": _make_valid_human_hand("left", stamp_s=now_s),
+                "right": _make_valid_human_hand("right", stamp_s=now_s),
+            }
+
+        def close(self) -> None:
+            pass
+
+    prev = retarget_registry._HAND_RETARGETERS.get("colleague-custom-sharpa")
+    retarget_registry.register_hand_retargeter("colleague-custom-sharpa", _factory)
+    try:
+        sink = _RecordingCaptureSink(
+            arm_joints={"left_arm": (0.0,) * 7, "right_arm": (0.0,) * 7}
+        )
+        arm_in = _ToggleArmInput()
+        hand_in = _DualHumanHandInput()
+        trig = _QueueTrigger()
+        sidecar_dir = tmp_path / "sidecars"
+
+        cfg = SessionConfig(
+            hand_retargeter="auto",
+            hand_retargeter_overrides={"left": "colleague-custom-sharpa"},
+            hand_retargeter_side_configs={"left": {"scale": 2.0, "bias": 0.05}},
+            recording=RecordingConfig(
+                enabled=True,
+                run_id="ep_retarget_meta",
+                sidecar_dir=sidecar_dir,
+            ),
+        )
+        session = TeleopSession(
+            FRANKA_LSHARPA_RG20_PROFILE,
+            cfg,
+            sink,
+            arm_input=arm_in,
+            hand_input=hand_in,
+            triggers=(trig,),
+        )
+        session.start()
+
+        # Episode started before first step: records configured overrides & configs
+        assert len(sink.started_recordings) == 1
+        rec_meta = sink.started_recordings[0]["metadata"]
+        assert rec_meta["hand_retargeters"]["default"] == "auto"
+        assert rec_meta["hand_retargeters"]["sides"] == {
+            "left": "colleague-custom-sharpa",
+            "right": "auto",
+        }
+        assert rec_meta["hand_retargeters"]["side_configs"] == {
+            "left": {"scale": 2.0, "bias": 0.05}
+        }
+
+        # Step 1 engages arms and resolves left (custom) + right (auto -> linker_g20-skeleton)
+        cmd1 = session.step(1.0)
+        assert cmd1 is not None
+        assert len(created_instances) == 1
+        left_ret = created_instances[0]
+        assert left_ret.scale == pytest.approx(2.0)
+        assert left_ret.bias == pytest.approx(0.05)
+        assert cmd1.hand_joints["left_hand"] == pytest.approx((0.25,) * 22)
+        assert len(cmd1.hand_joints["right_hand"]) == 16
+
+        # Clutch release on left resets the stateful left retargeter and stops left hand
+        assert left_ret.reset_count == 0
+        assert left_ret.last_value == pytest.approx(0.25)
+        trig.events.append(
+            TriggerEvent(
+                kind="clutch_release", stamp_s=1.1, side="left", source="pedal"
+            )
+        )
+        cmd_after_left_release = session.step(1.1)
+        assert left_ret.reset_count == 1
+        assert left_ret.last_value is None
+        assert cmd_after_left_release is not None
+        assert "left_hand" not in cmd_after_left_release.hand_joints
+        assert "right_hand" in cmd_after_left_release.hand_joints
+
+        # Re-engage via grip release -> re-grip -> grip release triggers reset again
+        arm_in.gripped = False
+        session.step(1.2)
+        arm_in.gripped = True
+        session.step(1.3)
+        assert left_ret.last_value is not None
+        arm_in.gripped = False
+        session.step(1.4)
+        assert left_ret.reset_count == 2
+
+        # Stopping episode resets retargeters cleanly and flushes concrete resolved names
+        session.stop_episode(outcome="success")
+        assert left_ret.reset_count == 3
+        assert sink.stopped_recordings[0]["metadata_update"] == {
+            "hand_retargeters": {
+                "default": "auto",
+                "sides": {
+                    "left": "colleague-custom-sharpa",
+                    "right": "linker_g20-skeleton",
+                },
+                "side_configs": {"left": {"scale": 2.0, "bias": 0.05}},
+            }
+        }
+
+        session.start_episode(run_id="ep_retarget_meta_2")
+        assert left_ret.reset_count == 4
+        rec_meta_2 = sink.started_recordings[1]["metadata"]
+        assert rec_meta_2["hand_retargeters"]["sides"] == {
+            "left": "colleague-custom-sharpa",
+            "right": "linker_g20-skeleton",
+        }
+
+        # Sidecar header preserves hand_retargeters metadata
+        sidecar_header = json.loads(
+            (sidecar_dir / "ep_retarget_meta_2.jsonl")
+            .read_text(encoding="utf-8")
+            .splitlines()[0]
+        )
+        assert sidecar_header["metadata"]["hand_retargeters"]["sides"] == {
+            "left": "colleague-custom-sharpa",
+            "right": "linker_g20-skeleton",
+        }
+
+        session.close()
+    finally:
+        if prev is None:
+            retarget_registry._HAND_RETARGETERS.pop("colleague-custom-sharpa", None)
+        else:
+            retarget_registry._HAND_RETARGETERS["colleague-custom-sharpa"] = prev
+
+
+def test_cli_run_per_side_retargeters_and_config_yaml(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cfg_yaml = tmp_path / "retargeter.yaml"
+    cfg_yaml.write_text(
+        "default:\n  smoothing: 0.2\nleft:\n  scale: 1.5\nright:\n  scale: 0.8\n",
+        encoding="utf-8",
+    )
+
+    captured: dict[str, Any] = {}
+
+    class _CapturingSession:
+        def __init__(
+            self,
+            profile: Any,
+            config: SessionConfig,
+            sink: Any,
+            **kwargs: Any,
+        ) -> None:
+            captured["profile"] = profile
+            captured["config"] = config
+            captured["kwargs"] = kwargs
+
+        def run(self, **kwargs: Any) -> Any:
+            from stator_teleop.session.session import SessionStats
+
+            return SessionStats(ticks=1)
+
+    monkeypatch.setattr(cli_main_module, "TeleopSession", _CapturingSession)
+    rc = cli_main(
+        [
+            "run",
+            "--profile",
+            "franka-lsharpa-rg20",
+            "--arm-input",
+            "none",
+            "--hand-input",
+            "synthetic-skeleton",
+            "--left-retargeter",
+            "sharpa-skeleton",
+            "--right-retargeter",
+            "linker_g20-skeleton",
+            "--retargeter-config",
+            str(cfg_yaml),
+            "--max-ticks",
+            "1",
+        ]
+    )
+    assert rc == 0
+    cfg: SessionConfig = captured["config"]
+    assert cfg.hand_retargeter == "auto"
+    assert cfg.hand_retargeter_overrides == {
+        "left": "sharpa-skeleton",
+        "right": "linker_g20-skeleton",
+    }
+    assert cfg.hand_retargeter_config == {"smoothing": 0.2}
+    assert cfg.hand_retargeter_side_configs == {
+        "left": {"scale": 1.5},
+        "right": {"scale": 0.8},
+    }

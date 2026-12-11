@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import argparse
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict
 import json
 import math
 from pathlib import Path
 from typing import Any, Literal
+
+import yaml
 
 from stator_teleop.core import (
     PROFILES,
@@ -143,8 +145,49 @@ def _cmd_check_station(args: argparse.Namespace) -> int:
     return 0 if report.get("ok") else 1
 
 
+def _load_retargeter_config_yaml(
+    path: Path | None,
+) -> tuple[dict[str, Any], dict[ArmSide, dict[str, Any]]]:
+    if path is None:
+        return {}, {}
+    raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+    if raw is None:
+        return {}, {}
+    if not isinstance(raw, Mapping):
+        raise ValueError(
+            f"Retargeter config {path} must contain a top-level YAML mapping"
+        )
+    if any(k in raw for k in ("default", "left", "right")) and set(raw).issubset(
+        {"default", "left", "right"}
+    ):
+        global_cfg: dict[str, Any] = {}
+        side_cfgs: dict[ArmSide, dict[str, Any]] = {}
+        default_block = raw.get("default")
+        if default_block is not None:
+            if not isinstance(default_block, Mapping):
+                raise ValueError(f"{path}: 'default' must be a mapping")
+            global_cfg = dict(default_block)
+        for side in ("left", "right"):
+            side_block = raw.get(side)
+            if side_block is not None:
+                if not isinstance(side_block, Mapping):
+                    raise ValueError(f"{path}: {side!r} must be a mapping")
+                side_cfgs[side] = dict(side_block)
+        return global_cfg, side_cfgs
+    return dict(raw), {}
+
+
 def _cmd_run(args: argparse.Namespace) -> int:
     profile = get_profile(args.profile)
+    retargeter_overrides: dict[ArmSide, str] = {}
+    if getattr(args, "left_retargeter", None) is not None:
+        retargeter_overrides["left"] = args.left_retargeter
+    if getattr(args, "right_retargeter", None) is not None:
+        retargeter_overrides["right"] = args.right_retargeter
+    retargeter_config, retargeter_side_configs = _load_retargeter_config_yaml(
+        getattr(args, "retargeter_config", None)
+    )
+
     config = SessionConfig(
         target=args.target,
         client_id=args.client_id,
@@ -162,6 +205,9 @@ def _cmd_run(args: argparse.Namespace) -> int:
             slew_rate_rad_s=args.slew_rate_rad_s,
         ),
         hand_retargeter=args.retargeter,
+        hand_retargeter_overrides=retargeter_overrides,
+        hand_retargeter_config=retargeter_config,
+        hand_retargeter_side_configs=retargeter_side_configs,
         recording=RecordingConfig(
             enabled=args.record,
             run_id=args.run_id,
@@ -547,7 +593,25 @@ def build_parser() -> argparse.ArgumentParser:
         "--retargeter",
         choices=("auto", *list_hand_retargeters()),
         default="auto",
-        help="Hand retargeter (default: auto).",
+        help="Default hand retargeter for both hands (default: auto).",
+    )
+    run_parser.add_argument(
+        "--left-retargeter",
+        choices=("auto", *list_hand_retargeters()),
+        default=None,
+        help="Optional per-side hand retargeter override for the left hand.",
+    )
+    run_parser.add_argument(
+        "--right-retargeter",
+        choices=("auto", *list_hand_retargeters()),
+        default=None,
+        help="Optional per-side hand retargeter override for the right hand.",
+    )
+    run_parser.add_argument(
+        "--retargeter-config",
+        type=Path,
+        default=None,
+        help="Optional YAML mapping of kwargs passed to hand retargeter factories (supports top-level default/left/right blocks).",
     )
     run_parser.add_argument(
         "--trigger",

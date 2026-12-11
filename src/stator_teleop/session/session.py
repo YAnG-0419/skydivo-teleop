@@ -58,6 +58,7 @@ class TeleopSession:
         hand_input: HandInputAdapter | None = None,
         triggers: Sequence[TriggerSource] = (),
         hand_retargeter: HandRetargeter | None = None,
+        hand_retargeters: Mapping[ArmSide, HandRetargeter] | None = None,
     ) -> None:
         if config.rate_hz <= 0.0:
             raise ValueError("SessionConfig.rate_hz must be > 0")
@@ -68,6 +69,12 @@ class TeleopSession:
         self._hand_input = hand_input
         self._triggers: tuple[TriggerSource, ...] = tuple(triggers)
         self._explicit_hand_retargeter: HandRetargeter | None = hand_retargeter
+        self._explicit_hand_retargeters: dict[ArmSide, HandRetargeter] = {}
+        if hand_retargeters is not None:
+            for side, retargeter in hand_retargeters.items():
+                if side not in ("left", "right"):
+                    raise ValueError(f"Invalid hand_retargeters side: {side!r}")
+                self._explicit_hand_retargeters[side] = retargeter
         self._hand_retargeters: dict[tuple[ArmSide, type], HandRetargeter] = {}
 
         self._arm_mappers: dict[ArmSide, IncrementalArmMapper | JointArmMapper] = {}
@@ -218,6 +225,7 @@ class TeleopSession:
             None if event.side is None else (event.side,)
         )
         self.sink.stop("controlled_stop", groups=stop_groups or None)
+        self._reset_hand_retargeters(None if event.side is None else (event.side,))
 
         if self.recording_active:
             self.sink.mark_recording(
@@ -310,11 +318,85 @@ class TeleopSession:
                 mapper.set_clutched()
                 self._clutch_override[side] = False
             self._global_pedal_clutched = False
+            self._reset_hand_retargeters()
             self.sink.stop("controlled_stop", groups=self._active_groups() or None)
             self.phase = "stopped"
             return False
 
         return True
+
+    def _reset_hand_retargeters(self, sides: Sequence[ArmSide] | None = None) -> None:
+        seen_ids: set[int] = set()
+        targets: list[HandRetargeter] = []
+        if sides is None:
+            if self._explicit_hand_retargeter is not None:
+                targets.append(self._explicit_hand_retargeter)
+            targets.extend(self._explicit_hand_retargeters.values())
+            targets.extend(self._hand_retargeters.values())
+        else:
+            side_set = set(sides)
+            for side in side_set:
+                explicit = self._explicit_hand_retargeters.get(side)
+                if explicit is not None:
+                    targets.append(explicit)
+            for (cached_side, _), retargeter in self._hand_retargeters.items():
+                if cached_side in side_set:
+                    targets.append(retargeter)
+            if self._explicit_hand_retargeter is not None and (
+                not self.profile.hands or set(self.profile.hands).issubset(side_set)
+            ):
+                targets.append(self._explicit_hand_retargeter)
+
+        for retargeter in targets:
+            obj_id = id(retargeter)
+            if obj_id in seen_ids:
+                continue
+            seen_ids.add(obj_id)
+            reset_fn = getattr(retargeter, "reset", None)
+            if callable(reset_fn):
+                reset_fn()
+
+    def _hand_retargeter_config_for_side(self, side: ArmSide) -> dict[str, Any]:
+        merged = dict(self.config.hand_retargeter_config)
+        side_cfg = self.config.hand_retargeter_side_configs.get(side)
+        if side_cfg:
+            merged.update(side_cfg)
+        return merged
+
+    def _hand_retargeter_metadata(self) -> dict[str, Any]:
+        sides_meta: dict[str, str] = {}
+        for side in self.profile.hands:
+            explicit_side = self._explicit_hand_retargeters.get(side)
+            if explicit_side is not None:
+                sides_meta[side] = explicit_side.name
+                continue
+            if self._explicit_hand_retargeter is not None:
+                sides_meta[side] = self._explicit_hand_retargeter.name
+                continue
+            cached = [
+                ret.name
+                for (cached_side, _), ret in self._hand_retargeters.items()
+                if cached_side == side
+            ]
+            if cached:
+                sides_meta[side] = cached[-1]
+            else:
+                sides_meta[side] = self.config.hand_retargeter_overrides.get(
+                    side, self.config.hand_retargeter
+                )
+        meta: dict[str, Any] = {
+            "default": self.config.hand_retargeter,
+            "sides": sides_meta,
+        }
+        if self.config.hand_retargeter_config:
+            meta["config"] = dict(self.config.hand_retargeter_config)
+        if self.config.hand_retargeter_side_configs:
+            meta["side_configs"] = {
+                side: dict(cfg)
+                for side, cfg in self.config.hand_retargeter_side_configs.items()
+                if cfg
+            }
+        return meta
 
     def _get_hand_retargeter(
         self,
@@ -322,15 +404,23 @@ class TeleopSession:
         sample: HandInputFrame,
         hand_prof: HandGroupProfile,
     ) -> HandRetargeter:
+        explicit_side = self._explicit_hand_retargeters.get(side)
+        if explicit_side is not None:
+            return explicit_side
         if self._explicit_hand_retargeter is not None:
             return self._explicit_hand_retargeter
         key = (side, type(sample))
         retargeter = self._hand_retargeters.get(key)
         if retargeter is None:
+            retargeter_name = self.config.hand_retargeter_overrides.get(
+                side, self.config.hand_retargeter
+            )
+            retargeter_cfg = self._hand_retargeter_config_for_side(side)
             retargeter = resolve_hand_retargeter(
-                self.config.hand_retargeter,
+                retargeter_name,
                 sample,
                 hand_prof,
+                config=retargeter_cfg or None,
             )
             self._hand_retargeters[key] = retargeter
         return retargeter
@@ -358,6 +448,7 @@ class TeleopSession:
                     self.sidecar.write_arm(sample)
 
             groups_to_stop: list[str] = []
+            disengaged_sides: list[ArmSide] = []
             for side, arm_prof in self.profile.arms.items():
                 mapper = self._arm_mappers[side]
                 sample = arm_samples.get(side)
@@ -378,12 +469,15 @@ class TeleopSession:
                             mapper.set_clutched()
                             if was_active:
                                 groups_to_stop.append(arm_prof.group)
+                                disengaged_sides.append(side)
                 else:
                     if mapper.state == "clutched" and self.grip_released[side]:
                         mapper.begin_align()
 
             if groups_to_stop:
                 self.sink.stop("controlled_stop", groups=groups_to_stop)
+            if disengaged_sides:
+                self._reset_hand_retargeters(disengaged_sides)
 
             any_aligning = any(
                 self._arm_mappers[side].state == "aligning"
@@ -396,6 +490,7 @@ class TeleopSession:
             )
 
             paused_groups: list[str] = []
+            paused_sides: list[ArmSide] = []
             for side, arm_prof in self.profile.arms.items():
                 mapper = self._arm_mappers[side]
                 prev_state = mapper.state
@@ -425,9 +520,12 @@ class TeleopSession:
 
                 if prev_state in ("aligning", "engaged") and mapper.state == "paused":
                     paused_groups.append(arm_prof.group)
+                    paused_sides.append(side)
 
             if paused_groups:
                 self.sink.stop("controlled_stop", groups=paused_groups)
+            if paused_sides:
+                self._reset_hand_retargeters(paused_sides)
 
         if self._hand_input is not None:
             hand_samples = self._hand_input.poll(tick_s)
@@ -435,18 +533,25 @@ class TeleopSession:
                 for sample in hand_samples.values():
                     self.sidecar.write_hand(sample)
 
-            hand_active = (
-                self._arm_input is None and not self._hand_only_disengaged
-            ) or any(m.state == "engaged" for m in self._arm_mappers.values())
-            if hand_active:
-                for side, sample in hand_samples.items():
-                    hand_prof = self.profile.hands.get(side)
-                    if hand_prof is None:
-                        continue
-                    retargeter = self._get_hand_retargeter(side, sample, hand_prof)
-                    positions = retargeter.retarget(sample, hand_prof)
-                    if positions is not None:
-                        hand_targets[hand_prof.group] = positions
+            any_arm_engaged = any(
+                m.state == "engaged" for m in self._arm_mappers.values()
+            )
+            for side, sample in hand_samples.items():
+                hand_prof = self.profile.hands.get(side)
+                if hand_prof is None:
+                    continue
+                if self._arm_input is None:
+                    side_active = not self._hand_only_disengaged
+                elif side in self._arm_mappers:
+                    side_active = self._arm_mappers[side].state == "engaged"
+                else:
+                    side_active = any_arm_engaged
+                if not side_active:
+                    continue
+                retargeter = self._get_hand_retargeter(side, sample, hand_prof)
+                positions = retargeter.retarget(sample, hand_prof)
+                if positions is not None:
+                    hand_targets[hand_prof.group] = positions
 
         cmd = TeleopCommand(
             arm_poses=arm_targets,
@@ -521,6 +626,7 @@ class TeleopSession:
         if self.recording_active:
             raise RuntimeError("Recording episode is already active")
 
+        self._reset_hand_retargeters()
         tags: dict[str, str] = {
             **self.config.recording.tags,
             **(dict(extra_tags) if extra_tags is not None else {}),
@@ -535,6 +641,7 @@ class TeleopSession:
             **(dict(extra_metadata) if extra_metadata is not None else {}),
             "profile": self.profile.name,
             "input_devices": input_devices,
+            "hand_retargeters": self._hand_retargeter_metadata(),
         }
 
         res = self.sink.start_recording(
@@ -597,6 +704,7 @@ class TeleopSession:
             try:
                 self.sink.mark_recording("episode_end", mark_payload)
             finally:
+                self._reset_hand_retargeters()
                 self.sidecar = None
                 if sidecar is not None:
                     sidecar.close()
@@ -604,6 +712,7 @@ class TeleopSession:
             res = self.sink.stop_recording(
                 outcome=outcome,
                 outcome_reason=outcome_reason,
+                metadata_update={"hand_retargeters": self._hand_retargeter_metadata()},
             )
         finally:
             self.recording_active = False

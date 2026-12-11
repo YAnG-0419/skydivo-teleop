@@ -34,6 +34,8 @@ class HandRetargeter(Protocol):
         profile: HandGroupProfile,
     ) -> tuple[float, ...] | None: ...
 
+    def reset(self) -> None: ...
+
 
 class SharpaDirectRetargeter:
     """Direct 22-DOF Sharpa Wave SE joint reorderer (zero scaling/clamping)."""
@@ -53,6 +55,9 @@ class SharpaDirectRetargeter:
             sample.positions,
             side=profile.side,
         )
+
+    def reset(self) -> None:
+        return None
 
 
 class DirectJointHandRetargeter:
@@ -115,3 +120,6 @@ class DirectJointHandRetargeter:
                 for value, (lo, hi) in zip(ordered, profile.joint_limits, strict=True)
             )
         return ordered
+
+    def reset(self) -> None:
+        return None

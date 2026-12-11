@@ -552,6 +552,9 @@ class WujiHandRetargeter:
         assert len(raw) == len(WUJI_UNPREFIXED_JOINTS)
         return _apply_limits(raw, _WUJI_SAFE_LIMITS, profile)
 
+    def reset(self) -> None:
+        return None
+
 
 class LinkerG20Retargeter:
     """Maps a 25-keypoint `HumanHandFrame` to 16-DOF Linker G20 targets in [0.0, 1.0]."""
@@ -604,6 +607,9 @@ class LinkerG20Retargeter:
         assert len(raw) == len(LINKER_G20_UNPREFIXED_JOINTS)
         return _apply_limits(raw, _LINKER_G20_SAFE_LIMITS, profile)
 
+    def reset(self) -> None:
+        return None
+
 
 class SharpaSkeletonRetargeter:
     """Maps a 25-keypoint `HumanHandFrame` to 22-DOF Sharpa Wave SE angles (rad)."""
@@ -651,6 +657,9 @@ class SharpaSkeletonRetargeter:
         )
         assert len(raw) == len(SHARPA_UNPREFIXED_JOINTS)
         return _apply_limits(raw, _SHARPA_SAFE_LIMITS, profile)
+
+    def reset(self) -> None:
+        return None
 
 
 __all__ = [
