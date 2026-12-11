@@ -357,13 +357,15 @@ def _cmd_run(args: argparse.Namespace) -> int:
         hints: list[str] = []
         if "usb_pedal" in trigger_names:
             if pedal_keymap == "colleague":
-                hints.append("Pedals: A=left_arm C/Q=right_arm Space=hands L=record")
+                hints.append(
+                    "Pedals: A=left_arm C/Q=right_arm Space=hands(independent) L=record"
+                )
             else:
                 hints.append("Pedals: A/Space=clutch B=start C=success D=discard")
         if "keyboard" in trigger_names:
             if pedal_keymap == "colleague" or start_clutched:
                 hints.append(
-                    "Keys: 1=left_arm 2=right_arm c=both_arms h=hands r=record q=quit"
+                    "Keys: 1=left_arm 2=right_arm c=both_arms h=hands(independent) r=record q=quit"
                 )
             else:
                 hints.append("Keys: c=clutch s=start e=success d=discard q=quit")

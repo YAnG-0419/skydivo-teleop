@@ -1003,7 +1003,7 @@ def test_start_clutched_per_arm_clutch_hand_hold_and_record_toggle(
     assert cmd_l0.arm_joints["left_arm"] == pytest.approx(left_robot_q, abs=1e-12)
     assert cmd_l0.hand_joints == {}
 
-    # Un-clutch hands -> left hand starts streaming (right arm still clutched so right hand stays quiet)
+    # Un-clutch hands -> both hands stream independently even while right arm is clutched
     trig.pending.append(
         TriggerEvent(kind="hand_clutch_toggle", stamp_s=1.15, source="usb_pedal")
     )
@@ -1011,7 +1011,7 @@ def test_start_clutched_per_arm_clutch_hand_hold_and_record_toggle(
     assert session.hands_clutched is False
     assert cmd_h_on is not None
     assert list(cmd_h_on.arm_joints) == ["left_arm"]
-    assert list(cmd_h_on.hand_joints) == ["left_hand"]
+    assert set(cmd_h_on.hand_joints) == {"left_hand", "right_hand"}
 
     # Engage right arm -> both arms and hands stream
     trig.pending.append(
@@ -1024,7 +1024,7 @@ def test_start_clutched_per_arm_clutch_hand_hold_and_record_toggle(
     assert set(cmd_both.hand_joints) == {"left_hand", "right_hand"}
     assert cmd_both.arm_joints["right_arm"] == pytest.approx(right_robot_q, abs=1e-12)
 
-    # Release ONLY left arm via left_clutch_toggle -> only left stops & resets; right continues
+    # Release ONLY left arm via left_clutch_toggle -> stops ONLY left_arm; hands keep streaming
     prev_stops = len(sink.stop_calls)
     prev_left_resets = left_ret.reset_count
     prev_right_resets = right_ret.reset_count
@@ -1035,10 +1035,10 @@ def test_start_clutched_per_arm_clutch_hand_hold_and_record_toggle(
     assert cmd_right_only is not None
     assert session.arm_states == {"left": "clutched", "right": "engaged"}
     assert list(cmd_right_only.arm_joints) == ["right_arm"]
-    assert list(cmd_right_only.hand_joints) == ["right_hand"]
+    assert set(cmd_right_only.hand_joints) == {"left_hand", "right_hand"}
     assert len(sink.stop_calls) == prev_stops + 1
-    assert sink.stop_calls[-1]["groups"] == ("left_arm", "left_hand")
-    assert left_ret.reset_count == prev_left_resets + 1
+    assert sink.stop_calls[-1]["groups"] == ("left_arm",)
+    assert left_ret.reset_count == prev_left_resets
     assert right_ret.reset_count == prev_right_resets
 
     # Reposition left GELLO far away while clutched, then re-engage -> re-anchors at new robot pose with zero jump
@@ -1097,4 +1097,177 @@ def test_start_clutched_per_arm_clutch_hand_hold_and_record_toggle(
     assert "hand_clutch_engage" in mark_names
     assert "hand_clutch_release" in mark_names
 
+    session.close()
+
+
+def test_independent_hand_teleop_while_arms_clutched() -> None:
+    class _JointFakeSink(FakeControlSink):
+        def __init__(self, arm_joints: dict[str, tuple[float, ...]]) -> None:
+            super().__init__()
+            self.arm_joints = dict(arm_joints)
+
+        def observe(
+            self, arm_groups: Sequence[str], hand_groups: Sequence[str]
+        ) -> RobotStateSnapshot:
+            self.observe_calls.append((tuple(arm_groups), tuple(hand_groups)))
+            return RobotStateSnapshot(
+                arm_poses={},
+                arm_joints={
+                    g: self.arm_joints[g] for g in arm_groups if g in self.arm_joints
+                },
+                hand_positions={},
+                stamp_s=0.0,
+            )
+
+    class _JointArmInput:
+        name = "test_gello"
+
+        def start(self) -> None:
+            pass
+
+        def poll(self, now_s: float) -> dict[ArmSide, ArmJointSample]:
+            return {
+                "left": ArmJointSample(
+                    "left", (0.0, -0.5, 0.0, -2.0, 0.0, 1.5, 0.0), False, now_s
+                ),
+                "right": ArmJointSample(
+                    "right", (0.2, -0.4, 0.1, -1.8, 0.0, 1.4, 0.1), False, now_s
+                ),
+            }
+
+        def close(self) -> None:
+            pass
+
+    class _WujiHandInput:
+        name = "test_wuji_hand"
+
+        def start(self) -> None:
+            pass
+
+        def poll(self, now_s: float) -> dict[ArmSide, HandInputSample]:
+            return {
+                "left": HandInputSample(
+                    "left",
+                    tuple(f"l_{j}" for j in WUJI_UNPREFIXED_JOINTS),
+                    (0.25,) * 20,
+                    now_s,
+                ),
+                "right": HandInputSample(
+                    "right",
+                    tuple(f"r_{j}" for j in WUJI_UNPREFIXED_JOINTS),
+                    (0.35,) * 20,
+                    now_s,
+                ),
+            }
+
+        def close(self) -> None:
+            pass
+
+    class _CountingRetargeter:
+        name = "counting_retargeter"
+
+        def __init__(self) -> None:
+            self.reset_count = 0
+
+        def reset(self) -> None:
+            self.reset_count += 1
+
+        def retarget(self, sample: Any, _hand_prof: Any) -> tuple[float, ...] | None:
+            return tuple(sample.positions)
+
+    left_q = (0.0, -0.5, 0.0, -2.0, 0.0, 1.5, 0.0)
+    right_q = (0.2, -0.4, 0.1, -1.8, 0.0, 1.4, 0.1)
+    sink = _JointFakeSink({"left_arm": left_q, "right_arm": right_q})
+    arm_in = _JointArmInput()
+    hand_in = _WujiHandInput()
+    left_ret = _CountingRetargeter()
+    right_ret = _CountingRetargeter()
+    trig = FakeTriggerSource(name="usb_pedal")
+
+    cfg = SessionConfig(
+        start_clutched=True,
+        require_grip=True,
+        joint_arm_mapping=JointArmMappingConfig(
+            mode="relative",
+            one_euro=OneEuroConfig(min_cutoff=0.0),
+        ),
+    )
+    session = TeleopSession(
+        FRANKA_WUJI_PROFILE,
+        cfg,
+        sink,
+        arm_input=arm_in,
+        hand_input=hand_in,
+        triggers=(trig,),
+        hand_retargeters={"left": left_ret, "right": right_ret},
+    )
+    session.start()
+
+    # 1. Start clutched: neither arms nor hands move.
+    assert session.step(1.0) is None
+    assert session.arm_states == {"left": "clutched", "right": "clutched"}
+    assert session.hands_clutched is True
+
+    # 2. Toggle hands ON while both arms remain clutched -> both hands move, zero arm commands.
+    trig.emit(TriggerEvent(kind="hand_clutch_toggle", stamp_s=1.05, source="usb_pedal"))
+    cmd_hands_only = session.step(1.05)
+    assert cmd_hands_only is not None
+    assert session.hands_clutched is False
+    assert session.arm_states == {"left": "clutched", "right": "clutched"}
+    assert cmd_hands_only.arm_joints == {}
+    assert cmd_hands_only.arm_poses == {}
+    assert set(cmd_hands_only.hand_joints) == {"left_hand", "right_hand"}
+    assert cmd_hands_only.hand_joints["left_hand"] == pytest.approx((0.25,) * 20)
+    assert cmd_hands_only.hand_joints["right_hand"] == pytest.approx((0.35,) * 20)
+    assert sink.observe_calls == []
+
+    # 3. Engage left arm, then toggle left_clutch_toggle OFF -> stops left_arm ONLY, hands keep moving.
+    trig.emit(TriggerEvent(kind="left_clutch_toggle", stamp_s=1.10, source="usb_pedal"))
+    cmd_left_and_hands = session.step(1.10)
+    assert cmd_left_and_hands is not None
+    assert list(cmd_left_and_hands.arm_joints) == ["left_arm"]
+    assert set(cmd_left_and_hands.hand_joints) == {"left_hand", "right_hand"}
+
+    trig.emit(TriggerEvent(kind="left_clutch_toggle", stamp_s=1.15, source="usb_pedal"))
+    cmd_hands_still_on = session.step(1.15)
+    assert cmd_hands_still_on is not None
+    assert session.arm_states == {"left": "clutched", "right": "clutched"}
+    assert cmd_hands_still_on.arm_joints == {}
+    assert set(cmd_hands_still_on.hand_joints) == {"left_hand", "right_hand"}
+    assert sink.stop_calls[-1]["groups"] == ("left_arm",)
+    assert left_ret.reset_count == 0
+    assert right_ret.reset_count == 0
+
+    # 4. Engage right arm, then toggle hand_clutch_toggle OFF -> stops hands ONLY, right arm keeps moving.
+    trig.emit(
+        TriggerEvent(kind="right_clutch_toggle", stamp_s=1.20, source="usb_pedal")
+    )
+    cmd_right_and_hands = session.step(1.20)
+    assert cmd_right_and_hands is not None
+    assert list(cmd_right_and_hands.arm_joints) == ["right_arm"]
+    assert set(cmd_right_and_hands.hand_joints) == {"left_hand", "right_hand"}
+
+    trig.emit(TriggerEvent(kind="hand_clutch_toggle", stamp_s=1.25, source="usb_pedal"))
+    cmd_right_only = session.step(1.25)
+    assert cmd_right_only is not None
+    assert session.hands_clutched is True
+    assert session.arm_states == {"left": "clutched", "right": "engaged"}
+    assert list(cmd_right_only.arm_joints) == ["right_arm"]
+    assert cmd_right_only.hand_joints == {}
+    assert set(sink.stop_calls[-1]["groups"]) == {"left_hand", "right_hand"}
+    assert left_ret.reset_count == 1
+    assert right_ret.reset_count == 1
+
+    # 5. Global stop trigger stops all active groups cleanly.
+    trig.emit(TriggerEvent(kind="stop", stamp_s=1.30, source="keyboard"))
+    assert session.step(1.30) is None
+    assert session.phase == "stopped"
+    assert session.arm_states == {"left": "clutched", "right": "clutched"}
+    assert session.hands_clutched is True
+    assert set(sink.stop_calls[-1]["groups"]) == {
+        "left_arm",
+        "right_arm",
+        "left_hand",
+        "right_hand",
+    }
     session.close()

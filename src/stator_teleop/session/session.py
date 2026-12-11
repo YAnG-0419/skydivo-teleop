@@ -138,6 +138,7 @@ class TeleopSession:
             side: False for side in profile.arms
         }
         self._global_pedal_clutched: bool = False
+        self._hands_independent: bool = bool(config.start_clutched)
         self._hands_clutched: bool = bool(config.start_clutched)
         self._hand_only_disengaged: bool = bool(config.start_clutched)
 
@@ -186,15 +187,20 @@ class TeleopSession:
     def _active_groups(self) -> tuple[str, ...]:
         return (*self._active_arm_groups(), *self._active_hand_groups())
 
-    def _groups_for_sides(self, sides: Sequence[ArmSide] | None) -> tuple[str, ...]:
+    def _groups_for_sides(
+        self,
+        sides: Sequence[ArmSide] | None,
+        *,
+        include_hands: bool = True,
+    ) -> tuple[str, ...]:
         if sides is None:
-            return self._active_groups()
+            return self._active_groups() if include_hands else self._active_arm_groups()
         groups: list[str] = []
         if self._arm_input is not None:
             for side in sides:
                 if side in self.profile.arms:
                     groups.append(self.profile.arms[side].group)
-        if self._hand_input is not None:
+        if include_hands and self._hand_input is not None:
             for side in sides:
                 if side in self.profile.hands:
                     groups.append(self.profile.hands[side].group)
@@ -248,7 +254,8 @@ class TeleopSession:
         sides = self._target_sides(event.side)
         if event.side is None:
             self._global_pedal_clutched = True
-            self._hand_only_disengaged = False
+            if not self._hands_independent:
+                self._hand_only_disengaged = False
         for side in sides:
             self._clutch_override[side] = True
             mapper = self._arm_mappers[side]
@@ -268,15 +275,20 @@ class TeleopSession:
             self._arm_mappers[side].set_clutched()
         if event.side is None:
             self._global_pedal_clutched = False
-            self._hand_only_disengaged = True
+            if not self._hands_independent:
+                self._hand_only_disengaged = True
         else:
             self._global_pedal_clutched = any(self._clutch_override.values())
 
+        include_hands = not self._hands_independent
         stop_groups = self._groups_for_sides(
-            None if event.side is None else (event.side,)
+            None if event.side is None else (event.side,),
+            include_hands=include_hands,
         )
-        self.sink.stop("controlled_stop", groups=stop_groups or None)
-        self._reset_hand_retargeters(None if event.side is None else (event.side,))
+        if stop_groups or include_hands:
+            self.sink.stop("controlled_stop", groups=stop_groups or None)
+        if include_hands:
+            self._reset_hand_retargeters(None if event.side is None else (event.side,))
 
         if self.recording_active:
             self.sink.mark_recording(
@@ -347,6 +359,7 @@ class TeleopSession:
                 else:
                     self._engage_clutch(side_event)
         elif kind == "hand_clutch_toggle":
+            self._hands_independent = True
             if self._hands_clutched:
                 self._hands_clutched = False
                 self._hand_only_disengaged = False
@@ -419,6 +432,8 @@ class TeleopSession:
                 mapper.set_clutched()
                 self._clutch_override[side] = False
             self._global_pedal_clutched = False
+            self._hands_clutched = True
+            self._hand_only_disengaged = True
             self._reset_hand_retargeters()
             self.sink.stop("controlled_stop", groups=self._active_groups() or None)
             self.phase = "stopped"
@@ -591,7 +606,7 @@ class TeleopSession:
 
             if groups_to_stop:
                 self.sink.stop("controlled_stop", groups=groups_to_stop)
-            if disengaged_sides:
+            if disengaged_sides and not self._hands_independent:
                 self._reset_hand_retargeters(disengaged_sides)
 
             any_aligning = any(
@@ -651,7 +666,7 @@ class TeleopSession:
 
             if paused_groups:
                 self.sink.stop("controlled_stop", groups=paused_groups)
-            if paused_sides:
+            if paused_sides and not self._hands_independent:
                 self._reset_hand_retargeters(paused_sides)
 
         if self._hand_input is not None:
@@ -668,7 +683,9 @@ class TeleopSession:
                     hand_prof = self.profile.hands.get(side)
                     if hand_prof is None:
                         continue
-                    if self._arm_input is None:
+                    if self._hands_independent:
+                        side_active = True
+                    elif self._arm_input is None:
                         side_active = not self._hand_only_disengaged
                     elif side in self._arm_mappers:
                         side_active = self._arm_mappers[side].state == "engaged"
@@ -890,6 +907,8 @@ class TeleopSession:
             mapper.set_clutched()
             self._clutch_override[side] = False
         self._global_pedal_clutched = False
+        self._hands_clutched = True
+        self._hand_only_disengaged = True
 
         for adapter in (self._arm_input, self._hand_input, *self._triggers):
             if adapter is not None:
