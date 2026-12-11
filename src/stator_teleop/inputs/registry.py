@@ -8,6 +8,8 @@ from stator_teleop.core import ArmSide, EmbodimentProfile, get_profile
 from .avatar_exo import AvatarExoHandInput
 from .base import ArmInputAdapter, HandInputAdapter, TriggerSource
 from .gello import (
+    FRANKA7_START_JOINTS_DUO_LEFT,
+    FRANKA7_START_JOINTS_DUO_RIGHT,
     FRANKA7_START_JOINTS_SINGLE,
     UR6_START_JOINTS_DEFAULT,
     GelloArmInput,
@@ -100,19 +102,68 @@ def _default_gello(**kwargs: Any) -> GelloArmInput:
     )
 
 
+def _resolve_profile_and_sides(
+    raw_profile: Any,
+    raw_sides: Any,
+) -> tuple[EmbodimentProfile | None, tuple[ArmSide, ...]]:
+    profile: EmbodimentProfile | None = None
+    if isinstance(raw_profile, str):
+        profile = get_profile(raw_profile)
+    elif isinstance(raw_profile, EmbodimentProfile):
+        profile = raw_profile
+    elif raw_profile is not None:
+        raise ValueError(
+            f"profile must be a profile name, EmbodimentProfile, or None; "
+            f"got {type(raw_profile).__name__}"
+        )
+
+    sides: tuple[ArmSide, ...]
+    if raw_sides is not None:
+        if isinstance(raw_sides, str | bytes) or not isinstance(raw_sides, Sequence):
+            raise ValueError("sides must be a sequence of 'left'/'right'")
+        sides = tuple(raw_sides)
+        if not sides:
+            raise ValueError("sides must be non-empty")
+    elif profile is not None and profile.arms:
+        sides = tuple(profile.arms.keys())
+    else:
+        sides = ("left", "right")
+    return profile, sides
+
+
 def _default_gello_franka(**kwargs: Any) -> GelloArmInput:
     config_path = kwargs.pop("config_path", None)
+    raw_profile = kwargs.pop("profile", None)
+    raw_sides = kwargs.pop("sides", None)
+    left_port = kwargs.pop("left_port", None)
+    right_port = kwargs.pop("right_port", None)
     if config_path is not None:
         return GelloArmInput.from_yaml(config_path, **kwargs)
-    left_port = str(kwargs.pop("left_port", "/dev/ttyUSB0"))
-    right_port = str(kwargs.pop("right_port", "/dev/ttyUSB1"))
-    return GelloArmInput(
-        (
-            franka7_gello_config("left", port=left_port),
-            franka7_gello_config("right", port=right_port),
-        ),
-        **kwargs,
-    )
+
+    _, sides = _resolve_profile_and_sides(raw_profile, raw_sides)
+    is_single = len(sides) == 1
+    arms = []
+    for side in sides:
+        if side == "left":
+            port = "/dev/ttyUSB0" if left_port is None else str(left_port)
+            start_q = (
+                FRANKA7_START_JOINTS_SINGLE
+                if is_single
+                else FRANKA7_START_JOINTS_DUO_LEFT
+            )
+        elif side == "right":
+            default_port = "/dev/ttyUSB0" if is_single else "/dev/ttyUSB1"
+            port = default_port if right_port is None else str(right_port)
+            start_q = (
+                FRANKA7_START_JOINTS_SINGLE
+                if is_single
+                else FRANKA7_START_JOINTS_DUO_RIGHT
+            )
+        else:
+            port = "/dev/ttyUSB0"
+            start_q = FRANKA7_START_JOINTS_SINGLE
+        arms.append(franka7_gello_config(side, port=port, start_joints=start_q))
+    return GelloArmInput(tuple(arms), **kwargs)
 
 
 def _default_gello_ur(**kwargs: Any) -> GelloArmInput:
@@ -139,26 +190,7 @@ def _default_synthetic_joint(**kwargs: Any) -> SyntheticJointArmInput:
     num_joints = kwargs.pop("num_joints", None)
     joint_names_arg = kwargs.pop("joint_names", None)
 
-    profile: EmbodimentProfile | None = None
-    if isinstance(raw_profile, str):
-        profile = get_profile(raw_profile)
-    elif isinstance(raw_profile, EmbodimentProfile):
-        profile = raw_profile
-    elif raw_profile is not None:
-        raise ValueError(
-            f"profile must be a profile name, EmbodimentProfile, or None; "
-            f"got {type(raw_profile).__name__}"
-        )
-
-    sides: tuple[ArmSide, ...]
-    if raw_sides is not None:
-        if isinstance(raw_sides, str | bytes) or not isinstance(raw_sides, Sequence):
-            raise ValueError("sides must be a sequence of 'left'/'right'")
-        sides = tuple(raw_sides)
-    elif profile is not None and profile.arms:
-        sides = tuple(profile.arms.keys())
-    else:
-        sides = ("left", "right")
+    profile, sides = _resolve_profile_and_sides(raw_profile, raw_sides)
 
     sides_and_base: dict[ArmSide, tuple[float, ...]] = {}
     inferred_names: dict[ArmSide, tuple[str, ...]] = {}

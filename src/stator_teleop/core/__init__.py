@@ -6,7 +6,11 @@ from .config import (
     SessionConfig,
 )
 from .profiles import (
+    FRANKA_LEFT_PROFILE,
+    FRANKA_LEFT_WUJI_PROFILE,
     FRANKA_LSHARPA_RG20_PROFILE,
+    FRANKA_RIGHT_PROFILE,
+    FRANKA_RIGHT_WUJI_PROFILE,
     FRANKA_SHARPA_PROFILE,
     FRANKA_WUJI_PROFILE,
     LINKER_G20_UNPREFIXED_JOINTS,
@@ -71,7 +75,11 @@ __all__ = [
     "EpisodeOutcome",
     "EventEntry",
     "EventLevel",
+    "FRANKA_LEFT_PROFILE",
+    "FRANKA_LEFT_WUJI_PROFILE",
     "FRANKA_LSHARPA_RG20_PROFILE",
+    "FRANKA_RIGHT_PROFILE",
+    "FRANKA_RIGHT_WUJI_PROFILE",
     "FRANKA_SHARPA_PROFILE",
     "FRANKA_WUJI_PROFILE",
     "HandGroupProfile",

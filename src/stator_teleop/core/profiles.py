@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
 from .types import ArmControlSpace, ArmSide, HandUnit
@@ -124,25 +124,21 @@ class EmbodimentProfile:
         return tuple(h.group for h in self.hands.values())
 
 
-def _fr3_arms() -> dict[ArmSide, ArmGroupProfile]:
-    return {
-        "left": ArmGroupProfile(
-            side="left",
-            group="left_arm",
-            base_frame="robot_root",
-            tip_frame="left_fr3v2_link8",
-            control_space="joint",
-            joint_names=tuple(f"left_fr3v2_joint{i}" for i in range(1, 8)),
-        ),
-        "right": ArmGroupProfile(
-            side="right",
-            group="right_arm",
-            base_frame="robot_root",
-            tip_frame="right_fr3v2_link8",
-            control_space="joint",
-            joint_names=tuple(f"right_fr3v2_joint{i}" for i in range(1, 8)),
-        ),
-    }
+def _fr3_arm(side: ArmSide) -> ArmGroupProfile:
+    return ArmGroupProfile(
+        side=side,
+        group=f"{side}_arm",
+        base_frame="robot_root",
+        tip_frame=f"{side}_fr3v2_link8",
+        control_space="joint",
+        joint_names=tuple(f"{side}_fr3v2_joint{i}" for i in range(1, 8)),
+    )
+
+
+def _fr3_arms(
+    sides: Sequence[ArmSide] = ("left", "right"),
+) -> dict[ArmSide, ArmGroupProfile]:
+    return {side: _fr3_arm(side) for side in sides}
 
 
 def _sharpa_hand(side: ArmSide) -> HandGroupProfile:
@@ -234,6 +230,34 @@ FRANKA_LSHARPA_RG20_PROFILE = EmbodimentProfile(
     },
 )
 
+FRANKA_LEFT_PROFILE = EmbodimentProfile(
+    name="franka-left",
+    operator_frame="robot_root",
+    arms=_fr3_arms(("left",)),
+    hands={},
+)
+
+FRANKA_RIGHT_PROFILE = EmbodimentProfile(
+    name="franka-right",
+    operator_frame="robot_root",
+    arms=_fr3_arms(("right",)),
+    hands={},
+)
+
+FRANKA_LEFT_WUJI_PROFILE = EmbodimentProfile(
+    name="franka-left-wuji",
+    operator_frame="robot_root",
+    arms=_fr3_arms(("left",)),
+    hands={"left": _wuji_hand("left")},
+)
+
+FRANKA_RIGHT_WUJI_PROFILE = EmbodimentProfile(
+    name="franka-right-wuji",
+    operator_frame="robot_root",
+    arms=_fr3_arms(("right",)),
+    hands={"right": _wuji_hand("right")},
+)
+
 UR6_JOINT_PROFILE = EmbodimentProfile(
     name="ur6-joint",
     operator_frame="base_link",
@@ -263,6 +287,10 @@ PROFILES: dict[str, EmbodimentProfile] = {
     FRANKA_SHARPA_PROFILE.name: FRANKA_SHARPA_PROFILE,
     FRANKA_WUJI_PROFILE.name: FRANKA_WUJI_PROFILE,
     FRANKA_LSHARPA_RG20_PROFILE.name: FRANKA_LSHARPA_RG20_PROFILE,
+    FRANKA_LEFT_PROFILE.name: FRANKA_LEFT_PROFILE,
+    FRANKA_RIGHT_PROFILE.name: FRANKA_RIGHT_PROFILE,
+    FRANKA_LEFT_WUJI_PROFILE.name: FRANKA_LEFT_WUJI_PROFILE,
+    FRANKA_RIGHT_WUJI_PROFILE.name: FRANKA_RIGHT_WUJI_PROFILE,
     UR6_JOINT_PROFILE.name: UR6_JOINT_PROFILE,
 }
 

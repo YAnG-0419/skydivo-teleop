@@ -1,0 +1,394 @@
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+import importlib
+import json
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from stator_teleop.cli import main as cli_main
+from stator_teleop.core import (
+    FRANKA_LEFT_PROFILE,
+    FRANKA_LEFT_WUJI_PROFILE,
+    FRANKA_LSHARPA_RG20_PROFILE,
+    FRANKA_RIGHT_PROFILE,
+    FRANKA_RIGHT_WUJI_PROFILE,
+    FRANKA_SHARPA_PROFILE,
+    FRANKA_WUJI_PROFILE,
+    PROFILES,
+    TIANJI_SHARPA_PROFILE,
+    UR6_JOINT_PROFILE,
+    WUJI_UNPREFIXED_JOINTS,
+    AcquireMode,
+    ArmControlSpace,
+    ArmSide,
+    EpisodeOutcome,
+    JointArmMappingConfig,
+    RobotStateSnapshot,
+    SessionConfig,
+    TeleopCommand,
+    get_profile,
+)
+from stator_teleop.inputs import (
+    GelloArmInput,
+    SyntheticSkeletonHandInput,
+    create_arm_input,
+    franka7_gello_config,
+    save_gello_yaml,
+)
+from stator_teleop.inputs.gello import (
+    FRANKA7_START_JOINTS_DUO_LEFT,
+    FRANKA7_START_JOINTS_DUO_RIGHT,
+    FRANKA7_START_JOINTS_SINGLE,
+)
+from stator_teleop.session import TeleopSession
+
+cli_main_module = importlib.import_module("stator_teleop.cli.main")
+
+
+class _FakeJointHandSink:
+    def __init__(self, arm_positions: Mapping[str, tuple[float, ...]]) -> None:
+        self._arm_positions = dict(arm_positions)
+        self.servo_starts: list[tuple[str, ...]] = []
+        self.sent_commands: list[TeleopCommand] = []
+        self.closed = False
+
+    def connect(self) -> None:
+        return None
+
+    def check_capabilities(
+        self,
+        arm_groups: Sequence[str],
+        hand_groups: Sequence[str],
+        *,
+        arm_spaces: Mapping[str, ArmControlSpace] | None = None,
+    ) -> dict[str, Any]:
+        return {
+            "ok": True,
+            "robot_type": "franka_single",
+            "robot_id": "sim_single",
+            "arms": {g: {"ok": True} for g in arm_groups},
+            "hands": {g: {"ok": True} for g in hand_groups},
+            "recorder_available": False,
+            "issues": [],
+        }
+
+    def acquire_lease(
+        self,
+        *,
+        mode: AcquireMode = "exclusive",
+        stop_on_takeover: bool = True,
+    ) -> int:
+        return 1
+
+    def release_lease(self) -> None:
+        return None
+
+    def observe(
+        self, arm_groups: Sequence[str], hand_groups: Sequence[str]
+    ) -> RobotStateSnapshot:
+        return RobotStateSnapshot(
+            arm_poses={},
+            arm_joints={
+                g: self._arm_positions[g]
+                for g in arm_groups
+                if g in self._arm_positions
+            },
+            hand_positions={},
+            stamp_s=1.0,
+        )
+
+    def start_servo(self, groups: Sequence[str], *, ttl_s: float) -> None:
+        self.servo_starts.append(tuple(groups))
+
+    def send_servo(self, command: TeleopCommand) -> None:
+        self.sent_commands.append(command)
+
+    def stop(
+        self, level: str = "controlled_stop", groups: Sequence[str] | None = None
+    ) -> None:
+        return None
+
+    def start_recording(
+        self,
+        *,
+        run_id: str | None = None,
+        collection_mode: str = "teleop",
+        tags: Mapping[str, str] | None = None,
+        metadata: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        return {"run_id": run_id or "run_001", "status": "recording"}
+
+    def mark_recording(
+        self, kind: str, payload: Mapping[str, Any] | None = None
+    ) -> dict[str, Any]:
+        return {"ok": True}
+
+    def stop_recording(
+        self,
+        *,
+        outcome: EpisodeOutcome | None = None,
+        outcome_reason: str | None = None,
+        tags_update: Mapping[str, str] | None = None,
+        metadata_update: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        return {"status": "stopped", "outcome": outcome}
+
+    def close(self) -> None:
+        self.closed = True
+
+
+@pytest.mark.parametrize(
+    ("name", "expected_profile", "side", "has_wuji"),
+    [
+        ("franka-left", FRANKA_LEFT_PROFILE, "left", False),
+        ("franka-right", FRANKA_RIGHT_PROFILE, "right", False),
+        ("franka-left-wuji", FRANKA_LEFT_WUJI_PROFILE, "left", True),
+        ("franka-right-wuji", FRANKA_RIGHT_WUJI_PROFILE, "right", True),
+    ],
+)
+def test_single_arm_franka_profiles_registered_and_well_formed(
+    name: str,
+    expected_profile: Any,
+    side: ArmSide,
+    has_wuji: bool,
+) -> None:
+    profile = get_profile(name)
+    assert profile is expected_profile
+    assert name in PROFILES
+    assert profile.operator_frame == "robot_root"
+
+    assert list(profile.arms) == [side]
+    arm = profile.arms[side]
+    assert arm.side == side
+    assert arm.group == f"{side}_arm"
+    assert arm.base_frame == "robot_root"
+    assert arm.tip_frame == f"{side}_fr3v2_link8"
+    assert arm.control_space == "joint"
+    assert arm.joint_names == tuple(f"{side}_fr3v2_joint{i}" for i in range(1, 8))
+    assert profile.arm_groups() == (f"{side}_arm",)
+
+    if has_wuji:
+        short = "l" if side == "left" else "r"
+        assert list(profile.hands) == [side]
+        hand = profile.hands[side]
+        assert hand.side == side
+        assert hand.group == f"{side}_hand"
+        assert hand.hand_model == "wuji"
+        assert hand.unit == "rad"
+        assert hand.canonical_joints == tuple(
+            f"{short}_{j}" for j in WUJI_UNPREFIXED_JOINTS
+        )
+        assert len(hand.canonical_joints) == 20
+        assert profile.hand_groups() == (f"{side}_hand",)
+        assert profile.all_groups() == (f"{side}_arm", f"{side}_hand")
+    else:
+        assert dict(profile.hands) == {}
+        assert profile.hand_groups() == ()
+        assert profile.all_groups() == (f"{side}_arm",)
+
+
+def test_existing_dual_arm_profiles_unchanged_and_list_profiles_cli(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    assert get_profile("tianji-sharpa") is TIANJI_SHARPA_PROFILE
+    assert get_profile("franka-sharpa") is FRANKA_SHARPA_PROFILE
+    assert get_profile("franka-wuji") is FRANKA_WUJI_PROFILE
+    assert get_profile("franka-lsharpa-rg20") is FRANKA_LSHARPA_RG20_PROFILE
+    assert get_profile("ur6-joint") is UR6_JOINT_PROFILE
+
+    assert set(FRANKA_WUJI_PROFILE.arms) == {"left", "right"}
+    assert set(FRANKA_WUJI_PROFILE.hands) == {"left", "right"}
+
+    rc = cli_main(["list-profiles"])
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    names = {entry["name"] for entry in payload}
+    assert {
+        "franka-left",
+        "franka-right",
+        "franka-left-wuji",
+        "franka-right-wuji",
+        "franka-wuji",
+    }.issubset(names)
+
+
+@pytest.mark.parametrize(
+    ("profile_name", "side"),
+    [
+        ("franka-left-wuji", "left"),
+        ("franka-right-wuji", "right"),
+    ],
+)
+def test_teleop_session_single_arm_and_single_hand_operation(
+    profile_name: str,
+    side: ArmSide,
+) -> None:
+    profile = get_profile(profile_name)
+    arm_group = f"{side}_arm"
+    hand_group = f"{side}_hand"
+    absent_side: ArmSide = "right" if side == "left" else "left"
+
+    arm_input = create_arm_input("synthetic-joint", profile=profile)
+    assert arm_input is not None
+    hand_input = SyntheticSkeletonHandInput(sides=(side,))
+    sink = _FakeJointHandSink(arm_positions={arm_group: FRANKA7_START_JOINTS_SINGLE})
+
+    config = SessionConfig(
+        rate_hz=50.0,
+        joint_arm_mapping=JointArmMappingConfig(
+            start_align_tol_rad=0.5,
+            one_euro=None,
+        ),
+        hand_retargeter_config={"lp_alpha": 0.5},
+    )
+
+    session = TeleopSession(
+        profile,
+        config,
+        sink,
+        arm_input=arm_input,
+        hand_input=hand_input,
+    )
+    try:
+        session.start()
+        assert sink.servo_starts == [(arm_group, hand_group)]
+        for idx in range(5):
+            session.step(now_s=1.0 + idx * 0.02)
+    finally:
+        session.close()
+
+    assert sink.sent_commands
+    for cmd in sink.sent_commands:
+        assert set(cmd.arm_joints) == {arm_group}
+        assert len(cmd.arm_joints[arm_group]) == 7
+        assert set(cmd.hand_joints) == {hand_group}
+        assert len(cmd.hand_joints[hand_group]) == 20
+        assert f"{absent_side}_arm" not in cmd.arm_joints
+        assert f"{absent_side}_hand" not in cmd.hand_joints
+
+
+def test_default_gello_franka_is_side_aware() -> None:
+    # Single left arm (by profile name and EmbodimentProfile)
+    left_arm = create_arm_input("gello-franka", profile="franka-left-wuji")
+    assert isinstance(left_arm, GelloArmInput)
+    assert list(left_arm.arm_configs) == ["left"]
+    assert left_arm.arm_configs["left"].port == "/dev/ttyUSB0"
+    assert left_arm.arm_configs["left"].start_joints == FRANKA7_START_JOINTS_SINGLE
+
+    # Single right arm defaults to /dev/ttyUSB0 and single start pose
+    right_arm = create_arm_input("gello-franka", profile=FRANKA_RIGHT_WUJI_PROFILE)
+    assert isinstance(right_arm, GelloArmInput)
+    assert list(right_arm.arm_configs) == ["right"]
+    assert right_arm.arm_configs["right"].port == "/dev/ttyUSB0"
+    assert right_arm.arm_configs["right"].start_joints == FRANKA7_START_JOINTS_SINGLE
+
+    # Single right arm respects explicit right_port override
+    right_custom = create_arm_input(
+        "gello-franka",
+        profile="franka-right",
+        right_port="/dev/ttyUSB9",
+    )
+    assert isinstance(right_custom, GelloArmInput)
+    assert right_custom.arm_configs["right"].port == "/dev/ttyUSB9"
+
+    # Explicit sides override works even with dual profile
+    sides_override = create_arm_input(
+        "gello-franka",
+        profile="franka-wuji",
+        sides=("right",),
+    )
+    assert isinstance(sides_override, GelloArmInput)
+    assert list(sides_override.arm_configs) == ["right"]
+    assert sides_override.arm_configs["right"].port == "/dev/ttyUSB0"
+    assert (
+        sides_override.arm_configs["right"].start_joints == FRANKA7_START_JOINTS_SINGLE
+    )
+
+    # Dual arm (profile omitted or dual-arm profile)
+    for dual in (
+        create_arm_input("gello-franka"),
+        create_arm_input("gello-franka", profile="franka-wuji"),
+    ):
+        assert isinstance(dual, GelloArmInput)
+        assert list(dual.arm_configs) == ["left", "right"]
+        assert dual.arm_configs["left"].port == "/dev/ttyUSB0"
+        assert dual.arm_configs["right"].port == "/dev/ttyUSB1"
+        assert dual.arm_configs["left"].start_joints == FRANKA7_START_JOINTS_DUO_LEFT
+        assert dual.arm_configs["right"].start_joints == FRANKA7_START_JOINTS_DUO_RIGHT
+
+    with pytest.raises(ValueError, match="sides"):
+        create_arm_input("gello-franka", sides=())
+
+
+def test_cli_build_arm_input_passes_profile_for_gello_franka_and_preserves_yaml_flow(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured: dict[str, Any] = {}
+
+    class _CapturingSession:
+        def __init__(
+            self,
+            profile: Any,
+            config: SessionConfig,
+            sink: Any,
+            **kwargs: Any,
+        ) -> None:
+            captured["profile"] = profile
+            captured["arm_input"] = kwargs.get("arm_input")
+
+        def run(self, **kwargs: Any) -> Any:
+            from stator_teleop.session.session import SessionStats
+
+            return SessionStats(ticks=1)
+
+    monkeypatch.setattr(cli_main_module, "TeleopSession", _CapturingSession)
+
+    rc = cli_main(
+        [
+            "run",
+            "--profile",
+            "franka-right-wuji",
+            "--arm-input",
+            "gello-franka",
+            "--no-tui",
+            "--max-ticks",
+            "1",
+        ]
+    )
+    assert rc == 0
+    arm_input = captured["arm_input"]
+    assert isinstance(arm_input, GelloArmInput)
+    assert list(arm_input.arm_configs) == ["right"]
+    assert arm_input.arm_configs["right"].port == "/dev/ttyUSB0"
+    assert arm_input.arm_configs["right"].start_joints == FRANKA7_START_JOINTS_SINGLE
+
+    # Explicit --gello-config works cleanly for both gello and gello-franka.
+    yaml_path = tmp_path / "single_left_gello.yaml"
+    save_gello_yaml(
+        yaml_path,
+        (franka7_gello_config("left", port="/dev/ttyUSB4"),),
+    )
+    for kind in ("gello", "gello-franka"):
+        rc_yaml = cli_main(
+            [
+                "run",
+                "--profile",
+                "franka-left-wuji",
+                "--arm-input",
+                kind,
+                "--gello-config",
+                str(yaml_path),
+                "--no-tui",
+                "--max-ticks",
+                "1",
+            ]
+        )
+        assert rc_yaml == 0
+        yaml_arm = captured["arm_input"]
+        assert isinstance(yaml_arm, GelloArmInput)
+        assert list(yaml_arm.arm_configs) == ["left"]
+        assert yaml_arm.arm_configs["left"].port == "/dev/ttyUSB4"
