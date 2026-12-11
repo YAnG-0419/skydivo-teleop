@@ -583,19 +583,19 @@ wheels = [
 
 [[package]]
 name = "stator-api"
-version = "0.7.1"
+version = "0.7.2"
 source = { registry = "https://pypi.litchibot.top/simple" }
 dependencies = [
     { name = "grpcio" },
     { name = "protobuf" },
 ]
 wheels = [
-    { url = "https://pypi.litchibot.top/packages/stator_api-0.7.1-py3-none-any.whl", hash = "sha256:693fa51a2321e9899023410b28345e4683c6accb1ecf75fbd7b16dd77105003b" },
+    { url = "https://pypi.litchibot.top/packages/stator_api-0.7.2-py3-none-any.whl", hash = "sha256:c3893d53cc43f3a850265c2589d98c682699ceced7a42e4864f82b09e02bb907" },
 ]
 
 [[package]]
 name = "stator-client"
-version = "0.7.1"
+version = "0.7.2"
 source = { registry = "https://pypi.litchibot.top/simple" }
 dependencies = [
     { name = "grpcio" },
@@ -605,12 +605,12 @@ dependencies = [
     { name = "stator-core" },
 ]
 wheels = [
-    { url = "https://pypi.litchibot.top/packages/stator_client-0.7.1-py3-none-any.whl", hash = "sha256:d6ac68f6eed9a9cbff5f1d4a7038ba467ef9d915205bf8a2b0d15c21e88686c2" },
+    { url = "https://pypi.litchibot.top/packages/stator_client-0.7.2-py3-none-any.whl", hash = "sha256:3e6274139b8cdd5fe0c3b35e7c0ae808534252e15b42d7ca75750f0c6c2f8af7" },
 ]
 
 [[package]]
 name = "stator-core"
-version = "0.7.1"
+version = "0.7.2"
 source = { registry = "https://pypi.litchibot.top/simple" }
 dependencies = [
     { name = "grpcio" },
@@ -621,7 +621,7 @@ dependencies = [
     { name = "zstandard" },
 ]
 wheels = [
-    { url = "https://pypi.litchibot.top/packages/stator_core-0.7.1-py3-none-any.whl", hash = "sha256:a87f6e78521ab54fdd39056e790af2fae000d18753ab962dd1e0d494ec9a977a" },
+    { url = "https://pypi.litchibot.top/packages/stator_core-0.7.2-py3-none-any.whl", hash = "sha256:6044291affbeed613cc4dbd4785437b2f13fb3801e7e2d7b81691367dee8d5e8" },
 ]
 
 [[package]]
@@ -681,9 +681,9 @@ requires-dist = [
     { name = "numpy", specifier = ">=1.26,<3" },
     { name = "pyyaml", specifier = ">=6.0,<7" },
     { name = "rich", specifier = ">=13.7,<15" },
-    { name = "stator-api", specifier = "==0.7.1", index = "https://pypi.litchibot.top/simple" },
-    { name = "stator-client", specifier = "==0.7.1", index = "https://pypi.litchibot.top/simple" },
-    { name = "stator-core", specifier = "==0.7.1", index = "https://pypi.litchibot.top/simple" },
+    { name = "stator-api", specifier = "==0.7.2", index = "https://pypi.litchibot.top/simple" },
+    { name = "stator-client", specifier = "==0.7.2", index = "https://pypi.litchibot.top/simple" },
+    { name = "stator-core", specifier = "==0.7.2", index = "https://pypi.litchibot.top/simple" },
 ]
 provides-extras = ["zenoh", "pedal", "gello", "manus", "all"]
 

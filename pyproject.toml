@@ -12,9 +12,9 @@ dependencies = [
     "numpy>=1.26,<3",
     "pyyaml>=6.0,<7",
     "rich>=13.7,<15",
-    "stator-api==0.7.1",
-    "stator-client==0.7.1",
-    "stator-core==0.7.1",
+    "stator-api==0.7.2",
+    "stator-client==0.7.2",
+    "stator-core==0.7.2",
 ]
 
 [project.optional-dependencies]
