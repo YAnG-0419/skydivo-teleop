@@ -1335,3 +1335,65 @@ class TestGelloRelativeMetadataAndDirectionCorrection:
                 joint_offsets_rad=(0.0, 0.0),
                 mapping_mode="invalid",  # type: ignore[arg-type]
             )
+
+    def test_car_gello_franka_yaml_loads_and_polls_cleanly(self) -> None:
+        car_yaml = REPO_ROOT / "configs" / "gello_franka_car.yaml"
+        buses: dict[ArmSide, _StepMockBus] = {
+            "left": _StepMockBus(),
+            "right": _StepMockBus(),
+        }
+        adapter = GelloArmInput.from_yaml(
+            car_yaml,
+            bus_factory=lambda cfg: buses[cfg.side],
+            poll_interval_s=0.001,
+        )
+        assert set(adapter.arm_configs) == {"left", "right"}
+        left_cfg = adapter.arm_configs["left"]
+        right_cfg = adapter.arm_configs["right"]
+
+        assert (
+            left_cfg.port
+            == "/dev/serial/by-id/usb-ROBOTIS_OpenRB-150_4303A73A5157375037202020FF100616-if00"
+        )
+        assert (
+            right_cfg.port
+            == "/dev/serial/by-id/usb-ROBOTIS_OpenRB-150_17E84ADC5157375037202020FF10131E-if00"
+        )
+        assert left_cfg.baudrate == 57600
+        assert right_cfg.baudrate == 57600
+        assert left_cfg.joint_signs == (1.0, -1.0, 1.0, -1.0, 1.0, 1.0, 1.0)
+        assert right_cfg.joint_signs == (1.0, -1.0, 1.0, -1.0, 1.0, 1.0, 1.0)
+        assert left_cfg.direction_correction == (1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0)
+        assert right_cfg.direction_correction == (1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0)
+        assert left_cfg.joint_sensitivity == (0.7, 0.7, 1.0, 1.0, 1.0, 1.0, 1.0)
+        assert right_cfg.joint_sensitivity == (0.7, 0.7, 1.0, 1.0, 1.0, 1.0, 1.0)
+        assert left_cfg.max_relative_delta == (1.5, 1.5, 1.5, 1.5, 1.5, 1.5, 1.5)
+        assert right_cfg.max_relative_delta == (
+            5.80,
+            3.67,
+            5.80,
+            2.96,
+            5.75,
+            4.18,
+            6.10,
+        )
+        assert left_cfg.default_gripped is False
+        assert right_cfg.default_gripped is False
+        assert left_cfg.mapping_mode == "relative"
+        assert right_cfg.mapping_mode == "relative"
+
+        adapter.start()
+        try:
+            buses["left"].push((0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7))
+            buses["right"].push((-0.1, 0.2, -0.3, 0.4, -0.5, 0.6, -0.7))
+            samples = _wait_for_samples(adapter, 1.0, ("left", "right"))
+            assert samples["left"].gripped is False
+            assert samples["right"].gripped is False
+            assert samples["left"].positions == pytest.approx(
+                (0.1, -0.2, 0.3, -0.4, 0.5, 0.6, 0.7), abs=1e-12
+            )
+            assert samples["right"].positions == pytest.approx(
+                (-0.1, -0.2, -0.3, -0.4, -0.5, 0.6, -0.7), abs=1e-12
+            )
+        finally:
+            adapter.close()
