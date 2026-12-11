@@ -12,6 +12,7 @@ from typing import Any, Literal
 
 import yaml
 
+from stator_teleop.cli.tui import TeleopTui, format_controls_legend
 from stator_teleop.core import (
     PROFILES,
     ArmMappingConfig,
@@ -116,6 +117,7 @@ def _build_triggers(
     pedal_devices: Sequence[str] | None = None,
     pedal_keymap: Literal["default", "colleague"] = "default",
     use_colleague_keyboard: bool = False,
+    keyboard_echo: bool = True,
 ) -> tuple[TriggerSource, ...]:
     if kinds is None:
         return ()
@@ -135,10 +137,10 @@ def _build_triggers(
             kwargs["keycode_map"] = keymap
             if pedal_devices:
                 kwargs["device_paths"] = tuple(pedal_devices)
-        elif kind == "keyboard" and (
-            pedal_keymap == "colleague" or use_colleague_keyboard
-        ):
-            kwargs["key_map"] = COLLEAGUE_KEYBOARD_KEY_MAP
+        elif kind == "keyboard":
+            if pedal_keymap == "colleague" or use_colleague_keyboard:
+                kwargs["key_map"] = COLLEAGUE_KEYBOARD_KEY_MAP
+            kwargs["echo"] = keyboard_echo
         try:
             src = create_trigger_source(kind, **kwargs)
         except KeyError as exc:
@@ -280,11 +282,14 @@ def _cmd_run(args: argparse.Namespace) -> int:
     pedal_keymap: Literal["default", "colleague"] = getattr(
         args, "pedal_keymap", "default"
     )
+    tui_flag = getattr(args, "tui", None)
+    use_tui = bool(sys.stderr.isatty()) if tui_flag is None else bool(tui_flag)
     triggers = _build_triggers(
         args.trigger,
         pedal_devices=getattr(args, "pedal_device", None),
         pedal_keymap=pedal_keymap,
         use_colleague_keyboard=start_clutched,
+        keyboard_echo=not use_tui,
     )
 
     base_joint_cfg = JointArmMappingConfig(
@@ -353,30 +358,34 @@ def _cmd_run(args: argparse.Namespace) -> int:
         triggers=triggers,
     )
     trigger_names = [t.name for t in triggers]
-    if trigger_names:
-        hints: list[str] = []
-        if "usb_pedal" in trigger_names:
-            if pedal_keymap == "colleague":
-                hints.append(
-                    "Pedals: A=left_arm C/Q=right_arm Space=hands(independent) L=record"
-                )
-            else:
-                hints.append("Pedals: A/Space=clutch B=start C=success D=discard")
-        if "keyboard" in trigger_names:
-            if pedal_keymap == "colleague" or start_clutched:
-                hints.append(
-                    "Keys: 1=left_arm 2=right_arm c=both_arms h=hands(independent) r=record q=quit"
-                )
-            else:
-                hints.append("Keys: c=clutch s=start e=success d=discard q=quit")
-        logging.getLogger("stator_teleop.cli").info(
-            "Starting teleop (profile=%s target=%s start_clutched=%s) | %s",
-            profile.name,
-            config.target,
-            start_clutched,
-            " | ".join(hints),
-        )
-    stats = session.run(duration_s=args.duration_s, max_ticks=args.max_ticks)
+    controls_legend = format_controls_legend(
+        trigger_names,
+        pedal_keymap=pedal_keymap,
+        use_colleague_keyboard=start_clutched,
+    )
+    compact_controls_legend = format_controls_legend(
+        trigger_names,
+        pedal_keymap=pedal_keymap,
+        use_colleague_keyboard=start_clutched,
+        compact=True,
+    )
+    if use_tui:
+        with TeleopTui(
+            session,
+            controls_legend=controls_legend,
+            compact_controls_legend=compact_controls_legend,
+        ):
+            stats = session.run(duration_s=args.duration_s, max_ticks=args.max_ticks)
+    else:
+        if trigger_names:
+            logging.getLogger("stator_teleop.cli").info(
+                "Starting teleop (profile=%s target=%s start_clutched=%s) | %s",
+                profile.name,
+                config.target,
+                start_clutched,
+                controls_legend,
+            )
+        stats = session.run(duration_s=args.duration_s, max_ticks=args.max_ticks)
     print(json.dumps(asdict(stats), indent=2))
     return 0
 
@@ -888,6 +897,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--start-clutched",
         action="store_true",
         help="Start arms and hands in safe clutched/held state until explicitly engaged by trigger.",
+    )
+    run_parser.add_argument(
+        "--tui",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Enable or disable live Rich TUI dashboard (default: auto when stderr is a TTY).",
     )
     run_parser.set_defaults(handler=_cmd_run)
 

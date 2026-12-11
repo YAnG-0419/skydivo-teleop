@@ -144,12 +144,15 @@ class KeyboardTriggerSource:
         self,
         stream: Any | None = None,
         key_map: Mapping[str, TriggerKind] | None = None,
+        *,
+        echo: bool = True,
     ) -> None:
         self._configured_stream = stream
         self._stream: Any | None = stream
         self._key_map: dict[str, TriggerKind] = dict(
             DEFAULT_KEYBOARD_KEY_MAP if key_map is None else key_map
         )
+        self._echo = bool(echo)
         self._tty_fd: int | None = None
         self._saved_termios: Any | None = None
 
@@ -174,6 +177,10 @@ class KeyboardTriggerSource:
 
                     self._saved_termios = termios.tcgetattr(fd)
                     tty.setcbreak(fd)
+                    if not self._echo:
+                        attrs = termios.tcgetattr(fd)
+                        attrs[3] &= ~termios.ECHO
+                        termios.tcsetattr(fd, termios.TCSADRAIN, attrs)
                     self._tty_fd = fd
             except (ImportError, OSError, io.UnsupportedOperation):
                 self._tty_fd = None
