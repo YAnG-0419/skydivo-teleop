@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections.abc import Callable, Iterable, Mapping, Sequence
 import errno
 import io
+import logging
 import math
 import os
 import queue
@@ -11,6 +12,8 @@ import sys
 from typing import Any
 
 from stator_teleop.core import ArmSide, TriggerEvent, TriggerKind
+
+logger = logging.getLogger(__name__)
 
 _VALID_SIDES: tuple[ArmSide, ...] = ("left", "right")
 _EV_KEY = 1
@@ -45,7 +48,8 @@ DEFAULT_PEDAL_KEYCODE_MAP: dict[int, tuple[TriggerKind, TriggerKind | None]] = {
 
 COLLEAGUE_PEDAL_KEYCODE_MAP: dict[int, tuple[TriggerKind, TriggerKind | None]] = {
     30: ("left_clutch_toggle", None),  # KEY_A (press only)
-    16: ("right_clutch_toggle", None),  # KEY_Q (press only)
+    46: ("right_clutch_toggle", None),  # KEY_C (press only; car right arm pedal)
+    16: ("right_clutch_toggle", None),  # KEY_Q (press only; alt right arm pedal)
     57: ("hand_clutch_toggle", None),  # KEY_SPACE (press only)
     38: ("record_toggle", None),  # KEY_L (press only)
 }
@@ -296,6 +300,7 @@ class UsbPedalTriggerSource:
         device_factory: Callable[[str], Any] | None = None,
         *,
         device_paths: Sequence[str] | None = None,
+        grab: bool = True,
     ) -> None:
         if device_path is not None and device_paths is not None:
             raise ValueError("Specify at most one of device_path or device_paths")
@@ -321,7 +326,9 @@ class UsbPedalTriggerSource:
             DEFAULT_PEDAL_KEYCODE_MAP if keycode_map is None else keycode_map
         )
         self._device_factory = device_factory
+        self._grab = bool(grab)
         self._devices: list[Any] = []
+        self._grabbed_devices: list[Any] = []
 
     @property
     def name(self) -> str:
@@ -335,6 +342,38 @@ class UsbPedalTriggerSource:
             return (self._device_path,)
         return ()
 
+    def _try_grab_device(self, device: Any, path: str) -> bool:
+        if not self._grab:
+            return False
+        grab_fn = getattr(device, "grab", None)
+        if not callable(grab_fn):
+            return False
+        try:
+            grab_fn()
+            return True
+        except OSError as exc:
+            logger.warning(
+                "Could not exclusively grab USB pedal device %s "
+                "(pedal keystrokes may leak to focused terminal): %s",
+                path,
+                exc,
+            )
+            return False
+
+    @staticmethod
+    def _release_devices(devices: Sequence[Any], grabbed: Sequence[Any]) -> None:
+        for dev in grabbed:
+            ungrab_fn = getattr(dev, "ungrab", None)
+            if callable(ungrab_fn):
+                try:
+                    ungrab_fn()
+                except OSError:
+                    pass
+        for dev in devices:
+            close_fn = getattr(dev, "close", None)
+            if callable(close_fn):
+                close_fn()
+
     def start(self) -> None:
         if self._devices:
             return
@@ -346,16 +385,18 @@ class UsbPedalTriggerSource:
                 else [self._device_path or ""]
             )
             opened: list[Any] = []
+            grabbed: list[Any] = []
             try:
                 for path in paths:
-                    opened.append(self._device_factory(path))
+                    device = self._device_factory(path)
+                    opened.append(device)
+                    if self._try_grab_device(device, path):
+                        grabbed.append(device)
             except Exception:
-                for dev in opened:
-                    close_fn = getattr(dev, "close", None)
-                    if callable(close_fn):
-                        close_fn()
+                self._release_devices(opened, grabbed)
                 raise
             self._devices = opened
+            self._grabbed_devices = grabbed
             return
 
         if sys.platform != "linux":
@@ -380,20 +421,21 @@ class UsbPedalTriggerSource:
             paths = _discover_pedal_devices(evdev)
 
         opened = []
+        grabbed = []
         try:
             for path in paths:
                 device = evdev.InputDevice(path)
+                opened.append(device)
+                if self._try_grab_device(device, path):
+                    grabbed.append(device)
                 fd = getattr(device, "fd", None)
                 if isinstance(fd, int) and fd >= 0:
                     os.set_blocking(fd, False)
-                opened.append(device)
         except Exception:
-            for dev in opened:
-                close_fn = getattr(dev, "close", None)
-                if callable(close_fn):
-                    close_fn()
+            self._release_devices(opened, grabbed)
             raise
         self._devices = opened
+        self._grabbed_devices = grabbed
 
     def _read_raw_events(self) -> list[Any]:
         if not self._devices:
@@ -468,8 +510,7 @@ class UsbPedalTriggerSource:
 
     def close(self) -> None:
         devices = self._devices
+        grabbed = self._grabbed_devices
         self._devices = []
-        for device in devices:
-            close_fn = getattr(device, "close", None)
-            if callable(close_fn):
-                close_fn()
+        self._grabbed_devices = []
+        self._release_devices(devices, grabbed)

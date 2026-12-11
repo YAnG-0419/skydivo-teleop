@@ -1342,6 +1342,7 @@ def test_cli_run_manus_pedal_gello_relative_and_start_clutched_flags(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from stator_teleop.inputs import (
+        COLLEAGUE_KEYBOARD_KEY_MAP,
         COLLEAGUE_PEDAL_KEYCODE_MAP,
         GelloArmInput,
         KeyboardTriggerSource,
@@ -1438,6 +1439,7 @@ def test_cli_run_manus_pedal_gello_relative_and_start_clutched_flags(
         "/dev/input/by-path/pedal-2",
     )
     assert triggers1[0]._keycode_map == COLLEAGUE_PEDAL_KEYCODE_MAP
+    assert triggers1[1]._key_map == COLLEAGUE_KEYBOARD_KEY_MAP
 
     # 2. GELLO YAML + --start-clutched propagates default_gripped=False and per-side overrides
     gello_yaml = tmp_path / "gello_car.yaml"
@@ -1510,6 +1512,7 @@ def test_cli_run_manus_pedal_gello_relative_and_start_clutched_flags(
     )
     assert len(run2["kwargs"]["triggers"]) == 1
     assert isinstance(run2["kwargs"]["triggers"][0], KeyboardTriggerSource)
+    assert run2["kwargs"]["triggers"][0]._key_map == COLLEAGUE_KEYBOARD_KEY_MAP
 
     # 3. Backwards compatibility: omitting --trigger yields empty tuple
     rc3 = cli_main(

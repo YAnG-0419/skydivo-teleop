@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
+import logging
 from pathlib import Path
 import time
 from typing import Any
@@ -29,6 +30,8 @@ from stator_teleop.mapping import (
     resolve_hand_retargeter,
 )
 from stator_teleop.sink import ControlSink, JsonlInputSidecar
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -225,6 +228,14 @@ class TeleopSession:
             trigger.start()
 
         self.phase = "running"
+        logger.info(
+            "TeleopSession running (profile=%s lease_epoch=%d arms=%s hands_clutched=%s triggers=%s)",
+            self.profile.name,
+            self.stats.lease_epoch,
+            self.arm_states,
+            self._hands_clutched,
+            [t.name for t in self._triggers],
+        )
 
         if self.config.recording.enabled:
             self.start_episode(run_id=self.config.recording.run_id)
@@ -411,8 +422,22 @@ class TeleopSession:
             self._reset_hand_retargeters()
             self.sink.stop("controlled_stop", groups=self._active_groups() or None)
             self.phase = "stopped"
+            logger.info(
+                "Trigger %s (source=%s): stopping session",
+                kind,
+                event.source,
+            )
             return False
 
+        logger.info(
+            "Trigger %s (source=%s side=%s) -> arms=%s hands_clutched=%s recording=%s",
+            kind,
+            event.source,
+            event.side,
+            self.arm_states,
+            self._hands_clutched,
+            self.recording_active,
+        )
         return True
 
     def _reset_hand_retargeters(self, sides: Sequence[ArmSide] | None = None) -> None:
@@ -608,7 +633,19 @@ class TeleopSession:
                     if target_pose is not None:
                         arm_targets[arm_prof.group] = target_pose
 
+                if prev_state != "engaged" and mapper.state == "engaged":
+                    logger.info(
+                        "Arm %s (%s) engaged",
+                        side,
+                        arm_prof.group,
+                    )
                 if prev_state in ("aligning", "engaged") and mapper.state == "paused":
+                    logger.warning(
+                        "Arm %s (%s) paused (sample_present=%s)",
+                        side,
+                        arm_prof.group,
+                        sample is not None,
+                    )
                     paused_groups.append(arm_prof.group)
                     paused_sides.append(side)
 

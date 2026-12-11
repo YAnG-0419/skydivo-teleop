@@ -4,8 +4,10 @@ import argparse
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict
 import json
+import logging
 import math
 from pathlib import Path
+import sys
 from typing import Any, Literal
 
 import yaml
@@ -21,6 +23,7 @@ from stator_teleop.core import (
     get_profile,
 )
 from stator_teleop.inputs import (
+    COLLEAGUE_KEYBOARD_KEY_MAP,
     COLLEAGUE_PEDAL_KEYCODE_MAP,
     DEFAULT_PEDAL_KEYCODE_MAP,
     DynamixelBus,
@@ -112,6 +115,7 @@ def _build_triggers(
     *,
     pedal_devices: Sequence[str] | None = None,
     pedal_keymap: Literal["default", "colleague"] = "default",
+    use_colleague_keyboard: bool = False,
 ) -> tuple[TriggerSource, ...]:
     if kinds is None:
         return ()
@@ -131,6 +135,10 @@ def _build_triggers(
             kwargs["keycode_map"] = keymap
             if pedal_devices:
                 kwargs["device_paths"] = tuple(pedal_devices)
+        elif kind == "keyboard" and (
+            pedal_keymap == "colleague" or use_colleague_keyboard
+        ):
+            kwargs["key_map"] = COLLEAGUE_KEYBOARD_KEY_MAP
         try:
             src = create_trigger_source(kind, **kwargs)
         except KeyError as exc:
@@ -138,6 +146,19 @@ def _build_triggers(
         if src is not None:
             sources.append(src)
     return tuple(sources)
+
+
+def _configure_run_logging() -> None:
+    pkg_logger = logging.getLogger("stator_teleop")
+    if not pkg_logger.handlers and not logging.getLogger().handlers:
+        handler = logging.StreamHandler(sys.stderr)
+        handler.setFormatter(
+            logging.Formatter("[%(asctime)s] [%(levelname)s] %(name)s: %(message)s")
+        )
+        pkg_logger.addHandler(handler)
+        pkg_logger.propagate = False
+    if pkg_logger.level == logging.NOTSET:
+        pkg_logger.setLevel(logging.INFO)
 
 
 def _cmd_list_devices(_args: argparse.Namespace) -> int:
@@ -256,10 +277,14 @@ def _cmd_run(args: argparse.Namespace) -> int:
         manus_calibration_dir=getattr(args, "manus_calibration_dir", None),
         manus_zmq_endpoint=getattr(args, "manus_zmq_endpoint", None),
     )
+    pedal_keymap: Literal["default", "colleague"] = getattr(
+        args, "pedal_keymap", "default"
+    )
     triggers = _build_triggers(
         args.trigger,
         pedal_devices=getattr(args, "pedal_device", None),
-        pedal_keymap=getattr(args, "pedal_keymap", "default"),
+        pedal_keymap=pedal_keymap,
+        use_colleague_keyboard=start_clutched,
     )
 
     base_joint_cfg = JointArmMappingConfig(
@@ -313,6 +338,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
         ),
     )
 
+    _configure_run_logging()
     sink = StatorControlSink(
         target=config.target,
         client_id=config.client_id,
@@ -326,6 +352,28 @@ def _cmd_run(args: argparse.Namespace) -> int:
         hand_input=hand_input,
         triggers=triggers,
     )
+    trigger_names = [t.name for t in triggers]
+    if trigger_names:
+        hints: list[str] = []
+        if "usb_pedal" in trigger_names:
+            if pedal_keymap == "colleague":
+                hints.append("Pedals: A=left_arm C/Q=right_arm Space=hands L=record")
+            else:
+                hints.append("Pedals: A/Space=clutch B=start C=success D=discard")
+        if "keyboard" in trigger_names:
+            if pedal_keymap == "colleague" or start_clutched:
+                hints.append(
+                    "Keys: 1=left_arm 2=right_arm c=both_arms h=hands r=record q=quit"
+                )
+            else:
+                hints.append("Keys: c=clutch s=start e=success d=discard q=quit")
+        logging.getLogger("stator_teleop.cli").info(
+            "Starting teleop (profile=%s target=%s start_clutched=%s) | %s",
+            profile.name,
+            config.target,
+            start_clutched,
+            " | ".join(hints),
+        )
     stats = session.run(duration_s=args.duration_s, max_ticks=args.max_ticks)
     print(json.dumps(asdict(stats), indent=2))
     return 0

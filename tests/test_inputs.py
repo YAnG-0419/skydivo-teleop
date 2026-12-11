@@ -644,6 +644,7 @@ class TestUsbPedalTriggerSource:
     def test_multi_device_colleague_pedal_map_press_only_and_select(self) -> None:
         assert COLLEAGUE_PEDAL_KEYCODE_MAP == {
             30: ("left_clutch_toggle", None),
+            46: ("right_clutch_toggle", None),
             16: ("right_clutch_toggle", None),
             57: ("hand_clutch_toggle", None),
             38: ("record_toggle", None),
@@ -660,7 +661,13 @@ class TestUsbPedalTriggerSource:
                     _FakeInputEvent(type=1, code=30, value=1),  # KEY_A press
                     _FakeInputEvent(type=1, code=30, value=2),  # repeat ignored
                     _FakeInputEvent(type=1, code=30, value=0),  # release ignored
-                    _FakeInputEvent(type=1, code=16, value=1),  # KEY_Q press
+                    _FakeInputEvent(
+                        type=1, code=46, value=1
+                    ),  # KEY_C press (car right pedal)
+                    _FakeInputEvent(type=1, code=46, value=0),  # release ignored
+                    _FakeInputEvent(
+                        type=1, code=16, value=1
+                    ),  # KEY_Q press (alt right pedal)
                     _FakeInputEvent(type=1, code=16, value=0),  # release ignored
                 ],
                 BlockingIOError(errno.EAGAIN, "empty"),
@@ -703,6 +710,7 @@ class TestUsbPedalTriggerSource:
         assert [e.kind for e in ev1] == [
             "left_clutch_toggle",
             "right_clutch_toggle",
+            "right_clutch_toggle",
             "hand_clutch_toggle",
             "record_toggle",
         ]
@@ -713,6 +721,78 @@ class TestUsbPedalTriggerSource:
         assert dev_a.closed is True
         assert dev_b.closed is True
         assert src.poll(5.2) == []
+
+    def test_grab_and_ungrab_lifecycle_prevents_keyboard_leak(self) -> None:
+        class _GrabbableEvdevDevice(_FakeEvdevDevice):
+            def __init__(self, *, fail_grab: bool = False) -> None:
+                super().__init__([])
+                self.fail_grab = fail_grab
+                self.grab_calls = 0
+                self.ungrab_calls = 0
+
+            def grab(self) -> None:
+                self.grab_calls += 1
+                if self.fail_grab:
+                    raise OSError(errno.EBUSY, "busy")
+
+            def ungrab(self) -> None:
+                self.ungrab_calls += 1
+
+        d1 = _GrabbableEvdevDevice()
+        d2 = _GrabbableEvdevDevice()
+        devs = {"p1": d1, "p2": d2}
+        src = UsbPedalTriggerSource(
+            device_paths=("p1", "p2"),
+            device_factory=lambda p: devs[p],
+        )
+        src.start()
+        assert d1.grab_calls == 1 and d2.grab_calls == 1
+        assert d1.ungrab_calls == 0 and d2.ungrab_calls == 0
+        src.close()
+        assert d1.ungrab_calls == 1 and d2.ungrab_calls == 1
+        assert d1.closed and d2.closed
+
+        # grab=False skips EVIOCGRAB
+        d_nograb = _GrabbableEvdevDevice()
+        src_nograb = UsbPedalTriggerSource(
+            device_path="p",
+            device_factory=lambda _p: d_nograb,
+            grab=False,
+        )
+        src_nograb.start()
+        assert d_nograb.grab_calls == 0
+        src_nograb.close()
+        assert d_nograb.ungrab_calls == 0
+
+        # OSError during grab warns and continues without failing start()
+        d_busy = _GrabbableEvdevDevice(fail_grab=True)
+        src_busy = UsbPedalTriggerSource(
+            device_path="busy",
+            device_factory=lambda _p: d_busy,
+        )
+        src_busy.start()
+        assert d_busy.grab_calls == 1
+        src_busy.close()
+        assert d_busy.ungrab_calls == 0
+        assert d_busy.closed
+
+        # Partial start failure ungrabs already-grabbed first device before closing
+        d_first = _GrabbableEvdevDevice()
+
+        def partial_fail(path: str) -> _GrabbableEvdevDevice:
+            if path == "ok":
+                return d_first
+            raise OSError("open failed")
+
+        src_partial = UsbPedalTriggerSource(
+            device_paths=("ok", "boom"),
+            device_factory=partial_fail,
+        )
+        with pytest.raises(OSError, match="open failed"):
+            src_partial.start()
+        assert d_first.grab_calls == 1
+        assert d_first.ungrab_calls == 1
+        assert d_first.closed
 
     def test_multi_device_fd_select_and_validation_errors(self) -> None:
         r1, w1 = os.pipe()
