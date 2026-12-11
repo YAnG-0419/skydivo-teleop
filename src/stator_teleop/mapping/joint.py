@@ -42,6 +42,29 @@ class JointArmMapper:
         ):
             raise ValueError("max_target_velocity_rad_s must be finite and >= 0")
 
+        self._max_target_velocities: np.ndarray | None = None
+        if config.max_target_velocities_rad_s is not None:
+            if len(config.max_target_velocities_rad_s) != dof:
+                raise ValueError(
+                    f"max_target_velocities_rad_s length "
+                    f"{len(config.max_target_velocities_rad_s)} must match dof {dof}"
+                )
+            vel_vals = [float(v) for v in config.max_target_velocities_rad_s]
+            if not all(math.isfinite(v) and v >= 0.0 for v in vel_vals):
+                raise ValueError(
+                    "max_target_velocities_rad_s entries must be finite and >= 0"
+                )
+            self._max_target_velocities = np.asarray(vel_vals, dtype=np.float64)
+        elif config.max_target_velocity_rad_s > 0.0:
+            self._max_target_velocities = np.full(
+                dof, float(config.max_target_velocity_rad_s), dtype=np.float64
+            )
+        self._vel_clamp_active: np.ndarray | None = None
+        if self._max_target_velocities is not None:
+            active_mask = self._max_target_velocities > 0.0
+            if bool(np.any(active_mask)):
+                self._vel_clamp_active = active_mask
+
         self._joint_sensitivity: np.ndarray | None = None
         if config.joint_sensitivity is not None:
             if len(config.joint_sensitivity) != dof:
@@ -201,8 +224,11 @@ class JointArmMapper:
         return np.clip(q, eff_lo, eff_hi)
 
     def _apply_velocity_slew(self, target_q: np.ndarray, now_s: float) -> np.ndarray:
-        max_vel = self.config.max_target_velocity_rad_s
-        if max_vel <= 0.0 or self._last_target_q is None:
+        if (
+            self._max_target_velocities is None
+            or self._vel_clamp_active is None
+            or self._last_target_q is None
+        ):
             out = target_q.copy()
             self._slew_clamped = False
         else:
@@ -211,10 +237,14 @@ class JointArmMapper:
                 if self._last_vel_now_s is not None
                 else 0.0
             )
-            max_step = max_vel * dt
+            max_step = self._max_target_velocities * dt
             diff = target_q - self._last_target_q
-            clipped = np.clip(diff, -max_step, max_step)
-            self._slew_clamped = bool(np.any(np.abs(diff) > max_step + 1e-12))
+            clipped = np.where(
+                self._vel_clamp_active, np.clip(diff, -max_step, max_step), diff
+            )
+            self._slew_clamped = bool(
+                np.any(self._vel_clamp_active & (np.abs(diff) > max_step + 1e-12))
+            )
             out = self._last_target_q + clipped
         self._last_target_q = out.copy()
         self._last_vel_now_s = float(now_s)

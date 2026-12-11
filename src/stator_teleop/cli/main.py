@@ -272,6 +272,51 @@ def _resolve_joint_one_euro(
     return OneEuroConfig(min_cutoff=val, beta=0.3, d_cutoff=1.0)
 
 
+def _parse_max_target_velocity(
+    raw: str | float | int | None,
+) -> tuple[float, tuple[float, ...] | None]:
+    """Parse --max-target-velocity as scalar float or comma-separated per-joint vector."""
+    if raw is None:
+        return 0.0, None
+    if isinstance(raw, bool):
+        raise ValueError(f"--max-target-velocity must be a float or CSV, got {raw!r}")
+    if isinstance(raw, int | float):
+        val = float(raw)
+        if not math.isfinite(val) or val < 0.0:
+            raise ValueError("--max-target-velocity must be finite and >= 0.0")
+        return val, None
+    text = str(raw).strip()
+    if not text:
+        raise ValueError("--max-target-velocity must be non-empty")
+    if "," in text:
+        parts = [p.strip() for p in text.split(",")]
+        values: list[float] = []
+        for idx, token in enumerate(parts):
+            if not token:
+                raise ValueError(f"--max-target-velocity[{idx}] must be a float")
+            try:
+                val = float(token)
+            except ValueError as exc:
+                raise ValueError(
+                    f"--max-target-velocity[{idx}] must be a float, got {token!r}"
+                ) from exc
+            if not math.isfinite(val) or val < 0.0:
+                raise ValueError(
+                    f"--max-target-velocity[{idx}] must be finite and >= 0.0, got {token!r}"
+                )
+            values.append(val)
+        return 0.0, tuple(values)
+    try:
+        val = float(text)
+    except ValueError as exc:
+        raise ValueError(
+            f"--max-target-velocity must be a float or comma-separated floats, got {raw!r}"
+        ) from exc
+    if not math.isfinite(val) or val < 0.0:
+        raise ValueError("--max-target-velocity must be finite and >= 0.0")
+    return val, None
+
+
 def _cmd_run(args: argparse.Namespace) -> int:
     profile = get_profile(args.profile)
     retargeter_overrides: dict[ArmSide, str] = {}
@@ -313,12 +358,15 @@ def _cmd_run(args: argparse.Namespace) -> int:
     base_one_euro = _resolve_joint_one_euro(
         cli_joint_cutoff, arm_input_kind=args.arm_input
     )
+    cli_max_vel_raw = getattr(args, "max_target_velocity", None)
+    cli_max_vel_scalar, cli_max_vel_vec = _parse_max_target_velocity(cli_max_vel_raw)
     base_joint_cfg = JointArmMappingConfig(
         start_align_tol_rad=args.align_tol_rad,
         slew_rate_rad_s=args.slew_rate_rad_s,
         one_euro=base_one_euro,
         mode=getattr(args, "joint_mode", "absolute"),
-        max_target_velocity_rad_s=getattr(args, "max_target_velocity", 0.0),
+        max_target_velocity_rad_s=cli_max_vel_scalar,
+        max_target_velocities_rad_s=cli_max_vel_vec,
     )
     joint_overrides: dict[ArmSide, JointArmMappingConfig] = {}
     if isinstance(arm_input, GelloArmInput):
@@ -334,10 +382,16 @@ def _cmd_run(args: argparse.Namespace) -> int:
                         d_cutoff=1.0,
                     )
                 )
+            side_max_vel_scalar = base_joint_cfg.max_target_velocity_rad_s
+            side_max_vel_vec = base_joint_cfg.max_target_velocities_rad_s
+            if cli_max_vel_raw is None and gello_cfg.max_target_velocity is not None:
+                side_max_vel_scalar = 0.0
+                side_max_vel_vec = gello_cfg.max_target_velocity
             if (
                 gello_cfg.joint_sensitivity is not None
                 or gello_cfg.max_relative_delta is not None
                 or gello_cfg.filter_min_cutoff is not None
+                or gello_cfg.max_target_velocity is not None
             ):
                 joint_overrides[side] = JointArmMappingConfig(
                     start_align_tol_rad=base_joint_cfg.start_align_tol_rad,
@@ -347,7 +401,8 @@ def _cmd_run(args: argparse.Namespace) -> int:
                     mode=base_joint_cfg.mode,
                     joint_sensitivity=gello_cfg.joint_sensitivity,
                     max_relative_delta_rad=gello_cfg.max_relative_delta,
-                    max_target_velocity_rad_s=base_joint_cfg.max_target_velocity_rad_s,
+                    max_target_velocity_rad_s=side_max_vel_scalar,
+                    max_target_velocities_rad_s=side_max_vel_vec,
                 )
 
     config = SessionConfig(
@@ -933,9 +988,13 @@ def build_parser() -> argparse.ArgumentParser:
     )
     run_parser.add_argument(
         "--max-target-velocity",
-        type=float,
-        default=0.0,
-        help="Optional per-joint target velocity slew clamp in rad/s when engaged (default: 0.0 = disabled).",
+        default=None,
+        help=(
+            "Optional target velocity slew clamp in rad/s when engaged: either a scalar "
+            "float (e.g. '0.7') or a comma-separated per-joint vector "
+            "(e.g. '0.8,0.8,1.0,1.0,2.0,2.0,3.0'). Overrides GELLO YAML "
+            "max_target_velocity when specified (default: YAML value or 0.0/disabled)."
+        ),
     )
     run_parser.add_argument(
         "--start-clutched",

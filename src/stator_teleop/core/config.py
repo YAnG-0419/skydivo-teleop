@@ -36,6 +36,7 @@ class JointArmMappingConfig:
     joint_sensitivity: tuple[float, ...] | None = None
     max_relative_delta_rad: tuple[float, ...] | None = None
     max_target_velocity_rad_s: float = 0.0
+    max_target_velocities_rad_s: tuple[float, ...] | None = None
 
 
 @dataclass(frozen=True, slots=True)

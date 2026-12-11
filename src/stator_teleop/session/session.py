@@ -140,6 +140,7 @@ class TeleopSession:
         self._arm_mappers: dict[ArmSide, IncrementalArmMapper | JointArmMapper] = {}
         side_sens = getattr(arm_input, "side_joint_sensitivity", None)
         side_max_delta = getattr(arm_input, "side_max_relative_delta", None)
+        side_max_vel = getattr(arm_input, "side_max_target_velocity", None)
         side_filter_cutoff = getattr(arm_input, "side_filter_min_cutoff", None)
         for side, arm_prof in profile.arms.items():
             if arm_prof.control_space == "joint":
@@ -170,6 +171,18 @@ class TeleopSession:
                             else None
                         )
                     )
+                    max_vels = (
+                        side_joint_cfg.max_target_velocities_rad_s
+                        if side_joint_cfg.max_target_velocities_rad_s is not None
+                        else (
+                            side_max_vel.get(side)
+                            if (
+                                side_joint_cfg.max_target_velocity_rad_s <= 0.0
+                                and isinstance(side_max_vel, Mapping)
+                            )
+                            else None
+                        )
+                    )
                     one_euro = side_joint_cfg.one_euro
                     if (
                         isinstance(side_filter_cutoff, Mapping)
@@ -186,6 +199,7 @@ class TeleopSession:
                     if (
                         sens is not side_joint_cfg.joint_sensitivity
                         or max_delta is not side_joint_cfg.max_relative_delta_rad
+                        or max_vels is not side_joint_cfg.max_target_velocities_rad_s
                         or one_euro != side_joint_cfg.one_euro
                     ):
                         side_joint_cfg = replace(
@@ -193,6 +207,7 @@ class TeleopSession:
                             one_euro=one_euro,
                             joint_sensitivity=sens,
                             max_relative_delta_rad=max_delta,
+                            max_target_velocities_rad_s=max_vels,
                         )
                 self._arm_mappers[side] = JointArmMapper(
                     side_joint_cfg,

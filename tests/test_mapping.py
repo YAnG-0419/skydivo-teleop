@@ -608,6 +608,73 @@ class TestJointArmMapperRelativeMode:
         out2 = mapper.step(s2, None, now_s=2.2)
         assert out2 == pytest.approx((0.2, -0.2), abs=1e-12)
 
+    def test_per_joint_max_target_velocities_elementwise_clamping(self) -> None:
+        # 7-DOF Franka-like profile: J1-J4 conservative, wrist J5-J7 fast
+        cfg = JointArmMappingConfig(
+            mode="relative",
+            one_euro=None,
+            max_target_velocity_rad_s=0.1,  # ignored when vector is set
+            max_target_velocities_rad_s=(0.8, 0.8, 1.0, 1.0, 2.0, 2.0, 3.0),
+        )
+        mapper = JointArmMapper(cfg, dof=7)
+        mapper.begin_align()
+
+        zeros = (0.0,) * 7
+        assert mapper.step(
+            ArmJointSample("left", zeros, True, 1.0), zeros, now_s=1.0
+        ) == pytest.approx(zeros, abs=1e-12)
+
+        # Over dt=0.1s: J1 asks for 0.28 rad (2.8 rad/s -> clamped to 0.08 rad),
+        # while J7 asks for 0.28 rad (2.8 rad/s <= 3.0 rad/s -> tracks freely at 0.28 rad).
+        # J2 asks for -0.15 rad (-> clamped to -0.08), J5 asks for 0.19 rad (-> free).
+        target_step = (0.28, -0.15, 0.05, -0.20, 0.19, -0.25, 0.28)
+        out = mapper.step(
+            ArmJointSample("left", target_step, True, 1.1), None, now_s=1.1
+        )
+        assert out == pytest.approx(
+            (0.08, -0.08, 0.05, -0.10, 0.19, -0.20, 0.28), abs=1e-12
+        )
+        assert mapper.slew_clamped is True
+
+        # Entry == 0.0 leaves that joint completely unclamped without setting slew_clamped.
+        mixed_cfg = JointArmMappingConfig(
+            mode="absolute",
+            start_align_tol_rad=0.25,
+            one_euro=None,
+            max_target_velocities_rad_s=(0.8, 0.0),
+        )
+        mixed_mapper = JointArmMapper(mixed_cfg, dof=2)
+        mixed_mapper.begin_align()
+        assert mixed_mapper.step(
+            ArmJointSample("left", (0.0, 0.0), True, 2.0), (0.0, 0.0), now_s=2.0
+        ) == pytest.approx((0.0, 0.0), abs=1e-12)
+        # J1 within 0.8*0.1=0.08 limit, J2 jumps 2.5 rad (unclamped because limit==0.0)
+        out_mixed = mixed_mapper.step(
+            ArmJointSample("left", (0.05, 2.5), True, 2.1), None, now_s=2.1
+        )
+        assert out_mixed == pytest.approx((0.05, 2.5), abs=1e-12)
+        assert mixed_mapper.slew_clamped is False
+
+        # All-zero vector disables velocity clamping completely (overrides scalar).
+        zero_vec_mapper = JointArmMapper(
+            JointArmMappingConfig(
+                mode="relative",
+                one_euro=None,
+                max_target_velocity_rad_s=0.1,
+                max_target_velocities_rad_s=(0.0, 0.0),
+            ),
+            dof=2,
+        )
+        zero_vec_mapper.begin_align()
+        zero_vec_mapper.step(
+            ArmJointSample("left", (0.0, 0.0), True, 3.0), (0.0, 0.0), now_s=3.0
+        )
+        out_zero_vec = zero_vec_mapper.step(
+            ArmJointSample("left", (1.5, -1.5), True, 3.1), None, now_s=3.1
+        )
+        assert out_zero_vec == pytest.approx((1.5, -1.5), abs=1e-12)
+        assert zero_vec_mapper.slew_clamped is False
+
     def test_relative_clutch_release_reanchors_without_jump(self) -> None:
         cfg = JointArmMappingConfig(
             mode="relative",
@@ -688,6 +755,28 @@ class TestJointArmMapperRelativeMode:
         with pytest.raises(ValueError, match="max_target_velocity_rad_s"):
             JointArmMapper(
                 JointArmMappingConfig(mode="relative", max_target_velocity_rad_s=-0.5),
+                dof=3,
+            )
+        with pytest.raises(ValueError, match="max_target_velocities_rad_s"):
+            JointArmMapper(
+                JointArmMappingConfig(
+                    mode="relative", max_target_velocities_rad_s=(0.8, 1.0)
+                ),
+                dof=3,
+            )
+        with pytest.raises(ValueError, match="max_target_velocities_rad_s"):
+            JointArmMapper(
+                JointArmMappingConfig(
+                    mode="relative", max_target_velocities_rad_s=(0.8, -0.1, 1.0)
+                ),
+                dof=3,
+            )
+        with pytest.raises(ValueError, match="max_target_velocities_rad_s"):
+            JointArmMapper(
+                JointArmMappingConfig(
+                    mode="relative",
+                    max_target_velocities_rad_s=(0.8, float("nan"), 1.0),
+                ),
                 dof=3,
             )
         with pytest.raises(ValueError, match="min_cutoff"):

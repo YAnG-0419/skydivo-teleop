@@ -92,6 +92,7 @@ _ALLOWED_ARM_YAML_KEYS: frozenset[str] = frozenset(
         "joint_names",
         "joint_sensitivity",
         "max_relative_delta",
+        "max_target_velocity",
         "default_gripped",
         "mapping_mode",
         "stale_timeout_s",
@@ -230,6 +231,7 @@ class GelloArmConfig:
     direction_correction: tuple[float, ...] | None = None
     joint_sensitivity: tuple[float, ...] | None = None
     max_relative_delta: tuple[float, ...] | None = None
+    max_target_velocity: tuple[float, ...] | None = None
     default_gripped: bool | None = None
     mapping_mode: JointMappingMode | None = None
     poll_interval_s: float = DEFAULT_POLL_INTERVAL_S
@@ -370,6 +372,12 @@ class GelloArmConfig:
                 self.max_relative_delta, dof, "max_relative_delta"
             )
 
+        validated_max_vel: tuple[float, ...] | None = None
+        if self.max_target_velocity is not None:
+            validated_max_vel = _validate_non_negative_vector(
+                self.max_target_velocity, dof, "max_target_velocity"
+            )
+
         if self.default_gripped is not None and not isinstance(
             self.default_gripped, bool
         ):
@@ -410,6 +418,7 @@ class GelloArmConfig:
         object.__setattr__(self, "direction_correction", validated_dir_corr)
         object.__setattr__(self, "joint_sensitivity", validated_sensitivity)
         object.__setattr__(self, "max_relative_delta", validated_max_delta)
+        object.__setattr__(self, "max_target_velocity", validated_max_vel)
         object.__setattr__(self, "poll_interval_s", poll_interval)
         object.__setattr__(self, "filter_min_cutoff", filter_cutoff)
 
@@ -428,6 +437,7 @@ def ur6_gello_config(
     max_joint_jump_rad: float | None = DEFAULT_MAX_JOINT_JUMP_RAD,
     poll_interval_s: float = DEFAULT_POLL_INTERVAL_S,
     filter_min_cutoff: float | None = None,
+    max_target_velocity: Sequence[float] | None = None,
 ) -> GelloArmConfig:
     """Create a 6-DOF UR GELLO leader arm configuration."""
     _validate_side(side)
@@ -453,6 +463,9 @@ def ur6_gello_config(
         start_joints=start_q,
         poll_interval_s=poll_interval_s,
         filter_min_cutoff=filter_min_cutoff,
+        max_target_velocity=(
+            None if max_target_velocity is None else tuple(max_target_velocity)
+        ),
     )
 
 
@@ -470,6 +483,7 @@ def franka7_gello_config(
     max_joint_jump_rad: float | None = DEFAULT_MAX_JOINT_JUMP_RAD,
     poll_interval_s: float = DEFAULT_POLL_INTERVAL_S,
     filter_min_cutoff: float | None = None,
+    max_target_velocity: Sequence[float] | None = None,
 ) -> GelloArmConfig:
     """Create a 7-DOF Franka FR3 GELLO leader arm configuration."""
     _validate_side(side)
@@ -495,6 +509,9 @@ def franka7_gello_config(
         start_joints=start_q,
         poll_interval_s=poll_interval_s,
         filter_min_cutoff=filter_min_cutoff,
+        max_target_velocity=(
+            None if max_target_velocity is None else tuple(max_target_velocity)
+        ),
     )
 
 
@@ -614,6 +631,8 @@ def save_gello_yaml(path: Path | str, arms: Sequence[GelloArmConfig]) -> Path:
             entry["joint_sensitivity"] = [float(s) for s in cfg.joint_sensitivity]
         if cfg.max_relative_delta is not None:
             entry["max_relative_delta"] = [float(d) for d in cfg.max_relative_delta]
+        if cfg.max_target_velocity is not None:
+            entry["max_target_velocity"] = [float(v) for v in cfg.max_target_velocity]
         if cfg.default_gripped is not None:
             entry["default_gripped"] = bool(cfg.default_gripped)
         if cfg.mapping_mode is not None:
@@ -729,6 +748,23 @@ def load_gello_yaml(path: Path | str) -> tuple[GelloArmConfig, ...]:
                 )
             )
         )
+        max_target_velocity: tuple[Any, ...] | None = None
+        raw_max_vel = entry.get("max_target_velocity")
+        if raw_max_vel is not None:
+            if isinstance(raw_max_vel, bool):
+                raise ValueError(
+                    f"{label}.max_target_velocity must be a number or list of numbers, "
+                    f"got {raw_max_vel!r}"
+                )
+            if isinstance(raw_max_vel, int | float):
+                scalar_vel = _validate_real_float(
+                    raw_max_vel, f"{label}.max_target_velocity"
+                )
+                max_target_velocity = (scalar_vel,) * len(joint_ids)
+            else:
+                max_target_velocity = tuple(
+                    _require_sequence(raw_max_vel, f"{label}.max_target_velocity")
+                )
         default_gripped = entry.get("default_gripped")
 
         gripper_cfg: GelloGripperConfig | None = None
@@ -770,6 +806,7 @@ def load_gello_yaml(path: Path | str) -> tuple[GelloArmConfig, ...]:
             direction_correction=direction_correction,
             joint_sensitivity=joint_sensitivity,
             max_relative_delta=max_relative_delta,
+            max_target_velocity=max_target_velocity,
             default_gripped=default_gripped,
             mapping_mode=mapping_mode,
             poll_interval_s=entry.get("poll_interval_s", DEFAULT_POLL_INTERVAL_S),
@@ -1169,6 +1206,17 @@ class GelloArmInput:
                 cfg.side: cfg.max_relative_delta
                 for cfg in self._arms
                 if cfg.max_relative_delta is not None
+            }
+        )
+
+    @property
+    def side_max_target_velocity(self) -> Mapping[ArmSide, tuple[float, ...]]:
+        """Configured per-side max target velocity vectors in rad/s (when present in YAML/config)."""
+        return MappingProxyType(
+            {
+                cfg.side: cfg.max_target_velocity
+                for cfg in self._arms
+                if cfg.max_target_velocity is not None
             }
         )
 

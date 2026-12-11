@@ -1585,6 +1585,109 @@ class TestGelloRelativeMetadataAndDirectionCorrection:
                 joint_offsets_rad=(0.0, 0.0),
                 mapping_mode="invalid",  # type: ignore[arg-type]
             )
+        with pytest.raises(ValueError, match="max_target_velocity"):
+            GelloArmConfig(
+                side="left",
+                joint_ids=(1, 2),
+                joint_names=("j1", "j2"),
+                joint_signs=(1.0, 1.0),
+                joint_offsets_rad=(0.0, 0.0),
+                max_target_velocity=(0.8,),
+            )
+        with pytest.raises(ValueError, match="max_target_velocity"):
+            GelloArmConfig(
+                side="left",
+                joint_ids=(1, 2),
+                joint_names=("j1", "j2"),
+                joint_signs=(1.0, 1.0),
+                joint_offsets_rad=(0.0, 0.0),
+                max_target_velocity=(0.8, -0.1),
+            )
+
+    def test_max_target_velocity_yaml_scalar_vector_and_roundtrip(
+        self, tmp_path: Path
+    ) -> None:
+        yaml_path = tmp_path / "gello_vel.yaml"
+        yaml_path.write_text(
+            "\n".join(
+                [
+                    "arms:",
+                    "  - side: left",
+                    "    port: /dev/ttyUSB0",
+                    "    joint_ids: [1, 2, 3, 4, 5, 6, 7]",
+                    "    joint_signs: [1, -1, 1, -1, 1, 1, 1]",
+                    "    mapping_mode: relative",
+                    "    max_target_velocity: [0.8, 0.8, 1.0, 1.0, 2.0, 2.0, 3.0]",
+                    "  - side: right",
+                    "    port: /dev/ttyUSB1",
+                    "    joint_ids: [1, 2, 3, 4, 5, 6, 7]",
+                    "    joint_signs: [1, -1, 1, -1, 1, 1, 1]",
+                    "    mapping_mode: relative",
+                    "    max_target_velocity: 1.25",
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+
+        arms = load_gello_yaml(yaml_path)
+        assert len(arms) == 2
+        assert arms[0].max_target_velocity == (0.8, 0.8, 1.0, 1.0, 2.0, 2.0, 3.0)
+        assert arms[1].max_target_velocity == (1.25,) * 7
+
+        roundtrip_path = tmp_path / "gello_vel_roundtrip.yaml"
+        save_gello_yaml(roundtrip_path, arms)
+        reloaded = load_gello_yaml(roundtrip_path)
+        assert reloaded == arms
+
+        adapter = GelloArmInput.from_yaml(
+            yaml_path,
+            bus_factory=lambda _c: _StepMockBus(),
+            poll_interval_s=0.001,
+        )
+        assert adapter.side_max_target_velocity == {
+            "left": (0.8, 0.8, 1.0, 1.0, 2.0, 2.0, 3.0),
+            "right": (1.25,) * 7,
+        }
+
+        # Reject bool and wrong-length max_target_velocity in YAML
+        bad_bool = tmp_path / "bad_bool.yaml"
+        bad_bool.write_text(
+            "\n".join(
+                [
+                    "arms:",
+                    "  - side: left",
+                    "    port: /dev/ttyUSB0",
+                    "    joint_ids: [1, 2]",
+                    "    joint_signs: [1, 1]",
+                    "    mapping_mode: relative",
+                    "    max_target_velocity: true",
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        with pytest.raises(ValueError, match="max_target_velocity"):
+            load_gello_yaml(bad_bool)
+
+        bad_len = tmp_path / "bad_len.yaml"
+        bad_len.write_text(
+            "\n".join(
+                [
+                    "arms:",
+                    "  - side: left",
+                    "    port: /dev/ttyUSB0",
+                    "    joint_ids: [1, 2, 3]",
+                    "    joint_signs: [1, 1, 1]",
+                    "    mapping_mode: relative",
+                    "    max_target_velocity: [0.8, 1.0]",
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        with pytest.raises(ValueError, match="max_target_velocity"):
+            load_gello_yaml(bad_len)
 
     def test_car_gello_franka_yaml_loads_and_polls_cleanly(self) -> None:
         car_yaml = REPO_ROOT / "configs" / "gello_franka_car.yaml"

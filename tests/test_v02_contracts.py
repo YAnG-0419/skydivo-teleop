@@ -1530,6 +1530,254 @@ def test_cli_run_manus_pedal_gello_relative_and_start_clutched_flags(
     assert captured_runs[-1]["kwargs"]["triggers"] == ()
 
 
+def test_cli_max_target_velocity_scalar_csv_and_yaml_precedence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from stator_teleop.inputs import GelloArmInput
+    from stator_teleop.session import SessionStats
+
+    captured_configs: list[SessionConfig] = []
+
+    class _DummySink:
+        def __init__(self, **_kwargs: Any) -> None:
+            pass
+
+    class _DummySession:
+        def __init__(
+            self, _profile: Any, config: SessionConfig, _sink: Any, **_kwargs: Any
+        ) -> None:
+            captured_configs.append(config)
+
+        def run(self, **_kwargs: Any) -> Any:
+            return SessionStats(ticks=0)
+
+    monkeypatch.setattr(cli_main_module, "StatorControlSink", _DummySink)
+    monkeypatch.setattr(cli_main_module, "TeleopSession", _DummySession)
+
+    yaml_vec = (0.8, 0.8, 1.0, 1.0, 2.0, 2.0, 3.0)
+    gello_vel_yaml = tmp_path / "gello_vel.yaml"
+    gello_vel_yaml.write_text(
+        "\n".join(
+            [
+                "arms:",
+                "  - side: left",
+                "    port: /dev/ttyUSB0",
+                "    joint_ids: [1, 2, 3, 4, 5, 6, 7]",
+                "    joint_signs: [1, -1, 1, -1, 1, 1, 1]",
+                "    mapping_mode: relative",
+                "    max_target_velocity: [0.8, 0.8, 1.0, 1.0, 2.0, 2.0, 3.0]",
+                "  - side: right",
+                "    port: /dev/ttyUSB1",
+                "    joint_ids: [1, 2, 3, 4, 5, 6, 7]",
+                "    joint_signs: [1, -1, 1, -1, 1, 1, 1]",
+                "    mapping_mode: relative",
+                "    max_target_velocity: 1.5",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    gello_plain_yaml = tmp_path / "gello_plain.yaml"
+    gello_plain_yaml.write_text(
+        "\n".join(
+            [
+                "arms:",
+                "  - side: left",
+                "    port: /dev/ttyUSB0",
+                "    joint_ids: [1, 2, 3, 4, 5, 6, 7]",
+                "    joint_signs: [1, -1, 1, -1, 1, 1, 1]",
+                "    mapping_mode: relative",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    # 1. Neither CLI nor YAML specified -> disabled (0.0, None)
+    assert (
+        cli_main(
+            [
+                "run",
+                "--profile",
+                "franka-wuji",
+                "--arm-input",
+                "gello",
+                "--gello-config",
+                str(gello_plain_yaml),
+                "--max-ticks",
+                "1",
+            ]
+        )
+        == 0
+    )
+    cfg_none = captured_configs[-1]
+    assert cfg_none.joint_arm_mapping.max_target_velocity_rad_s == 0.0
+    assert cfg_none.joint_arm_mapping.max_target_velocities_rad_s is None
+    assert "left" not in cfg_none.joint_arm_mapping_overrides
+
+    # 2. CLI omitted + GELLO YAML present -> YAML per-side vectors take effect
+    assert (
+        cli_main(
+            [
+                "run",
+                "--profile",
+                "franka-wuji",
+                "--arm-input",
+                "gello",
+                "--gello-config",
+                str(gello_vel_yaml),
+                "--max-ticks",
+                "1",
+            ]
+        )
+        == 0
+    )
+    cfg_yaml = captured_configs[-1]
+    assert cfg_yaml.joint_arm_mapping.max_target_velocity_rad_s == 0.0
+    assert cfg_yaml.joint_arm_mapping.max_target_velocities_rad_s is None
+    assert (
+        cfg_yaml.joint_arm_mapping_overrides["left"].max_target_velocities_rad_s
+        == yaml_vec
+    )
+    assert (
+        cfg_yaml.joint_arm_mapping_overrides["right"].max_target_velocities_rad_s
+        == (1.5,) * 7
+    )
+
+    # 3. CLI scalar overrides GELLO YAML
+    assert (
+        cli_main(
+            [
+                "run",
+                "--profile",
+                "franka-wuji",
+                "--arm-input",
+                "gello",
+                "--gello-config",
+                str(gello_vel_yaml),
+                "--max-target-velocity",
+                "0.7",
+                "--max-ticks",
+                "1",
+            ]
+        )
+        == 0
+    )
+    cfg_cli_scalar = captured_configs[-1]
+    assert cfg_cli_scalar.joint_arm_mapping.max_target_velocity_rad_s == pytest.approx(
+        0.7
+    )
+    assert cfg_cli_scalar.joint_arm_mapping.max_target_velocities_rad_s is None
+    assert cfg_cli_scalar.joint_arm_mapping_overrides[
+        "left"
+    ].max_target_velocity_rad_s == pytest.approx(0.7)
+    assert (
+        cfg_cli_scalar.joint_arm_mapping_overrides["left"].max_target_velocities_rad_s
+        is None
+    )
+
+    # 4. CLI 0.0 explicitly disables GELLO YAML velocity limits
+    assert (
+        cli_main(
+            [
+                "run",
+                "--profile",
+                "franka-wuji",
+                "--arm-input",
+                "gello",
+                "--gello-config",
+                str(gello_vel_yaml),
+                "--max-target-velocity",
+                "0.0",
+                "--max-ticks",
+                "1",
+            ]
+        )
+        == 0
+    )
+    cfg_cli_zero = captured_configs[-1]
+    assert (
+        cfg_cli_zero.joint_arm_mapping_overrides["left"].max_target_velocity_rad_s
+        == 0.0
+    )
+    assert (
+        cfg_cli_zero.joint_arm_mapping_overrides["left"].max_target_velocities_rad_s
+        is None
+    )
+
+    # 5. CLI CSV vector overrides GELLO YAML
+    cli_csv = "0.5,0.6,0.9,1.1,2.2,2.4,3.5"
+    expected_csv = (0.5, 0.6, 0.9, 1.1, 2.2, 2.4, 3.5)
+    assert (
+        cli_main(
+            [
+                "run",
+                "--profile",
+                "franka-wuji",
+                "--arm-input",
+                "gello",
+                "--gello-config",
+                str(gello_vel_yaml),
+                "--max-target-velocity",
+                cli_csv,
+                "--max-ticks",
+                "1",
+            ]
+        )
+        == 0
+    )
+    cfg_cli_vec = captured_configs[-1]
+    assert cfg_cli_vec.joint_arm_mapping.max_target_velocity_rad_s == 0.0
+    assert cfg_cli_vec.joint_arm_mapping.max_target_velocities_rad_s == expected_csv
+    assert (
+        cfg_cli_vec.joint_arm_mapping_overrides["left"].max_target_velocities_rad_s
+        == expected_csv
+    )
+    assert (
+        cfg_cli_vec.joint_arm_mapping_overrides["right"].max_target_velocities_rad_s
+        == expected_csv
+    )
+
+    # 6. Invalid CLI values rejected
+    for bad in ("-0.5", "0.8,-0.2", "0.8,,1.0", "abc"):
+        with pytest.raises(ValueError, match="max-target-velocity"):
+            cli_main(
+                [
+                    "run",
+                    "--profile",
+                    "franka-wuji",
+                    "--arm-input",
+                    "none",
+                    "--max-target-velocity",
+                    bad,
+                    "--max-ticks",
+                    "1",
+                ]
+            )
+
+    # 7. Direct TeleopSession fallback uses GelloArmInput.side_max_target_velocity when overrides omitted
+    gello_input = GelloArmInput.from_yaml(gello_vel_yaml)
+    sink = StatorControlSink(
+        target="localhost:50051",
+        client_factory=lambda **_k: _FakeRobotClient(spec=_make_joint_arm_spec()),
+    )
+    direct_session = TeleopSession(
+        get_profile("franka-wuji"),
+        SessionConfig(joint_arm_mapping=JointArmMappingConfig(mode="relative")),
+        sink,
+        arm_input=gello_input,
+    )
+    assert (
+        direct_session._arm_mappers["left"].config.max_target_velocities_rad_s
+        == yaml_vec
+    )
+    assert (
+        direct_session._arm_mappers["right"].config.max_target_velocities_rad_s
+        == (1.5,) * 7
+    )
+
+
 def test_sink_tool_discovery_call_tool_disconnect_and_transport_error_classification() -> (
     None
 ):
