@@ -1528,3 +1528,96 @@ def test_cli_run_manus_pedal_gello_relative_and_start_clutched_flags(
     )
     assert rc3 == 0
     assert captured_runs[-1]["kwargs"]["triggers"] == ()
+
+
+def test_sink_tool_discovery_call_tool_disconnect_and_transport_error_classification() -> (
+    None
+):
+    from types import SimpleNamespace
+
+    from stator.core.errors import (
+        StatorLeaseError,
+        StatorMotionError,
+        StatorTimeoutUnknownError,
+        StatorTransportError,
+    )
+    from stator_teleop.sink import is_transport_error
+
+    # Transport vs robot/controller error classification
+    assert is_transport_error(StatorTransportError("Channel unavailable")) is True
+    assert is_transport_error(ConnectionRefusedError("refused")) is True
+    assert (
+        is_transport_error(
+            StatorMotionError(
+                "Observe timed out",
+                status_code=SimpleNamespace(name="DEADLINE_EXCEEDED"),  # type: ignore[arg-type]
+            )
+        )
+        is True
+    )
+    assert (
+        is_transport_error(
+            StatorMotionError(
+                "Channel down",
+                status_code=SimpleNamespace(name="UNAVAILABLE"),  # type: ignore[arg-type]
+            )
+        )
+        is True
+    )
+    assert is_transport_error(StatorMotionError("Franka reflex")) is False
+    assert (
+        is_transport_error(StatorTimeoutUnknownError("Stop confirmation timed out"))
+        is False
+    )
+    assert is_transport_error(StatorLeaseError("Lease expired")) is False
+
+    # StatorControlSink list_tools, call_tool (SetBool {"data": True} + Trigger {}), disconnect, lease_error
+    arm_tools = (
+        ToolSpec(
+            name="arm.left.recover",
+            description="Recover left arm",
+            input_schema={},
+            output_schema={},
+        ),
+        ToolSpec(
+            name="arm.left.free_drive",
+            description="Toggle left arm free drive",
+            input_schema={},
+            output_schema={},
+        ),
+    )
+
+    clients_created: list[_FakeRobotClient] = []
+
+    def _factory(**_kwargs: Any) -> _FakeRobotClient:
+        cli = _FakeRobotClient(spec=_make_joint_arm_spec(), tools=arm_tools)
+        cli.lease_error = None  # type: ignore[attr-defined]
+        clients_created.append(cli)
+        return cli
+
+    sink = StatorControlSink(target="localhost:50051", client_factory=_factory)
+    assert sink.list_tools() == ()
+    assert sink.lease_error is None
+
+    sink.connect()
+    assert len(clients_created) == 1
+    assert sink.list_tools() == ("arm.left.recover", "arm.left.free_drive")
+
+    rec_res = sink.call_tool("arm.left.recover", {})
+    assert rec_res["tool"] == "arm.left.recover"
+    fd_res = sink.call_tool("arm.left.free_drive", {"data": True})
+    assert fd_res == {"tool": "arm.left.free_drive", "data": True}
+
+    lease_exc = RuntimeError("lease lost")
+    clients_created[0].lease_error = lease_exc  # type: ignore[attr-defined]
+    assert sink.lease_error is lease_exc
+
+    # disconnect() + connect() resets client cleanly
+    sink.disconnect()
+    assert sink.list_tools() == ()
+    assert sink.lease_error is None
+
+    sink.connect()
+    assert len(clients_created) == 2
+    assert sink.list_tools() == ("arm.left.recover", "arm.left.free_drive")
+    sink.close()

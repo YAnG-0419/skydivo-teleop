@@ -1271,3 +1271,453 @@ def test_independent_hand_teleop_while_arms_clutched() -> None:
         "right_hand",
     }
     session.close()
+
+
+class _ResilientFakeSink(FakeControlSink):
+    """FakeControlSink with programmable failures, disconnect tracking, and tool calls."""
+
+    def __init__(
+        self,
+        *,
+        tools: Sequence[str] = (),
+        connect_failures: int = 0,
+        arm_joints: dict[str, tuple[float, ...]] | None = None,
+    ) -> None:
+        super().__init__()
+        self.tools: tuple[str, ...] = tuple(tools)
+        self.connect_failures_remaining = connect_failures
+        self.connect_attempts = 0
+        self.disconnect_calls = 0
+        self.tool_calls: list[tuple[str, dict[str, Any]]] = []
+        self.tool_errors: dict[str, Exception] = {}
+        self.send_error: Exception | None = None
+        self.stop_error: Exception | None = None
+        self.observe_error: Exception | None = None
+        self._lease_error: Exception | None = None
+        self.arm_joints: dict[str, tuple[float, ...]] = dict(arm_joints or {})
+
+    @property
+    def lease_error(self) -> Exception | None:
+        return self._lease_error
+
+    def connect(self) -> None:
+        from stator.core.errors import StatorTransportError
+
+        self.connect_attempts += 1
+        if self.connect_failures_remaining > 0:
+            self.connect_failures_remaining -= 1
+            raise StatorTransportError("Channel unavailable")
+        self.connected = True
+
+    def disconnect(self) -> None:
+        self.disconnect_calls += 1
+        self.connected = False
+        self.lease_held = False
+
+    def list_tools(self) -> tuple[str, ...]:
+        return self.tools
+
+    def call_tool(
+        self, name: str, payload: Mapping[str, Any] | None = None
+    ) -> dict[str, Any]:
+        args = dict(payload or {})
+        self.tool_calls.append((name, args))
+        err = self.tool_errors.get(name)
+        if err is not None:
+            raise err
+        return {"success": True, "message": f"{name} ok"}
+
+    def observe(
+        self, arm_groups: Sequence[str], hand_groups: Sequence[str]
+    ) -> RobotStateSnapshot:
+        if self.observe_error is not None:
+            err = self.observe_error
+            self.observe_error = None
+            raise err
+        if self.arm_joints:
+            self.observe_calls.append((tuple(arm_groups), tuple(hand_groups)))
+            return RobotStateSnapshot(
+                arm_poses={},
+                arm_joints={
+                    g: self.arm_joints[g] for g in arm_groups if g in self.arm_joints
+                },
+                hand_positions={},
+                stamp_s=1.0,
+            )
+        return super().observe(arm_groups, hand_groups)
+
+    def send_servo(self, command: TeleopCommand) -> None:
+        if self.send_error is not None:
+            err = self.send_error
+            self.send_error = None
+            raise err
+        super().send_servo(command)
+
+    def stop(
+        self, level: str = "controlled_stop", groups: Sequence[str] | None = None
+    ) -> None:
+        super().stop(level, groups)
+        if self.stop_error is not None:
+            err = self.stop_error
+            self.stop_error = None
+            raise err
+
+
+def _wait_step_until(
+    session: TeleopSession,
+    predicate: Any,
+    *,
+    tick_s: float = 1.0,
+    timeout_s: float = 2.0,
+) -> bool:
+    import time
+
+    deadline = time.monotonic() + timeout_s
+    t = tick_s
+    while time.monotonic() < deadline:
+        session.step(t)
+        if predicate():
+            return True
+        time.sleep(0.005)
+        t += 0.005
+    return bool(predicate())
+
+
+def test_wait_for_server_starts_nonblocking_retries_and_connects_clutched() -> None:
+    sink = _ResilientFakeSink(
+        tools=("arm.left.recover", "arm.right.recover"),
+        connect_failures=1,
+    )
+    arm_in = FakeArmInput()
+    hand_in = FakeHandInput()
+    trig = FakeTriggerSource(name="keyboard")
+
+    session = TeleopSession(
+        TIANJI_SHARPA_PROFILE,
+        SessionConfig(
+            wait_for_server=True,
+            reconnect_interval_s=1.0,
+            start_clutched=True,
+        ),
+        sink,
+        arm_input=arm_in,
+        hand_input=hand_in,
+        triggers=(trig,),
+    )
+    session.start()
+    try:
+        # Local inputs and triggers started immediately even before server connects
+        assert arm_in.started is True
+        assert hand_in.started is True
+        assert trig.started is True
+        assert session.phase == "connecting"
+        assert session.connection_state == "connecting"
+
+        # First connect attempt fails -> transitions cleanly to reconnecting
+        assert _wait_step_until(
+            session,
+            lambda: session.connection_state == "reconnecting",
+            tick_s=10.0,
+        )
+        snap = session.snapshot()
+        assert snap.connection_state == "reconnecting"
+        assert snap.connection_error is not None
+        assert "StatorTransportError" in snap.connection_error
+        assert snap.next_retry_s is not None and snap.next_retry_s > 0.0
+        assert sink.sent_commands == []
+        assert sink.disconnect_calls >= 1
+
+        # While disconnected before retry deadline, step returns empty TeleopCommand
+        cmd_disc = session.step(10.2)
+        assert cmd_disc is not None and cmd_disc.is_empty()
+        assert sink.sent_commands == []
+        assert sink.connect_attempts == 1
+
+        # After retry interval elapses, retries automatically and connects safely clutched
+        assert _wait_step_until(
+            session,
+            lambda: session.connection_state == "connected",
+            tick_s=12.0,
+        )
+        assert session.phase == "running"
+        assert session.available_tools == ("arm.left.recover", "arm.right.recover")
+        assert session.arm_states == {"left": "clutched", "right": "clutched"}
+        assert session.hands_clutched is True
+        assert sink.connect_attempts == 2
+    finally:
+        session.close()
+
+
+def test_clean_stop_exit_while_disconnected() -> None:
+    sink = _ResilientFakeSink(connect_failures=99)
+    arm_in = FakeArmInput()
+    trig = FakeTriggerSource(name="keyboard")
+    session = TeleopSession(
+        TIANJI_SHARPA_PROFILE,
+        SessionConfig(wait_for_server=True, reconnect_interval_s=5.0, rate_hz=100.0),
+        sink,
+        arm_input=arm_in,
+        triggers=(trig,),
+    )
+    trig.emit(TriggerEvent(kind="stop", stamp_s=1.0, source="keyboard"))
+    stats = session.run(max_ticks=10)
+    assert stats.ticks == 1
+    assert session.phase == "stopped"
+    assert arm_in.started is True
+    assert arm_in.closed is True
+    assert trig.closed is True
+    assert sink.closed is True
+
+
+def test_mid_session_non_transport_fault_clutches_and_keeps_session_alive() -> None:
+    from stator.core.errors import StatorMotionError, StatorTimeoutUnknownError
+
+    sink = _ResilientFakeSink()
+    arm_in = FakeArmInput()
+    trig = FakeTriggerSource(name="keyboard")
+    session = TeleopSession(
+        TIANJI_SHARPA_PROFILE,
+        SessionConfig(require_grip=True),
+        sink,
+        arm_input=arm_in,
+        triggers=(trig,),
+    )
+    session.start()
+    try:
+        arm_in.samples = {
+            "left": ArmInputSample(
+                "left", Pose("torso", 0.0, 0.0, 0.0), gripped=True, stamp_s=-1.0
+            ),
+        }
+        assert session.step(1.0) is not None
+        assert session.arm_states["left"] == "engaged"
+
+        # Non-transport motion error on send_servo clutches arm & stays alive
+        sink.send_error = StatorMotionError("Franka reflex triggered")
+        assert session.step(1.02) is None
+        assert session.phase == "running"
+        assert session.connection_state == "connected"
+        assert session.arm_states["left"] == "clutched"
+        events_text = " | ".join(ev.message for ev in session.snapshot().events)
+        assert "press 'f' to recover" in events_text
+
+        # Non-transport StatorTimeoutUnknownError on stop does NOT crash
+        trig.emit(TriggerEvent(kind="clutch_hold", stamp_s=1.04, source="keyboard"))
+        assert session.step(1.04) is not None
+        sink.stop_error = StatorTimeoutUnknownError("Stop confirmation timed out")
+        trig.emit(TriggerEvent(kind="clutch_release", stamp_s=1.06, source="keyboard"))
+        assert session.step(1.06) is None
+        assert session.phase == "running"
+        assert session.connection_state == "connected"
+        assert session.arm_states["left"] == "clutched"
+        assert any(
+            "Stop confirmation timed out" in ev.message
+            for ev in session.snapshot().events
+        )
+    finally:
+        session.close()
+
+
+def test_mid_session_transport_drop_and_lease_error_reconnect_clutched() -> None:
+    from stator.core.errors import StatorTransportError
+
+    sink = _ResilientFakeSink()
+    arm_in = FakeArmInput()
+    trig = FakeTriggerSource(name="keyboard")
+    session = TeleopSession(
+        TIANJI_SHARPA_PROFILE,
+        SessionConfig(
+            require_grip=True, start_clutched=False, reconnect_interval_s=0.5
+        ),
+        sink,
+        arm_input=arm_in,
+        triggers=(trig,),
+    )
+    session.start()
+    try:
+        arm_in.samples = {
+            "left": ArmInputSample(
+                "left", Pose("torso", 0.0, 0.0, 0.0), gripped=True, stamp_s=-1.0
+            ),
+        }
+        assert session.step(1.0) is not None
+        assert session.arm_states["left"] == "engaged"
+
+        # Mid-session StatorTransportError -> clutches locally, disconnects, transitions to reconnecting
+        sink.send_error = StatorTransportError("gRPC UNAVAILABLE")
+        cmd = session.step(1.05)
+        assert cmd is not None and cmd.is_empty()
+        assert session.connection_state == "reconnecting"
+        assert session.phase == "connecting"
+        assert session.arm_states == {"left": "clutched", "right": "clutched"}
+        assert session.hands_clutched is True
+
+        # Trigger manual reconnect ('x') -> reconnects and keeps arms safely clutched (no jump!)
+        trig.emit(TriggerEvent(kind="reconnect", stamp_s=1.1, source="keyboard"))
+        assert _wait_step_until(
+            session,
+            lambda: session.connection_state == "connected",
+            tick_s=1.1,
+        )
+        assert session.phase == "running"
+        assert session.arm_states == {"left": "clutched", "right": "clutched"}
+        assert session.hands_clutched is True
+
+        # Lease error on sink also transitions cleanly to reconnecting
+        sink._lease_error = RuntimeError("lease renewal failed")
+        cmd_lease = session.step(2.0)
+        assert cmd_lease is not None and cmd_lease.is_empty()
+        assert session.connection_state == "reconnecting"
+    finally:
+        session.close()
+
+
+def test_recover_arms_clutches_and_invokes_recover_tools_in_background() -> None:
+    sink = _ResilientFakeSink(tools=("arm.left.recover", "arm.right.recover"))
+    arm_in = FakeArmInput()
+    trig = FakeTriggerSource(name="keyboard")
+    session = TeleopSession(
+        TIANJI_SHARPA_PROFILE,
+        SessionConfig(require_grip=True),
+        sink,
+        arm_input=arm_in,
+        triggers=(trig,),
+    )
+    session.start()
+    try:
+        arm_in.samples = {
+            "left": ArmInputSample(
+                "left", Pose("torso", 0.0, 0.0, 0.0), gripped=True, stamp_s=-1.0
+            ),
+        }
+        assert session.step(1.0) is not None
+        assert session.arm_states["left"] == "engaged"
+
+        trig.emit(TriggerEvent(kind="recover_arms", stamp_s=1.05, source="keyboard"))
+        session.step(1.05)
+        # Immediately clutched locally for safety
+        assert session.arm_states == {"left": "clutched", "right": "clutched"}
+
+        assert _wait_step_until(
+            session,
+            lambda: session.pending_action is None and len(sink.tool_calls) == 2,
+            tick_s=1.1,
+        )
+        assert sink.tool_calls == [
+            ("arm.left.recover", {}),
+            ("arm.right.recover", {}),
+        ]
+        assert any("arm.left.recover" in ev.message for ev in session.snapshot().events)
+    finally:
+        session.close()
+
+    # Workcell without recover tools logs clear warning without crashing
+    no_tools_sink = _ResilientFakeSink(tools=())
+    trig2 = FakeTriggerSource(name="keyboard")
+    session2 = TeleopSession(
+        TIANJI_SHARPA_PROFILE,
+        SessionConfig(),
+        no_tools_sink,
+        triggers=(trig2,),
+    )
+    session2.start()
+    try:
+        trig2.emit(TriggerEvent(kind="recover_arms", stamp_s=1.0, source="keyboard"))
+        session2.step(1.0)
+        assert any(
+            "No arm.*.recover tools exposed" in ev.message
+            for ev in session2.snapshot().events
+        )
+    finally:
+        session2.close()
+
+
+def test_teach_toggle_free_drive_guard_exit_and_close_teardown() -> None:
+    sink = _ResilientFakeSink(tools=("arm.left.free_drive", "arm.right.free_drive"))
+    arm_in = FakeArmInput()
+    trig = FakeTriggerSource(name="keyboard")
+    session = TeleopSession(
+        TIANJI_SHARPA_PROFILE,
+        SessionConfig(require_grip=True),
+        sink,
+        arm_input=arm_in,
+        triggers=(trig,),
+    )
+    session.start()
+    try:
+        arm_in.samples = {
+            "left": ArmInputSample(
+                "left", Pose("torso", 0.0, 0.0, 0.0), gripped=True, stamp_s=-1.0
+            ),
+        }
+        assert session.step(1.0) is not None
+        assert session.arm_states["left"] == "engaged"
+
+        # Enable teach mode (g) -> clutches arms & calls free_drive with {"data": True}
+        trig.emit(TriggerEvent(kind="teach_toggle", stamp_s=1.05, source="keyboard"))
+        session.step(1.05)
+        assert session.arm_states == {"left": "clutched", "right": "clutched"}
+        assert _wait_step_until(
+            session,
+            lambda: (
+                session.free_drive_active is True and session.pending_action is None
+            ),
+            tick_s=1.1,
+        )
+        assert sink.tool_calls == [
+            ("arm.left.free_drive", {"data": True}),
+            ("arm.right.free_drive", {"data": True}),
+        ]
+        snap = session.snapshot()
+        assert snap.free_drive_active is True
+        assert snap.arms["left"].free_drive is True
+        assert snap.arms["right"].free_drive is True
+
+        # Safety guard: all arm engage triggers ignored while in teach mode
+        for kind in (
+            "left_clutch_toggle",
+            "right_clutch_toggle",
+            "clutch_toggle",
+            "clutch_hold",
+        ):
+            trig.emit(TriggerEvent(kind=kind, stamp_s=1.2, source="keyboard"))
+            session.step(1.2)
+            assert session.arm_states == {"left": "clutched", "right": "clutched"}
+        assert any(
+            "Exit teach mode (g) before engaging arms" in ev.message
+            for ev in session.snapshot().events
+        )
+
+        # Disable teach mode (g) -> calls free_drive with {"data": False}, arms stay clutched
+        trig.emit(TriggerEvent(kind="teach_toggle", stamp_s=1.3, source="keyboard"))
+        assert _wait_step_until(
+            session,
+            lambda: (
+                session.free_drive_active is False and session.pending_action is None
+            ),
+            tick_s=1.3,
+        )
+        assert sink.tool_calls[-2:] == [
+            ("arm.left.free_drive", {"data": False}),
+            ("arm.right.free_drive", {"data": False}),
+        ]
+        assert session.arm_states == {"left": "clutched", "right": "clutched"}
+
+        # Re-enable teach mode and verify close() best-effort disables free_drive
+        trig.emit(TriggerEvent(kind="teach_toggle", stamp_s=1.4, source="keyboard"))
+        assert _wait_step_until(
+            session,
+            lambda: (
+                session.free_drive_active is True and session.pending_action is None
+            ),
+            tick_s=1.4,
+        )
+        calls_before_close = len(sink.tool_calls)
+    finally:
+        session.close()
+
+    assert sink.tool_calls[calls_before_close:] == [
+        ("arm.left.free_drive", {"data": False}),
+        ("arm.right.free_drive", {"data": False}),
+    ]
+    assert session.free_drive_active is False

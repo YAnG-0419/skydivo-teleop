@@ -494,10 +494,18 @@ class TestKeyboardTriggerSource:
         assert src.poll(1.0) == []
 
         q.put("s")
-        q.put("x")  # unknown key ignored
+        q.put("z")  # unknown key ignored
+        q.put("fgx")
         q.put("CQ")  # uppercase mapped via lowercase fallback
         events = src.poll(2.0)
-        assert [e.kind for e in events] == ["episode_start", "clutch_toggle", "stop"]
+        assert [e.kind for e in events] == [
+            "episode_start",
+            "recover_arms",
+            "teach_toggle",
+            "reconnect",
+            "clutch_toggle",
+            "stop",
+        ]
         assert all(e.source == "keyboard" and e.stamp_s == 2.0 for e in events)
         assert src.poll(2.1) == []
         src.close()
@@ -544,8 +552,14 @@ class TestKeyboardTriggerSource:
             "c": "clutch_toggle",
             "t": "takeover",
             "m": "mode_next",
+            "f": "recover_arms",
+            "g": "teach_toggle",
+            "x": "reconnect",
             "q": "stop",
         }
+        assert COLLEAGUE_KEYBOARD_KEY_MAP["f"] == "recover_arms"
+        assert COLLEAGUE_KEYBOARD_KEY_MAP["g"] == "teach_toggle"
+        assert COLLEAGUE_KEYBOARD_KEY_MAP["x"] == "reconnect"
 
 
 @dataclass(frozen=True)

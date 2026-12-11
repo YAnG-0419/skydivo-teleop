@@ -51,15 +51,15 @@ def format_controls_legend(
     if "keyboard" in trigger_names:
         if pedal_keymap == "colleague" or use_colleague_keyboard:
             parts.append(
-                "Key: 1=L 2=R c=All h=H r=Rec q=Quit"
+                "Key: 1=L 2=R h=H r=Rec f=recover g=teach x=reconnect q=Quit"
                 if compact
-                else "Keys: 1=L-arm 2=R-arm c=both h=hands r=rec q=quit"
+                else "Keys: 1=L-arm 2=R-arm c=both h=hands r=rec f=recover g=teach x=reconnect q=quit"
             )
         else:
             parts.append(
-                "Key: c=Clutch s=Rec e=Ok d=Disc q=Quit"
+                "Key: c=Clutch s=Rec e=Ok d=Disc f=recover g=teach x=reconnect q=Quit"
                 if compact
-                else "Keys: c=clutch s=start e=ok d=disc q=quit"
+                else "Keys: c=clutch s=start e=ok d=disc f=recover g=teach x=reconnect q=quit"
             )
     if not parts:
         return "No triggers active | Ctrl+C=quit"
@@ -77,6 +77,8 @@ def _format_duration_mmss(elapsed_s: float | None) -> str:
 def _format_phase_badge(phase: str) -> Text:
     if phase == "running":
         return Text(" RUNNING ", style="bold black on green")
+    if phase == "connecting":
+        return Text(" CONNECTING ", style="bold black on yellow")
     if phase == "paused":
         return Text(" PAUSED ", style="bold black on yellow")
     if phase == "stopped":
@@ -84,7 +86,21 @@ def _format_phase_badge(phase: str) -> Text:
     return Text(f" {phase.upper()} ", style="bold white on bright_black")
 
 
-def _format_arm_state(state: str, *, compact: bool = False) -> Text:
+def _format_connection_pill(connection_state: str) -> Text:
+    if connection_state == "connected":
+        return Text(" CONNECTED ", style="bold black on green")
+    if connection_state == "connecting":
+        return Text(" CONNECTING ", style="bold black on yellow")
+    if connection_state == "reconnecting":
+        return Text(" RECONNECTING ", style="bold white on red")
+    return Text(" DISCONNECTED ", style="bold white on bright_black")
+
+
+def _format_arm_state(
+    state: str, *, free_drive: bool = False, compact: bool = False
+) -> Text:
+    if free_drive:
+        return Text("TEACH", style="bold magenta")
     styles = {
         "engaged": "bold green",
         "aligning": "bold cyan",
@@ -159,7 +175,19 @@ def _format_arm_flags(arm: ArmTelemetry, *, compact: bool) -> Text:
 
 def _build_header(snapshot: SessionSnapshot, *, compact: bool) -> Panel:
     line1 = Text(no_wrap=True, overflow="ellipsis")
-    line1.append_text(_format_phase_badge(snapshot.phase))
+    if snapshot.phase == "connecting":
+        line1.append_text(_format_connection_pill(snapshot.connection_state))
+    else:
+        line1.append_text(_format_phase_badge(snapshot.phase))
+        line1.append(" ")
+        line1.append_text(_format_connection_pill(snapshot.connection_state))
+    if snapshot.free_drive_active:
+        line1.append(" ")
+        line1.append(" TEACH ", style="bold white on magenta")
+    if snapshot.pending_action:
+        label = snapshot.pending_action.rstrip(".")
+        line1.append(" ")
+        line1.append(f" {label}... ", style="bold black on cyan")
     line1.append(" ")
     line1.append(snapshot.profile, style="bold white")
     line1.append(" @ ", style="dim")
@@ -208,7 +236,14 @@ def _build_header(snapshot: SessionSnapshot, *, compact: bool) -> Panel:
         style="dim",
     )
 
-    border = "red" if snapshot.recording_active else "cyan"
+    if snapshot.recording_active or snapshot.connection_state == "reconnecting":
+        border = "red"
+    elif snapshot.free_drive_active:
+        border = "magenta"
+    elif snapshot.connection_state == "connecting":
+        border = "yellow"
+    else:
+        border = "cyan"
     return Panel(
         Group(line1, line2),
         border_style=border,
@@ -249,14 +284,18 @@ def _build_arms_panel(snapshot: SessionSnapshot, *, compact: bool) -> Panel:
             if compact:
                 table.add_row(
                     side[0].upper(),
-                    _format_arm_state(arm.state, compact=True),
+                    _format_arm_state(
+                        arm.state, free_drive=arm.free_drive, compact=True
+                    ),
                     _format_input_health(arm.input_health, compact=True),
                     _format_arm_flags(arm, compact=True),
                 )
             else:
                 table.add_row(
                     side[0].upper(),
-                    _format_arm_state(arm.state, compact=False),
+                    _format_arm_state(
+                        arm.state, free_drive=arm.free_drive, compact=False
+                    ),
                     mode_label,
                     _format_input_health(arm.input_health, compact=False),
                     _format_arm_flags(arm, compact=False),
@@ -291,6 +330,50 @@ def _build_arms_panel(snapshot: SessionSnapshot, *, compact: bool) -> Panel:
         border_style="blue",
         padding=(0, 1),
     )
+
+
+def _build_connection_block(
+    snapshot: SessionSnapshot, *, compact: bool
+) -> RenderableType:
+    lines: list[RenderableType] = []
+
+    status_line = Text(no_wrap=True, overflow="ellipsis")
+    if snapshot.connection_state == "connecting":
+        status_line.append("CONNECTING", style="bold yellow")
+        status_line.append("  ", style="dim")
+        status_line.append(snapshot.target, style="cyan")
+    elif snapshot.connection_state == "reconnecting":
+        status_line.append("RECONNECTING", style="bold red")
+        if snapshot.next_retry_s is not None:
+            status_line.append(
+                f" (retry in {snapshot.next_retry_s:.1f}s)", style="yellow"
+            )
+    else:
+        status_line.append("DISCONNECTED", style="bold dim")
+        status_line.append("  ", style="dim")
+        status_line.append(snapshot.target, style="cyan")
+    lines.append(status_line)
+
+    if snapshot.connection_state == "reconnecting":
+        target_line = Text(no_wrap=True, overflow="ellipsis")
+        target_line.append("Target: ", style="dim")
+        target_line.append(snapshot.target, style="cyan")
+        lines.append(target_line)
+
+    if snapshot.connection_error:
+        err_line = Text(no_wrap=True, overflow="ellipsis")
+        err_line.append("Err: ", style="bold red")
+        err_line.append(snapshot.connection_error, style="red")
+        lines.append(err_line)
+
+    hint = Text(
+        "Press x to retry now, q to quit",
+        style="bold cyan" if not compact else "cyan",
+        no_wrap=True,
+        overflow="ellipsis",
+    )
+    lines.append(hint)
+    return Group(*lines)
 
 
 def _build_servo_block(
@@ -401,11 +484,16 @@ def _build_hands_and_servo_panel(snapshot: SessionSnapshot, *, compact: bool) ->
         title = f"Hands ({ret_summary}) & Servo"
     else:
         title = f"Hands ({hand_mode}) & Servo RPC"
+    servo_or_conn = (
+        _build_connection_block(snapshot, compact=compact)
+        if snapshot.connection_state != "connected"
+        else _build_servo_block(snapshot.servo, compact=compact)
+    )
     return Panel(
         Group(
             table,
             Rule(style="dim"),
-            _build_servo_block(snapshot.servo, compact=compact),
+            servo_or_conn,
         ),
         title=title,
         title_align="left",
@@ -478,7 +566,7 @@ def _build_events_panel(
 def _build_footer(controls_legend: str) -> Panel:
     legend = controls_legend or "Ctrl+C=quit"
     return Panel(
-        Text(legend, style="bold white", no_wrap=True, overflow="ellipsis"),
+        Text(legend, style="bold white"),
         title="Controls",
         title_align="left",
         border_style="bright_blue",
@@ -497,13 +585,17 @@ def render_dashboard(
 ) -> Layout:
     """Render the full teleop dashboard Layout adapted to terminal dimensions."""
     compact = width < 92
-    events_size = 9 if height >= 30 else (7 if height >= 27 else 5)
-    max_event_lines = max(2, events_size - 2)
     footer_text = (
         compact_controls_legend
         if compact and compact_controls_legend is not None
         else controls_legend
     )
+    inner_width = max(1, width - 4)
+    effective_footer = footer_text or "Ctrl+C=quit"
+    footer_lines = 2 if len(effective_footer) > inner_width else 1
+    footer_size = footer_lines + 2
+    events_size = 9 if height >= 30 else (7 if height >= 27 else 5)
+    max_event_lines = max(2, events_size - 2)
 
     root = Layout(name="root")
     root.split_column(
@@ -514,7 +606,7 @@ def render_dashboard(
             name="events",
             size=events_size,
         ),
-        Layout(_build_footer(footer_text), name="footer", size=3),
+        Layout(_build_footer(footer_text), name="footer", size=footer_size),
     )
     root["body"].split_row(
         Layout(_build_arms_panel(snapshot, compact=compact), name="arms", ratio=1),

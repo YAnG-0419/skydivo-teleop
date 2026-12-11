@@ -582,3 +582,149 @@ class TestCliTuiFlags:
         payload = json.loads(capsys.readouterr().out)
         assert payload["ticks"] == 2
         assert payload["trace_id"].startswith("teleop-")
+
+    @pytest.mark.parametrize(("width", "height"), [(100, 30), (80, 24)])
+    def test_renders_connecting_reconnecting_teach_and_recovering_states(
+        self, width: int, height: int
+    ) -> None:
+        from dataclasses import replace
+
+        legend = format_controls_legend(
+            ["usb_pedal", "keyboard"],
+            pedal_keymap="colleague",
+            use_colleague_keyboard=True,
+        )
+        compact_legend = format_controls_legend(
+            ["usb_pedal", "keyboard"],
+            pedal_keymap="colleague",
+            use_colleague_keyboard=True,
+            compact=True,
+        )
+
+        # 1. CONNECTING state with live GELLO & Manus diagnostics still visible
+        base = _sample_snapshot(recording=False, stale_right=False, with_servo=False)
+        connecting_snap = replace(
+            base,
+            phase="connecting",
+            connection_state="connecting",
+            connection_error=None,
+            next_retry_s=None,
+        )
+        c1 = Console(file=io.StringIO(), record=True, width=width, height=height)
+        c1.print(
+            render_dashboard(
+                connecting_snap,
+                controls_legend=legend,
+                compact_controls_legend=compact_legend,
+                width=width,
+                height=height,
+            )
+        )
+        t1 = c1.export_text()
+        assert "CONNECTING" in t1
+        assert "125Hz" in t1
+        assert "90Hz" in t1
+        assert "Press x to retry now, q to quit" in t1
+        assert "f=recover" in t1
+        assert "g=teach" in t1
+        assert "x=reconnect" in t1
+
+        # 2. RECONNECTING state with error and countdown
+        reconnecting_snap = replace(
+            base,
+            phase="connecting",
+            connection_state="reconnecting",
+            connection_error="StatorTransportError: Channel unavailable",
+            next_retry_s=1.5,
+        )
+        c2 = Console(file=io.StringIO(), record=True, width=width, height=height)
+        c2.print(
+            render_dashboard(
+                reconnecting_snap,
+                controls_legend=legend,
+                compact_controls_legend=compact_legend,
+                width=width,
+                height=height,
+            )
+        )
+        t2 = c2.export_text()
+        assert "RECONNECTING" in t2
+        assert "retry in 1.5s" in t2
+        assert "Press x to retry now, q to quit" in t2
+        assert "125Hz" in t2
+
+        # 3. TEACH mode + RECOVERING pending badge
+        teach_arms = {
+            side: replace(arm, state="clutched", free_drive=True)
+            for side, arm in base.arms.items()
+        }
+        teach_snap = replace(
+            base,
+            phase="running",
+            connection_state="connected",
+            free_drive_active=True,
+            pending_action="RECOVERING",
+            arms=teach_arms,
+        )
+        c3 = Console(file=io.StringIO(), record=True, width=width, height=height)
+        c3.print(
+            render_dashboard(
+                teach_snap,
+                controls_legend=legend,
+                compact_controls_legend=compact_legend,
+                width=width,
+                height=height,
+            )
+        )
+        t3 = c3.export_text()
+        assert "CONNECTED" in t3
+        assert "TEACH" in t3
+        assert "RECOVERING..." in t3
+
+    def test_cli_run_tui_opens_immediately_when_server_offline_and_exits_cleanly_on_q(
+        self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        from stator.core.errors import StatorTransportError
+
+        class _OfflineSink(_TuiFakeSink):
+            def connect(self) -> None:
+                raise StatorTransportError("Connection refused")
+
+        entered_phases: list[str] = []
+
+        class _SpyTui:
+            def __init__(self, session: Any, **_kwargs: Any) -> None:
+                self._session = session
+
+            def __enter__(self) -> _SpyTui:
+                entered_phases.append(self._session.phase)
+                return self
+
+            def __exit__(self, *_: Any) -> None:
+                pass
+
+        monkeypatch.setattr(cli_main_module, "TeleopTui", _SpyTui)
+        monkeypatch.setattr(
+            cli_main_module, "StatorControlSink", lambda **_: _OfflineSink()
+        )
+        monkeypatch.setattr(sys, "stdin", io.StringIO("q"))
+
+        rc = main(
+            [
+                "run",
+                "--profile",
+                "franka-wuji",
+                "--arm-input",
+                "synthetic-joint",
+                "--trigger",
+                "keyboard",
+                "--tui",
+                "--rate-hz",
+                "100",
+            ]
+        )
+        assert rc == 0
+        assert len(entered_phases) == 1
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["ticks"] >= 1
+        assert payload["trace_id"].startswith("teleop-")

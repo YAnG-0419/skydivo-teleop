@@ -25,6 +25,9 @@ DEFAULT_KEYBOARD_KEY_MAP: dict[str, TriggerKind] = {
     "c": "clutch_toggle",
     "t": "takeover",
     "m": "mode_next",
+    "f": "recover_arms",
+    "g": "teach_toggle",
+    "x": "reconnect",
     "q": "stop",
 }
 

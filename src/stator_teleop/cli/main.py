@@ -325,6 +325,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
         acquire_mode=args.acquire_mode,
         require_grip=args.require_grip,
         start_clutched=start_clutched,
+        wait_for_server=True,
         arm_mapping=ArmMappingConfig(
             operator_frame=profile.operator_frame,
             position_scale=args.position_scale,
