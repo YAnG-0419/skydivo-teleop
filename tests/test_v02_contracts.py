@@ -1287,3 +1287,241 @@ def test_cli_run_per_side_retargeters_and_config_yaml(
         "left": {"scale": 1.5},
         "right": {"scale": 0.8},
     }
+
+
+def test_synthetic_joint_registry_and_list_devices(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from stator_teleop.inputs import (
+        SyntheticJointArmInput,
+        create_arm_input,
+        list_arm_inputs,
+    )
+
+    assert "synthetic-joint" in list_arm_inputs()
+    rc = cli_main(["list-devices"])
+    assert rc == 0
+    out = json.loads(capsys.readouterr().out)
+    assert "synthetic-joint" in out["arm_inputs"]
+
+    # Default 7-DOF dual-arm suitable for franka-wuji
+    arm_default = create_arm_input("synthetic-joint")
+    assert isinstance(arm_default, SyntheticJointArmInput)
+    arm_default.start()
+    samples = arm_default.poll(1.0)
+    assert set(samples) == {"left", "right"}
+    assert len(samples["left"].positions) == 7
+    assert len(samples["right"].positions) == 7
+    assert samples["left"].joint_names == FRANKA_WUJI_PROFILE.arms["left"].joint_names
+    assert samples["right"].joint_names == FRANKA_WUJI_PROFILE.arms["right"].joint_names
+    arm_default.close()
+
+    # Profile-driven 6-DOF UR6 and single-side num_joints override
+    arm_ur = create_arm_input("synthetic-joint", profile="ur6-joint", sides=("left",))
+    assert isinstance(arm_ur, SyntheticJointArmInput)
+    arm_ur.start()
+    ur_samples = arm_ur.poll(2.0)
+    assert list(ur_samples) == ["left"]
+    assert len(ur_samples["left"].positions) == 6
+    arm_ur.close()
+
+    arm_custom = create_arm_input(
+        "synthetic-joint", sides=("right",), num_joints=5, gripped=False
+    )
+    assert isinstance(arm_custom, SyntheticJointArmInput)
+    arm_custom.start()
+    custom_samples = arm_custom.poll(3.0)
+    assert list(custom_samples) == ["right"]
+    assert len(custom_samples["right"].positions) == 5
+    assert custom_samples["right"].gripped is False
+    arm_custom.close()
+
+
+def test_cli_run_manus_pedal_gello_relative_and_start_clutched_flags(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from stator_teleop.inputs import (
+        COLLEAGUE_PEDAL_KEYCODE_MAP,
+        GelloArmInput,
+        KeyboardTriggerSource,
+        ManusHandInput,
+        SyntheticJointArmInput,
+        UsbPedalTriggerSource,
+    )
+
+    captured_runs: list[dict[str, Any]] = []
+
+    class _CapturingSession:
+        def __init__(
+            self,
+            profile: Any,
+            config: SessionConfig,
+            sink: Any,
+            **kwargs: Any,
+        ) -> None:
+            captured_runs.append(
+                {
+                    "profile": profile,
+                    "config": config,
+                    "kwargs": kwargs,
+                }
+            )
+
+        def run(self, **kwargs: Any) -> Any:
+            from stator_teleop.session.session import SessionStats
+
+            return SessionStats(ticks=1)
+
+    monkeypatch.setattr(cli_main_module, "TeleopSession", _CapturingSession)
+
+    # 1. synthetic-joint + manus flags + repeatable --trigger + multi --pedal-device + colleague keymap
+    cal_dir = tmp_path / "manus_cal"
+    rc = cli_main(
+        [
+            "run",
+            "--profile",
+            "franka-wuji",
+            "--arm-input",
+            "synthetic-joint",
+            "--hand-input",
+            "manus",
+            "--manus-transport",
+            "native",
+            "--manus-calibration-dir",
+            str(cal_dir),
+            "--manus-zmq-endpoint",
+            "tcp://127.0.0.1:5555",
+            "--trigger",
+            "pedal",
+            "--trigger",
+            "keyboard",
+            "--pedal-device",
+            "/dev/input/by-path/pedal-1",
+            "--pedal-device",
+            "/dev/input/by-path/pedal-2",
+            "--pedal-keymap",
+            "colleague",
+            "--joint-mode",
+            "relative",
+            "--max-target-velocity",
+            "0.8",
+            "--start-clutched",
+            "--max-ticks",
+            "1",
+        ]
+    )
+    assert rc == 0
+    run1 = captured_runs[-1]
+    cfg1: SessionConfig = run1["config"]
+    assert cfg1.start_clutched is True
+    assert cfg1.joint_arm_mapping.mode == "relative"
+    assert cfg1.joint_arm_mapping.max_target_velocity_rad_s == pytest.approx(0.8)
+
+    arm_in1 = run1["kwargs"]["arm_input"]
+    assert isinstance(arm_in1, SyntheticJointArmInput)
+    arm_in1.start()
+    assert arm_in1.poll(1.0)["left"].gripped is False
+
+    hand_in1 = run1["kwargs"]["hand_input"]
+    assert isinstance(hand_in1, ManusHandInput)
+    assert hand_in1._transport == "native"
+    assert hand_in1._calibration_dir == cal_dir
+    assert hand_in1._zmq_endpoint == "tcp://127.0.0.1:5555"
+
+    triggers1 = run1["kwargs"]["triggers"]
+    assert len(triggers1) == 2
+    assert isinstance(triggers1[0], UsbPedalTriggerSource)
+    assert isinstance(triggers1[1], KeyboardTriggerSource)
+    assert triggers1[0].device_paths == (
+        "/dev/input/by-path/pedal-1",
+        "/dev/input/by-path/pedal-2",
+    )
+    assert triggers1[0]._keycode_map == COLLEAGUE_PEDAL_KEYCODE_MAP
+
+    # 2. GELLO YAML + --start-clutched propagates default_gripped=False and per-side overrides
+    gello_yaml = tmp_path / "gello_car.yaml"
+    gello_yaml.write_text(
+        "\n".join(
+            [
+                "arms:",
+                "  - side: left",
+                "    port: /dev/ttyUSB0",
+                "    joint_ids: [1, 2, 3, 4, 5, 6, 7]",
+                "    joint_signs: [1, -1, 1, -1, 1, 1, 1]",
+                "    joint_sensitivity: [0.7, 0.7, 1.0, 1.0, 1.0, 1.0, 1.0]",
+                "    max_relative_delta: [1.5, 1.5, 1.5, 1.5, 1.5, 1.5, 1.5]",
+                "    mapping_mode: relative",
+                "  - side: right",
+                "    port: /dev/ttyUSB1",
+                "    joint_ids: [1, 2, 3, 4, 5, 6, 7]",
+                "    joint_signs: [1, -1, 1, -1, 1, 1, 1]",
+                "    joint_sensitivity: [0.7, 0.7, 1.0, 1.0, 1.0, 1.0, 1.0]",
+                "    max_relative_delta: [5.8, 3.67, 5.8, 2.96, 5.75, 4.18, 6.1]",
+                "    mapping_mode: relative",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    rc2 = cli_main(
+        [
+            "run",
+            "--profile",
+            "franka-wuji",
+            "--arm-input",
+            "gello",
+            "--gello-config",
+            str(gello_yaml),
+            "--joint-mode",
+            "relative",
+            "--max-target-velocity",
+            "0.8",
+            "--start-clutched",
+            "--trigger",
+            "keyboard",
+            "--max-ticks",
+            "1",
+        ]
+    )
+    assert rc2 == 0
+    run2 = captured_runs[-1]
+    arm_in2 = run2["kwargs"]["arm_input"]
+    assert isinstance(arm_in2, GelloArmInput)
+    assert arm_in2._gripped == {"left": False, "right": False}
+    cfg2: SessionConfig = run2["config"]
+    assert cfg2.joint_arm_mapping_overrides["left"].max_relative_delta_rad == (
+        1.5,
+        1.5,
+        1.5,
+        1.5,
+        1.5,
+        1.5,
+        1.5,
+    )
+    assert cfg2.joint_arm_mapping_overrides["right"].max_relative_delta_rad == (
+        5.8,
+        3.67,
+        5.8,
+        2.96,
+        5.75,
+        4.18,
+        6.1,
+    )
+    assert len(run2["kwargs"]["triggers"]) == 1
+    assert isinstance(run2["kwargs"]["triggers"][0], KeyboardTriggerSource)
+
+    # 3. Backwards compatibility: omitting --trigger yields empty tuple
+    rc3 = cli_main(
+        [
+            "run",
+            "--profile",
+            "franka-wuji",
+            "--arm-input",
+            "none",
+            "--max-ticks",
+            "1",
+        ]
+    )
+    assert rc3 == 0
+    assert captured_runs[-1]["kwargs"]["triggers"] == ()

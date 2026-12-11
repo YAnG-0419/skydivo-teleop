@@ -19,9 +19,17 @@ dependencies = [
 [project.optional-dependencies]
 zenoh = ["eclipse-zenoh>=1.0"]
 pedal = ["evdev>=1.7; sys_platform == 'linux'"]
+gello = ["dynamixel-sdk>=3.7"]
+manus = [
+    "litchi-hardware-core==0.3.0; sys_platform == 'linux'",
+    "litchi-hardware-manus==0.3.0; sys_platform == 'linux'",
+]
 all = [
     "eclipse-zenoh>=1.0",
     "evdev>=1.7; sys_platform == 'linux'",
+    "dynamixel-sdk>=3.7",
+    "litchi-hardware-core==0.3.0; sys_platform == 'linux'",
+    "litchi-hardware-manus==0.3.0; sys_platform == 'linux'",
 ]
 
 [project.scripts]
@@ -47,6 +55,8 @@ url = "https://pypi.litchibot.top/simple"
 explicit = true
 
 [tool.uv.sources]
+litchi-hardware-core = { index = "litchi" }
+litchi-hardware-manus = { index = "litchi" }
 stator-api = { index = "litchi" }
 stator-client = { index = "litchi" }
 stator-core = { index = "litchi" }

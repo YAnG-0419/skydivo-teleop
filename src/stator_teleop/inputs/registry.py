@@ -1,11 +1,20 @@
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import Any
+
+from stator_teleop.core import ArmSide, EmbodimentProfile, get_profile
 
 from .avatar_exo import AvatarExoHandInput
 from .base import ArmInputAdapter, HandInputAdapter, TriggerSource
-from .gello import GelloArmInput, franka7_gello_config, ur6_gello_config
+from .gello import (
+    FRANKA7_START_JOINTS_SINGLE,
+    UR6_START_JOINTS_DEFAULT,
+    GelloArmInput,
+    SyntheticJointArmInput,
+    franka7_gello_config,
+    ur6_gello_config,
+)
 from .litchi_glove import LitchiGloveHandInput
 from .manus import ManusHandInput
 from .pico import PicoArmInput
@@ -121,7 +130,81 @@ def _default_gello_ur(**kwargs: Any) -> GelloArmInput:
     )
 
 
+def _default_synthetic_joint(**kwargs: Any) -> SyntheticJointArmInput:
+    if "sides_and_base" in kwargs:
+        return SyntheticJointArmInput(**kwargs)
+
+    raw_sides = kwargs.pop("sides", None)
+    raw_profile = kwargs.pop("profile", None)
+    num_joints = kwargs.pop("num_joints", None)
+    joint_names_arg = kwargs.pop("joint_names", None)
+
+    profile: EmbodimentProfile | None = None
+    if isinstance(raw_profile, str):
+        profile = get_profile(raw_profile)
+    elif isinstance(raw_profile, EmbodimentProfile):
+        profile = raw_profile
+    elif raw_profile is not None:
+        raise ValueError(
+            f"profile must be a profile name, EmbodimentProfile, or None; "
+            f"got {type(raw_profile).__name__}"
+        )
+
+    sides: tuple[ArmSide, ...]
+    if raw_sides is not None:
+        if isinstance(raw_sides, str | bytes) or not isinstance(raw_sides, Sequence):
+            raise ValueError("sides must be a sequence of 'left'/'right'")
+        sides = tuple(raw_sides)
+    elif profile is not None and profile.arms:
+        sides = tuple(profile.arms.keys())
+    else:
+        sides = ("left", "right")
+
+    sides_and_base: dict[ArmSide, tuple[float, ...]] = {}
+    inferred_names: dict[ArmSide, tuple[str, ...]] = {}
+    for side in sides:
+        arm_prof = profile.arms.get(side) if profile is not None else None
+        if (
+            num_joints is None
+            and arm_prof is not None
+            and arm_prof.control_space == "joint"
+            and arm_prof.joint_names
+        ):
+            dof = len(arm_prof.joint_names)
+            names = arm_prof.joint_names
+        else:
+            dof = 7 if num_joints is None else int(num_joints)
+            if dof <= 0:
+                raise ValueError(f"num_joints must be > 0, got {dof}")
+            names = (
+                tuple(f"{side}_fr3v2_joint{i}" for i in range(1, 8))
+                if dof == 7
+                else tuple(f"{side}_joint{i}" for i in range(1, dof + 1))
+            )
+
+        if dof == len(FRANKA7_START_JOINTS_SINGLE):
+            base_q = FRANKA7_START_JOINTS_SINGLE
+        elif dof == len(UR6_START_JOINTS_DEFAULT):
+            base_q = UR6_START_JOINTS_DEFAULT
+        else:
+            base_q = (0.0,) * dof
+
+        sides_and_base[side] = base_q
+        inferred_names[side] = names
+
+    if "active_indices" not in kwargs and sides_and_base:
+        min_dof = min(len(q) for q in sides_and_base.values())
+        kwargs["active_indices"] = (0, 3) if min_dof >= 4 else (0,)
+
+    return SyntheticJointArmInput(
+        sides_and_base,
+        joint_names=inferred_names if joint_names_arg is None else joint_names_arg,
+        **kwargs,
+    )
+
+
 register_arm_input("synthetic", SyntheticArmInput)
+register_arm_input("synthetic-joint", _default_synthetic_joint)
 register_arm_input("pico", PicoArmInput)
 register_arm_input("gello", _default_gello)
 register_arm_input("gello-franka", _default_gello_franka)

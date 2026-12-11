@@ -14,15 +14,19 @@ from stator_teleop.core import (
     PROFILES,
     ArmMappingConfig,
     ArmSide,
+    EmbodimentProfile,
     JointArmMappingConfig,
     RecordingConfig,
     SessionConfig,
     get_profile,
 )
 from stator_teleop.inputs import (
+    COLLEAGUE_PEDAL_KEYCODE_MAP,
+    DEFAULT_PEDAL_KEYCODE_MAP,
     DynamixelBus,
     DynamixelSdkBus,
     GelloArmConfig,
+    GelloArmInput,
     GelloGripperConfig,
     calibrate_gello_gripper,
     calibrate_gello_offsets_pi2,
@@ -54,35 +58,86 @@ def _build_arm_input(
     kind: str,
     *,
     gello_config: Path | None = None,
+    profile: EmbodimentProfile | None = None,
+    start_clutched: bool = False,
 ) -> ArmInputAdapter | None:
-    if gello_config is not None:
-        if kind not in ("gello", "gello-franka", "gello-ur"):
-            raise ValueError(
-                f"--gello-config requires a GELLO arm input, got --arm-input {kind!r}"
-            )
+    is_gello = kind in ("gello", "gello-franka", "gello-ur")
+    if gello_config is not None and not is_gello:
+        raise ValueError(
+            f"--gello-config requires a GELLO arm input, got --arm-input {kind!r}"
+        )
+
+    kwargs: dict[str, Any] = {}
+    if is_gello:
+        if gello_config is not None:
+            kwargs["config_path"] = gello_config
+        if start_clutched:
+            kwargs["default_gripped"] = False
+    elif kind == "synthetic-joint":
+        if profile is not None:
+            kwargs["profile"] = profile
+        if start_clutched:
+            kwargs["gripped"] = False
+    elif kind == "synthetic" and start_clutched:
+        kwargs["gripped"] = False
+
+    try:
+        return create_arm_input(kind, **kwargs)
+    except KeyError as exc:
+        raise ValueError(str(exc)) from exc
+
+
+def _build_hand_input(
+    kind: str,
+    *,
+    manus_transport: Literal["zmq", "native"] = "zmq",
+    manus_calibration_dir: Path | None = None,
+    manus_zmq_endpoint: str | None = None,
+) -> HandInputAdapter | None:
+    kwargs: dict[str, Any] = {}
+    if kind == "manus":
+        kwargs["transport"] = manus_transport
+        if manus_calibration_dir is not None:
+            kwargs["calibration_dir"] = manus_calibration_dir
+        if manus_zmq_endpoint is not None:
+            kwargs["zmq_endpoint"] = manus_zmq_endpoint
+    try:
+        return create_hand_input(kind, **kwargs)
+    except KeyError as exc:
+        raise ValueError(str(exc)) from exc
+
+
+def _build_triggers(
+    kinds: str | Sequence[str] | None,
+    *,
+    pedal_devices: Sequence[str] | None = None,
+    pedal_keymap: Literal["default", "colleague"] = "default",
+) -> tuple[TriggerSource, ...]:
+    if kinds is None:
+        return ()
+    kind_list = (kinds,) if isinstance(kinds, str) else tuple(kinds)
+
+    keymap = (
+        COLLEAGUE_PEDAL_KEYCODE_MAP
+        if pedal_keymap == "colleague"
+        else DEFAULT_PEDAL_KEYCODE_MAP
+    )
+    sources: list[TriggerSource] = []
+    for kind in kind_list:
+        if kind == "none":
+            continue
+        kwargs: dict[str, Any] = {}
+        if kind == "pedal":
+            kwargs["keycode_map"] = keymap
+            if pedal_devices:
+                kwargs["device_paths"] = tuple(pedal_devices)
         try:
-            return create_arm_input(kind, config_path=gello_config)
+            src = create_trigger_source(kind, **kwargs)
         except KeyError as exc:
             raise ValueError(str(exc)) from exc
-    try:
-        return create_arm_input(kind)
-    except KeyError as exc:
-        raise ValueError(str(exc)) from exc
-
-
-def _build_hand_input(kind: str) -> HandInputAdapter | None:
-    try:
-        return create_hand_input(kind)
-    except KeyError as exc:
-        raise ValueError(str(exc)) from exc
-
-
-def _build_triggers(kind: str) -> tuple[TriggerSource, ...]:
-    try:
-        src = create_trigger_source(kind)
-    except KeyError as exc:
-        raise ValueError(str(exc)) from exc
-    return () if src is None else (src,)
+        if src is not None:
+            sources.append(src)
+    return tuple(sources)
 
 
 def _cmd_list_devices(_args: argparse.Namespace) -> int:
@@ -188,6 +243,49 @@ def _cmd_run(args: argparse.Namespace) -> int:
         getattr(args, "retargeter_config", None)
     )
 
+    start_clutched = bool(getattr(args, "start_clutched", False))
+    arm_input = _build_arm_input(
+        args.arm_input,
+        gello_config=getattr(args, "gello_config", None),
+        profile=profile,
+        start_clutched=start_clutched,
+    )
+    hand_input = _build_hand_input(
+        args.hand_input,
+        manus_transport=getattr(args, "manus_transport", "zmq"),
+        manus_calibration_dir=getattr(args, "manus_calibration_dir", None),
+        manus_zmq_endpoint=getattr(args, "manus_zmq_endpoint", None),
+    )
+    triggers = _build_triggers(
+        args.trigger,
+        pedal_devices=getattr(args, "pedal_device", None),
+        pedal_keymap=getattr(args, "pedal_keymap", "default"),
+    )
+
+    base_joint_cfg = JointArmMappingConfig(
+        start_align_tol_rad=args.align_tol_rad,
+        slew_rate_rad_s=args.slew_rate_rad_s,
+        mode=getattr(args, "joint_mode", "absolute"),
+        max_target_velocity_rad_s=getattr(args, "max_target_velocity", 0.0),
+    )
+    joint_overrides: dict[ArmSide, JointArmMappingConfig] = {}
+    if isinstance(arm_input, GelloArmInput):
+        for side, gello_cfg in arm_input.arm_configs.items():
+            if (
+                gello_cfg.joint_sensitivity is not None
+                or gello_cfg.max_relative_delta is not None
+            ):
+                joint_overrides[side] = JointArmMappingConfig(
+                    start_align_tol_rad=base_joint_cfg.start_align_tol_rad,
+                    slew_rate_rad_s=base_joint_cfg.slew_rate_rad_s,
+                    input_timeout_s=base_joint_cfg.input_timeout_s,
+                    one_euro=base_joint_cfg.one_euro,
+                    mode=base_joint_cfg.mode,
+                    joint_sensitivity=gello_cfg.joint_sensitivity,
+                    max_relative_delta_rad=gello_cfg.max_relative_delta,
+                    max_target_velocity_rad_s=base_joint_cfg.max_target_velocity_rad_s,
+                )
+
     config = SessionConfig(
         target=args.target,
         client_id=args.client_id,
@@ -196,14 +294,13 @@ def _cmd_run(args: argparse.Namespace) -> int:
         lease_s=args.lease_s,
         acquire_mode=args.acquire_mode,
         require_grip=args.require_grip,
+        start_clutched=start_clutched,
         arm_mapping=ArmMappingConfig(
             operator_frame=profile.operator_frame,
             position_scale=args.position_scale,
         ),
-        joint_arm_mapping=JointArmMappingConfig(
-            start_align_tol_rad=args.align_tol_rad,
-            slew_rate_rad_s=args.slew_rate_rad_s,
-        ),
+        joint_arm_mapping=base_joint_cfg,
+        joint_arm_mapping_overrides=joint_overrides,
         hand_retargeter=args.retargeter,
         hand_retargeter_overrides=retargeter_overrides,
         hand_retargeter_config=retargeter_config,
@@ -216,12 +313,6 @@ def _cmd_run(args: argparse.Namespace) -> int:
         ),
     )
 
-    arm_input = _build_arm_input(
-        args.arm_input,
-        gello_config=getattr(args, "gello_config", None),
-    )
-    hand_input = _build_hand_input(args.hand_input)
-    triggers = _build_triggers(args.trigger)
     sink = StatorControlSink(
         target=config.target,
         client_id=config.client_id,
@@ -590,6 +681,23 @@ def build_parser() -> argparse.ArgumentParser:
         help="Hand input adapter (default: none).",
     )
     run_parser.add_argument(
+        "--manus-transport",
+        choices=("zmq", "native"),
+        default="zmq",
+        help="Manus MetaGlove transport backend when --hand-input manus (default: zmq).",
+    )
+    run_parser.add_argument(
+        "--manus-calibration-dir",
+        type=Path,
+        default=None,
+        help="Optional Manus glove calibration directory when --hand-input manus.",
+    )
+    run_parser.add_argument(
+        "--manus-zmq-endpoint",
+        default=None,
+        help="Optional Manus ZMQ endpoint URL when --hand-input manus.",
+    )
+    run_parser.add_argument(
         "--retargeter",
         choices=("auto", *list_hand_retargeters()),
         default="auto",
@@ -615,9 +723,22 @@ def build_parser() -> argparse.ArgumentParser:
     )
     run_parser.add_argument(
         "--trigger",
+        action="append",
         choices=("none", *list_trigger_sources()),
-        default="none",
-        help="Operator discrete trigger source (default: none).",
+        default=None,
+        help="Operator discrete trigger source; repeatable (e.g. --trigger pedal --trigger keyboard; default: none).",
+    )
+    run_parser.add_argument(
+        "--pedal-device",
+        action="append",
+        default=None,
+        help="Linux evdev device path for --trigger pedal; repeatable for multi-pedal setups.",
+    )
+    run_parser.add_argument(
+        "--pedal-keymap",
+        choices=("default", "colleague"),
+        default="default",
+        help="Keycode mapping preset for --trigger pedal (default: default).",
     )
     run_parser.add_argument(
         "--rate-hz",
@@ -700,6 +821,23 @@ def build_parser() -> argparse.ArgumentParser:
         type=float,
         default=0.0,
         help="Optional joint-space slew rate in rad/s when leader exceeds align tolerance (default: 0.0 = strict gate).",
+    )
+    run_parser.add_argument(
+        "--joint-mode",
+        choices=("absolute", "relative"),
+        default="absolute",
+        help="Joint-space leader mapping mode: absolute or relative incremental (default: absolute).",
+    )
+    run_parser.add_argument(
+        "--max-target-velocity",
+        type=float,
+        default=0.0,
+        help="Optional per-joint target velocity slew clamp in rad/s when engaged (default: 0.0 = disabled).",
+    )
+    run_parser.add_argument(
+        "--start-clutched",
+        action="store_true",
+        help="Start arms and hands in safe clutched/held state until explicitly engaged by trigger.",
     )
     run_parser.set_defaults(handler=_cmd_run)
 
