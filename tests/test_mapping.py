@@ -690,3 +690,82 @@ class TestJointArmMapperRelativeMode:
                 JointArmMappingConfig(mode="relative", max_target_velocity_rad_s=-0.5),
                 dof=3,
             )
+        with pytest.raises(ValueError, match="min_cutoff"):
+            JointArmMapper(
+                JointArmMappingConfig(
+                    mode="relative", one_euro=OneEuroConfig(min_cutoff=float("nan"))
+                ),
+                dof=2,
+            )
+
+    @pytest.mark.parametrize(
+        "one_euro_cfg",
+        [None, OneEuroConfig(min_cutoff=0.0)],
+        ids=["one_euro_none", "min_cutoff_zero"],
+    )
+    def test_one_euro_disabled_has_zero_step_lag_relative_and_absolute(
+        self, one_euro_cfg: OneEuroConfig | None
+    ) -> None:
+        rel_mapper = JointArmMapper(
+            JointArmMappingConfig(mode="relative", one_euro=one_euro_cfg),
+            dof=2,
+        )
+        rel_mapper.begin_align()
+        q0 = rel_mapper.step(
+            ArmJointSample("left", (1.0, -0.5), True, 1.0),
+            robot_joints=(0.2, 0.3),
+            now_s=1.0,
+        )
+        assert q0 == pytest.approx((0.2, 0.3), abs=1e-12)
+        assert rel_mapper.state == "engaged"
+
+        q1 = rel_mapper.step(
+            ArmJointSample("left", (1.35, -0.75), True, 1.01),
+            robot_joints=(0.2, 0.3),
+            now_s=1.01,
+        )
+        assert q1 == pytest.approx((0.55, 0.05), abs=1e-12)
+
+        rel_mapper.reset()
+        assert rel_mapper.state == "clutched"
+
+        abs_mapper = JointArmMapper(
+            JointArmMappingConfig(
+                mode="absolute",
+                start_align_tol_rad=0.25,
+                one_euro=one_euro_cfg,
+            ),
+            dof=2,
+        )
+        abs_mapper.begin_align()
+        a0 = abs_mapper.step(
+            ArmJointSample("left", (0.0, 0.0), True, 2.0),
+            robot_joints=(0.0, 0.0),
+            now_s=2.0,
+        )
+        assert a0 == pytest.approx((0.0, 0.0), abs=1e-12)
+        a1 = abs_mapper.step(
+            ArmJointSample("left", (0.4, -0.3), True, 2.01),
+            robot_joints=(0.0, 0.0),
+            now_s=2.01,
+        )
+        assert a1 == pytest.approx((0.4, -0.3), abs=1e-12)
+
+        # Contrast: default enabled One-Euro (2.0 Hz) visibly lags a 10ms step.
+        filtered_mapper = JointArmMapper(
+            JointArmMappingConfig(mode="absolute", start_align_tol_rad=0.25),
+            dof=2,
+        )
+        filtered_mapper.begin_align()
+        filtered_mapper.step(
+            ArmJointSample("left", (0.0, 0.0), True, 2.0),
+            robot_joints=(0.0, 0.0),
+            now_s=2.0,
+        )
+        f1 = filtered_mapper.step(
+            ArmJointSample("left", (0.4, -0.3), True, 2.01),
+            robot_joints=(0.0, 0.0),
+            now_s=2.01,
+        )
+        assert f1 is not None
+        assert f1[0] < 0.35

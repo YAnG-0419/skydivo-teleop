@@ -76,6 +76,7 @@ DYNAMIXEL_TICKS_PER_REV: float = 4096.0
 DEFAULT_BAUDRATE: int = 57600
 DEFAULT_STALE_TIMEOUT_S: float = 0.25
 DEFAULT_MAX_JOINT_JUMP_RAD: float = 0.35
+DEFAULT_POLL_INTERVAL_S: float = 0.0002
 
 _ALLOWED_ARM_YAML_KEYS: frozenset[str] = frozenset(
     {
@@ -96,6 +97,8 @@ _ALLOWED_ARM_YAML_KEYS: frozenset[str] = frozenset(
         "stale_timeout_s",
         "max_joint_jump_rad",
         "disable_torque_on_start",
+        "poll_interval_s",
+        "filter_min_cutoff",
         "gripper",
     }
 )
@@ -229,6 +232,8 @@ class GelloArmConfig:
     max_relative_delta: tuple[float, ...] | None = None
     default_gripped: bool | None = None
     mapping_mode: JointMappingMode | None = None
+    poll_interval_s: float = DEFAULT_POLL_INTERVAL_S
+    filter_min_cutoff: float | None = None
 
     @property
     def joint_offsets(self) -> tuple[float, ...]:
@@ -381,6 +386,20 @@ class GelloArmConfig:
                 f"got {self.mapping_mode!r}"
             )
 
+        poll_interval = _validate_real_float(self.poll_interval_s, "poll_interval_s")
+        if poll_interval < 0.0:
+            raise ValueError("poll_interval_s must be finite and >= 0.0")
+
+        filter_cutoff: float | None
+        if self.filter_min_cutoff is None:
+            filter_cutoff = None
+        else:
+            filter_cutoff = _validate_real_float(
+                self.filter_min_cutoff, "filter_min_cutoff"
+            )
+            if filter_cutoff < 0.0:
+                raise ValueError("filter_min_cutoff must be finite and >= 0.0")
+
         object.__setattr__(self, "joint_ids", tuple(validated_ids))
         object.__setattr__(self, "joint_names", tuple(validated_names))
         object.__setattr__(self, "joint_signs", validated_signs)
@@ -391,6 +410,8 @@ class GelloArmConfig:
         object.__setattr__(self, "direction_correction", validated_dir_corr)
         object.__setattr__(self, "joint_sensitivity", validated_sensitivity)
         object.__setattr__(self, "max_relative_delta", validated_max_delta)
+        object.__setattr__(self, "poll_interval_s", poll_interval)
+        object.__setattr__(self, "filter_min_cutoff", filter_cutoff)
 
 
 def ur6_gello_config(
@@ -405,6 +426,8 @@ def ur6_gello_config(
     start_joints: Sequence[float] | None = None,
     disable_torque_on_start: bool = True,
     max_joint_jump_rad: float | None = DEFAULT_MAX_JOINT_JUMP_RAD,
+    poll_interval_s: float = DEFAULT_POLL_INTERVAL_S,
+    filter_min_cutoff: float | None = None,
 ) -> GelloArmConfig:
     """Create a 6-DOF UR GELLO leader arm configuration."""
     _validate_side(side)
@@ -428,6 +451,8 @@ def ur6_gello_config(
         disable_torque_on_start=disable_torque_on_start,
         max_joint_jump_rad=max_joint_jump_rad,
         start_joints=start_q,
+        poll_interval_s=poll_interval_s,
+        filter_min_cutoff=filter_min_cutoff,
     )
 
 
@@ -443,6 +468,8 @@ def franka7_gello_config(
     start_joints: Sequence[float] | None = None,
     disable_torque_on_start: bool = True,
     max_joint_jump_rad: float | None = DEFAULT_MAX_JOINT_JUMP_RAD,
+    poll_interval_s: float = DEFAULT_POLL_INTERVAL_S,
+    filter_min_cutoff: float | None = None,
 ) -> GelloArmConfig:
     """Create a 7-DOF Franka FR3 GELLO leader arm configuration."""
     _validate_side(side)
@@ -466,6 +493,8 @@ def franka7_gello_config(
         disable_torque_on_start=disable_torque_on_start,
         max_joint_jump_rad=max_joint_jump_rad,
         start_joints=start_q,
+        poll_interval_s=poll_interval_s,
+        filter_min_cutoff=filter_min_cutoff,
     )
 
 
@@ -589,6 +618,10 @@ def save_gello_yaml(path: Path | str, arms: Sequence[GelloArmConfig]) -> Path:
             entry["default_gripped"] = bool(cfg.default_gripped)
         if cfg.mapping_mode is not None:
             entry["mapping_mode"] = cfg.mapping_mode
+        if cfg.poll_interval_s != DEFAULT_POLL_INTERVAL_S:
+            entry["poll_interval_s"] = float(cfg.poll_interval_s)
+        if cfg.filter_min_cutoff is not None:
+            entry["filter_min_cutoff"] = float(cfg.filter_min_cutoff)
         if cfg.gripper is not None:
             entry["gripper"] = {
                 "motor_id": cfg.gripper.motor_id,
@@ -739,6 +772,8 @@ def load_gello_yaml(path: Path | str) -> tuple[GelloArmConfig, ...]:
             max_relative_delta=max_relative_delta,
             default_gripped=default_gripped,
             mapping_mode=mapping_mode,
+            poll_interval_s=entry.get("poll_interval_s", DEFAULT_POLL_INTERVAL_S),
+            filter_min_cutoff=entry.get("filter_min_cutoff"),
         )
         if cfg.side in seen_sides:
             raise ValueError(f"Duplicate arm side {cfg.side!r} in {in_path}")
@@ -1052,7 +1087,7 @@ class GelloArmInput:
         reader_factory: ReaderFactory | None = None,
         bus_factory: BusFactory | None = None,
         default_gripped: bool | None = None,
-        poll_interval_s: float = 0.002,
+        poll_interval_s: float | None = None,
         clock_fn: Callable[[], float] = time.monotonic,
     ) -> None:
         if reader_factory is not None and bus_factory is not None:
@@ -1060,9 +1095,11 @@ class GelloArmInput:
         arm_list = tuple(arms)
         if not arm_list:
             raise ValueError("GelloArmInput requires at least one GelloArmConfig")
-        interval = _validate_real_float(poll_interval_s, "poll_interval_s")
-        if interval < 0.0:
-            raise ValueError("poll_interval_s must be >= 0.0")
+        interval_override: float | None = None
+        if poll_interval_s is not None:
+            interval_override = _validate_real_float(poll_interval_s, "poll_interval_s")
+            if interval_override < 0.0:
+                raise ValueError("poll_interval_s must be >= 0.0")
 
         seen_sides: set[ArmSide] = set()
         port_baudrates: dict[str, int] = {}
@@ -1084,7 +1121,12 @@ class GelloArmInput:
         )
         self._reader_factory = reader_factory
         self._bus_factory = bus_factory
-        self._poll_interval_s = interval
+        self._poll_interval_override_s: float | None = interval_override
+        self._poll_interval_s: float = (
+            interval_override
+            if interval_override is not None
+            else min(cfg.poll_interval_s for cfg in arm_list)
+        )
         self._clock_fn = clock_fn
         self._gripped: dict[ArmSide, bool] = {
             cfg.side: (
@@ -1127,6 +1169,17 @@ class GelloArmInput:
                 cfg.side: cfg.max_relative_delta
                 for cfg in self._arms
                 if cfg.max_relative_delta is not None
+            }
+        )
+
+    @property
+    def side_filter_min_cutoff(self) -> Mapping[ArmSide, float]:
+        """Configured per-side One-Euro min_cutoff in Hz (when present in YAML/config)."""
+        return MappingProxyType(
+            {
+                cfg.side: cfg.filter_min_cutoff
+                for cfg in self._arms
+                if cfg.filter_min_cutoff is not None
             }
         )
 
@@ -1236,10 +1289,15 @@ class GelloArmInput:
 
                 return _read_once
 
+            poller_interval = (
+                self._poll_interval_override_s
+                if self._poll_interval_override_s is not None
+                else cfg.poll_interval_s
+            )
             poller: BackgroundPoller[ArmJointSample] = BackgroundPoller(
                 _make_read_fn(cfg, bus, processor),
                 name=f"gello-{cfg.side}-poller",
-                interval_s=self._poll_interval_s,
+                interval_s=poller_interval,
                 clock_fn=self._clock_fn,
             )
             poller.start()
@@ -1452,6 +1510,7 @@ __all__ = [
     "ADDR_TORQUE_ENABLE",
     "DEFAULT_BAUDRATE",
     "DEFAULT_MAX_JOINT_JUMP_RAD",
+    "DEFAULT_POLL_INTERVAL_S",
     "DEFAULT_STALE_TIMEOUT_S",
     "DYNAMIXEL_PROTOCOL_VERSION",
     "DYNAMIXEL_TICKS_PER_REV",

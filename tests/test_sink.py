@@ -847,3 +847,65 @@ def test_jsonl_input_sidecar_roundtrip(tmp_path: Path) -> None:
         "source": "foot_pedal",
         "payload": {"reason": "drop"},
     }
+
+
+def test_jsonl_input_sidecar_record_command_and_buffered_writes(
+    tmp_path: Path,
+) -> None:
+    sidecar_path = tmp_path / "targets.jsonl"
+    cmd = TeleopCommand(
+        arm_poses={
+            "left_arm": Pose("torso", 0.1, 0.2, 0.3, 0.0, 0.0, 0.0, 1.0),
+        },
+        arm_joints={"right_arm": (0.1, -0.2, 0.3)},
+        hand_joints={"left_hand": (0.4, 0.5, 0.6)},
+    )
+
+    flush_count = 0
+
+    with JsonlInputSidecar(sidecar_path, run_id="cmd-run") as sidecar:
+        fh = sidecar._fh
+        assert fh is not None
+        orig_flush = fh.flush
+
+        class _FlushCounterProxy:
+            def __getattr__(self, name: str) -> Any:
+                return getattr(fh, name)
+
+            def write(self, data: str) -> int:
+                return fh.write(data)
+
+            def flush(self) -> None:
+                nonlocal flush_count
+                flush_count += 1
+                orig_flush()
+
+            def close(self) -> None:
+                fh.close()
+
+        sidecar._fh = _FlushCounterProxy()  # type: ignore[assignment]
+        for i in range(10):
+            sidecar.record_command(10.0 + 0.01 * i, cmd)
+        # No per-line flush on the hot path
+        assert flush_count == 0
+
+    # Close flushes once
+    assert flush_count == 1
+    with pytest.raises(RuntimeError, match="closed"):
+        sidecar.record_command(11.0, cmd)
+
+    records = [
+        json.loads(line)
+        for line in sidecar_path.read_text(encoding="utf-8").splitlines()
+    ]
+    assert records[0]["kind"] == "header"
+    arm_targets = [r for r in records if r["kind"] == "arm_target"]
+    hand_targets = [r for r in records if r["kind"] == "hand_target"]
+    assert len(arm_targets) == 20  # 10 pose + 10 joint
+    assert len(hand_targets) == 10
+    assert arm_targets[0]["group"] == "left_arm"
+    assert arm_targets[0]["pose"]["x"] == pytest.approx(0.1)
+    assert arm_targets[1]["group"] == "right_arm"
+    assert arm_targets[1]["positions"] == pytest.approx([0.1, -0.2, 0.3])
+    assert hand_targets[0]["group"] == "left_hand"
+    assert hand_targets[0]["positions"] == pytest.approx([0.4, 0.5, 0.6])

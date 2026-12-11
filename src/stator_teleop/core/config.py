@@ -29,7 +29,7 @@ class JointArmMappingConfig:
     start_align_tol_rad: float = 0.25
     slew_rate_rad_s: float = 0.0
     input_timeout_s: float = 0.2
-    one_euro: OneEuroConfig = field(
+    one_euro: OneEuroConfig | None = field(
         default_factory=lambda: OneEuroConfig(min_cutoff=2.0, beta=0.3, d_cutoff=1.0)
     )
     mode: JointMappingMode = "absolute"

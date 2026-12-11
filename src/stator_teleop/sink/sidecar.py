@@ -14,6 +14,7 @@ from stator_teleop.core import (
     HandInputFrame,
     HandInputSample,
     HumanHandFrame,
+    TeleopCommand,
     TriggerEvent,
 )
 
@@ -42,6 +43,7 @@ class JsonlInputSidecar:
                 "metadata": dict(metadata) if metadata is not None else {},
             }
         )
+        self.flush()
 
     @property
     def path(self) -> Path:
@@ -67,7 +69,11 @@ class JsonlInputSidecar:
             if self._fh is None:
                 raise RuntimeError("JsonlInputSidecar is closed")
             self._fh.write(line)
-            self._fh.flush()
+
+    def flush(self) -> None:
+        with self._lock:
+            if self._fh is not None:
+                self._fh.flush()
 
     def write_arm(self, sample: ArmInputFrame) -> None:
         if isinstance(sample, ArmInputSample):
@@ -151,6 +157,48 @@ class JsonlInputSidecar:
                 "payload": dict(event.payload),
             }
         )
+
+    def record_command(self, stamp_s: float, command: TeleopCommand) -> None:
+        """Record dispatched arm and hand targets without flushing on every line."""
+        if self._fh is None:
+            raise RuntimeError("JsonlInputSidecar is closed")
+        stamp = float(stamp_s)
+        for group, pose in command.arm_poses.items():
+            self._write_record(
+                {
+                    "kind": "arm_target",
+                    "group": group,
+                    "stamp_s": stamp,
+                    "pose": {
+                        "frame_id": pose.frame_id,
+                        "x": float(pose.x),
+                        "y": float(pose.y),
+                        "z": float(pose.z),
+                        "qx": float(pose.qx),
+                        "qy": float(pose.qy),
+                        "qz": float(pose.qz),
+                        "qw": float(pose.qw),
+                    },
+                }
+            )
+        for group, positions in command.arm_joints.items():
+            self._write_record(
+                {
+                    "kind": "arm_target",
+                    "group": group,
+                    "stamp_s": stamp,
+                    "positions": [float(v) for v in positions],
+                }
+            )
+        for group, positions in command.hand_joints.items():
+            self._write_record(
+                {
+                    "kind": "hand_target",
+                    "group": group,
+                    "stamp_s": stamp,
+                    "positions": [float(v) for v in positions],
+                }
+            )
 
     def close(self) -> None:
         with self._lock:

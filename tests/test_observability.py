@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 import json
 from pathlib import Path
 import threading
@@ -857,3 +857,110 @@ class TestSessionSnapshotAndTraceScope:
             assert snap.arms["left"].mapping_mode == "incremental"
         finally:
             session.close()
+
+    def test_exit_stats_capture_loop_and_servo_telemetry_before_sink_close(
+        self,
+    ) -> None:
+        class _ClosingClearsServoSink(_ObsFakeSink):
+            def __init__(self) -> None:
+                super().__init__()
+                self.servo = ServoTelemetry(
+                    frames_sent=12,
+                    accepted_count=11,
+                    rejected_count=1,
+                    avg_rtt_ms=1.75,
+                    p99_rtt_ms=3.4,
+                    max_rtt_ms=4.1,
+                    last_rtt_ms=1.5,
+                    max_gap_ms=19.2,
+                )
+                self._closed = False
+
+            def servo_stats(self) -> ServoTelemetry | None:
+                return None if self._closed else self.servo
+
+            def close(self) -> None:
+                self._closed = True
+
+        sink = _ClosingClearsServoSink()
+        config = SessionConfig(
+            target="127.0.0.1:50051",
+            rate_hz=50.0,
+            joint_arm_mapping=JointArmMappingConfig(mode="relative", one_euro=None),
+        )
+        session = TeleopSession(
+            FRANKA_WUJI_PROFILE,
+            config,
+            sink,
+            arm_input=_ObsFakeJointArmInput(),
+            hand_input=_ObsFakeHandInput(),
+        )
+
+        # Fake clock that triggers at least one overrun
+        clock_vals = iter([0.0, 0.0, 0.05, 0.05, 0.055, 0.055, 0.06, 0.06])
+        stats = session.run(
+            max_ticks=3,
+            sleep_fn=lambda _dt: None,
+            clock_fn=lambda: next(clock_vals, 0.1),
+        )
+        assert sink._closed is True
+
+        payload = asdict(stats)
+        assert payload["ticks"] == 3
+        assert payload["actual_hz"] > 0.0
+        assert payload["step_ms_avg"] >= 0.0
+        assert payload["step_ms_max"] >= payload["step_ms_avg"]
+        assert payload["overrun_count"] >= 1
+        assert payload["servo_frames_sent"] == 12
+        assert payload["servo_rejected"] == 1
+        assert payload["servo_avg_rtt_ms"] == pytest.approx(1.75)
+        assert payload["servo_p99_rtt_ms"] == pytest.approx(3.4)
+        assert payload["servo_max_gap_ms"] == pytest.approx(19.2)
+
+    def test_sidecar_records_arm_target_and_hand_target_alongside_inputs(
+        self, tmp_path: Path
+    ) -> None:
+        sink = _ObsFakeSink()
+        config = SessionConfig(
+            target="127.0.0.1:50051",
+            rate_hz=60.0,
+            joint_arm_mapping=JointArmMappingConfig(mode="relative", one_euro=None),
+            recording=RecordingConfig(
+                enabled=True,
+                run_id="ep_targets_01",
+                sidecar_dir=tmp_path,
+            ),
+        )
+        session = TeleopSession(
+            FRANKA_WUJI_PROFILE,
+            config,
+            sink,
+            arm_input=_ObsFakeJointArmInput(),
+            hand_input=_ObsFakeHandInput(),
+        )
+        session.run(
+            max_ticks=3,
+            sleep_fn=lambda _dt: None,
+        )
+
+        sidecar_path = tmp_path / "ep_targets_01.jsonl"
+        records = [
+            json.loads(line)
+            for line in sidecar_path.read_text(encoding="utf-8").splitlines()
+        ]
+        kinds = [r["kind"] for r in records]
+        assert "arm_joint" in kinds
+        assert "hand" in kinds
+        assert "arm_target" in kinds
+        assert "hand_target" in kinds
+
+        arm_targets = [r for r in records if r["kind"] == "arm_target"]
+        hand_targets = [r for r in records if r["kind"] == "hand_target"]
+        assert any(
+            r["group"] == "left_arm" and len(r["positions"]) == 7 for r in arm_targets
+        )
+        assert any(
+            r["group"] == "left_hand"
+            and len(r["positions"]) == len(WUJI_UNPREFIXED_JOINTS)
+            for r in hand_targets
+        )

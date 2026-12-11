@@ -1124,6 +1124,256 @@ class TestGelloYamlAndCli:
         assert isinstance(arm_in, GelloArmInput)
         assert arm_in._arms[0].port == "/dev/ttyUSB9"
 
+    def test_poll_interval_and_filter_min_cutoff_yaml_and_defaults(
+        self, tmp_path: Path
+    ) -> None:
+        from stator_teleop.inputs.gello import DEFAULT_POLL_INTERVAL_S
+
+        assert DEFAULT_POLL_INTERVAL_S == pytest.approx(0.0002)
+        default_cfg = franka7_gello_config("left", port="/dev/ttyUSB0")
+        assert default_cfg.poll_interval_s == pytest.approx(0.0002)
+        assert default_cfg.filter_min_cutoff is None
+
+        default_adapter = GelloArmInput((default_cfg,))
+        assert default_adapter._poll_interval_s == pytest.approx(0.0002)
+
+        yaml_path = tmp_path / "gello_latency.yaml"
+        yaml_path.write_text(
+            "\n".join(
+                [
+                    "arms:",
+                    "  - side: left",
+                    "    port: /dev/ttyUSB0",
+                    "    joint_ids: [1, 2]",
+                    "    joint_signs: [1, -1]",
+                    "    joint_offsets: [0.0, 0.0]",
+                    "    poll_interval_s: 0.0005",
+                    "    filter_min_cutoff: 4.5",
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        arms = load_gello_yaml(yaml_path)
+        assert arms[0].poll_interval_s == pytest.approx(0.0005)
+        assert arms[0].filter_min_cutoff == pytest.approx(4.5)
+
+        roundtrip = tmp_path / "roundtrip_latency.yaml"
+        save_gello_yaml(roundtrip, arms)
+        assert load_gello_yaml(roundtrip) == arms
+
+        bus = _StepMockBus()
+        adapter = GelloArmInput.from_yaml(yaml_path, bus_factory=lambda _c: bus)
+        assert adapter._poll_interval_s == pytest.approx(0.0005)
+        assert adapter.side_filter_min_cutoff == {"left": 4.5}
+        adapter.start()
+        try:
+            assert adapter._pollers["left"]._interval_s == pytest.approx(0.0005)
+        finally:
+            adapter.close()
+
+        with pytest.raises(ValueError, match="poll_interval_s"):
+            GelloArmConfig(
+                side="left",
+                joint_ids=(1,),
+                joint_names=("j1",),
+                joint_signs=(1.0,),
+                joint_offsets_rad=(0.0,),
+                poll_interval_s=-0.001,
+            )
+        with pytest.raises(ValueError, match="filter_min_cutoff"):
+            GelloArmConfig(
+                side="left",
+                joint_ids=(1,),
+                joint_names=("j1",),
+                joint_signs=(1.0,),
+                joint_offsets_rad=(0.0,),
+                filter_min_cutoff=-1.0,
+            )
+
+    def test_cli_run_joint_filter_cutoff_defaults_and_overrides(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        from stator_teleop.core import OneEuroConfig
+
+        cfg_path = tmp_path / "gello_filter.yaml"
+        save_gello_yaml(cfg_path, (franka7_gello_config("left", port="/dev/ttyUSB9"),))
+
+        yaml_cutoff_path = tmp_path / "gello_yaml_cutoff.yaml"
+        save_gello_yaml(
+            yaml_cutoff_path,
+            (franka7_gello_config("left", port="/dev/ttyUSB9", filter_min_cutoff=3.5),),
+        )
+
+        captured_configs: list[Any] = []
+
+        class _FakeSink:
+            def __init__(self, **_kwargs: Any) -> None:
+                pass
+
+        class _FakeSession:
+            def __init__(
+                self, _profile: Any, cfg: Any, _sink: Any, **_kwargs: Any
+            ) -> None:
+                captured_configs.append(cfg)
+
+            def run(self, **_kwargs: Any) -> Any:
+                from dataclasses import dataclass
+
+                @dataclass
+                class _Stats:
+                    ticks: int = 0
+
+                return _Stats()
+
+        monkeypatch.setattr(cli_main_module, "StatorControlSink", _FakeSink)
+        monkeypatch.setattr(cli_main_module, "TeleopSession", _FakeSession)
+
+        # 1. --arm-input gello defaults to One-Euro disabled (None)
+        assert (
+            cli_main(
+                [
+                    "run",
+                    "--profile",
+                    "franka-wuji",
+                    "--arm-input",
+                    "gello",
+                    "--gello-config",
+                    str(cfg_path),
+                    "--max-ticks",
+                    "1",
+                ]
+            )
+            == 0
+        )
+        capsys.readouterr()
+        assert captured_configs[-1].joint_arm_mapping.one_euro is None
+
+        # 2. --arm-input gello --joint-filter-cutoff 5.0 re-enables filter at 5.0 Hz
+        assert (
+            cli_main(
+                [
+                    "run",
+                    "--profile",
+                    "franka-wuji",
+                    "--arm-input",
+                    "gello",
+                    "--gello-config",
+                    str(cfg_path),
+                    "--joint-filter-cutoff",
+                    "5.0",
+                    "--max-ticks",
+                    "1",
+                ]
+            )
+            == 0
+        )
+        capsys.readouterr()
+        assert captured_configs[-1].joint_arm_mapping.one_euro == OneEuroConfig(
+            min_cutoff=5.0, beta=0.3, d_cutoff=1.0
+        )
+
+        # 3. Non-GELLO joint input keeps 2.0 Hz default unless overridden to 0.0
+        assert (
+            cli_main(
+                [
+                    "run",
+                    "--profile",
+                    "franka-wuji",
+                    "--arm-input",
+                    "synthetic-joint",
+                    "--max-ticks",
+                    "1",
+                ]
+            )
+            == 0
+        )
+        capsys.readouterr()
+        assert captured_configs[-1].joint_arm_mapping.one_euro == OneEuroConfig(
+            min_cutoff=2.0, beta=0.3, d_cutoff=1.0
+        )
+
+        assert (
+            cli_main(
+                [
+                    "run",
+                    "--profile",
+                    "franka-wuji",
+                    "--arm-input",
+                    "synthetic-joint",
+                    "--joint-filter-cutoff",
+                    "0.0",
+                    "--max-ticks",
+                    "1",
+                ]
+            )
+            == 0
+        )
+        capsys.readouterr()
+        assert captured_configs[-1].joint_arm_mapping.one_euro is None
+
+        # 4. Per-arm YAML filter_min_cutoff applies when CLI flag omitted, overridden by CLI flag
+        assert (
+            cli_main(
+                [
+                    "run",
+                    "--profile",
+                    "franka-wuji",
+                    "--arm-input",
+                    "gello",
+                    "--gello-config",
+                    str(yaml_cutoff_path),
+                    "--max-ticks",
+                    "1",
+                ]
+            )
+            == 0
+        )
+        capsys.readouterr()
+        assert captured_configs[-1].joint_arm_mapping_overrides[
+            "left"
+        ].one_euro == OneEuroConfig(min_cutoff=3.5, beta=0.3, d_cutoff=1.0)
+
+        assert (
+            cli_main(
+                [
+                    "run",
+                    "--profile",
+                    "franka-wuji",
+                    "--arm-input",
+                    "gello",
+                    "--gello-config",
+                    str(yaml_cutoff_path),
+                    "--joint-filter-cutoff",
+                    "0.0",
+                    "--max-ticks",
+                    "1",
+                ]
+            )
+            == 0
+        )
+        capsys.readouterr()
+        assert captured_configs[-1].joint_arm_mapping_overrides["left"].one_euro is None
+
+        # 5. Negative cutoff rejected
+        with pytest.raises(ValueError, match="joint-filter-cutoff"):
+            cli_main(
+                [
+                    "run",
+                    "--profile",
+                    "franka-wuji",
+                    "--arm-input",
+                    "gello",
+                    "--gello-config",
+                    str(cfg_path),
+                    "--joint-filter-cutoff",
+                    "-1.0",
+                ]
+            )
+
 
 class TestSyntheticJointArmInput:
     def test_starts_at_exact_base_q_and_oscillates_within_amplitude(self) -> None:

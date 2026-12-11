@@ -27,6 +27,7 @@ from stator_teleop.core import (
     HandTelemetry,
     InputHealth,
     LoopTelemetry,
+    OneEuroConfig,
     Pose,
     ServoTelemetry,
     SessionConfig,
@@ -91,6 +92,15 @@ class SessionStats:
     lease_epoch: int = 0
     trace_id: str = ""
     recording_runs: list[dict[str, Any]] = field(default_factory=list)
+    actual_hz: float = 0.0
+    step_ms_avg: float = 0.0
+    step_ms_max: float = 0.0
+    overrun_count: int = 0
+    servo_frames_sent: int = 0
+    servo_rejected: int = 0
+    servo_avg_rtt_ms: float = 0.0
+    servo_p99_rtt_ms: float = 0.0
+    servo_max_gap_ms: float = 0.0
 
 
 class TeleopSession:
@@ -130,6 +140,7 @@ class TeleopSession:
         self._arm_mappers: dict[ArmSide, IncrementalArmMapper | JointArmMapper] = {}
         side_sens = getattr(arm_input, "side_joint_sensitivity", None)
         side_max_delta = getattr(arm_input, "side_max_relative_delta", None)
+        side_filter_cutoff = getattr(arm_input, "side_filter_min_cutoff", None)
         for side, arm_prof in profile.arms.items():
             if arm_prof.control_space == "joint":
                 dof = len(arm_prof.joint_names)
@@ -159,12 +170,27 @@ class TeleopSession:
                             else None
                         )
                     )
+                    one_euro = side_joint_cfg.one_euro
+                    if (
+                        isinstance(side_filter_cutoff, Mapping)
+                        and side in side_filter_cutoff
+                    ):
+                        cutoff = float(side_filter_cutoff[side])
+                        one_euro = (
+                            None
+                            if cutoff <= 0.0
+                            else OneEuroConfig(
+                                min_cutoff=cutoff, beta=0.3, d_cutoff=1.0
+                            )
+                        )
                     if (
                         sens is not side_joint_cfg.joint_sensitivity
                         or max_delta is not side_joint_cfg.max_relative_delta_rad
+                        or one_euro != side_joint_cfg.one_euro
                     ):
                         side_joint_cfg = replace(
                             side_joint_cfg,
+                            one_euro=one_euro,
                             joint_sensitivity=sens,
                             max_relative_delta_rad=max_delta,
                         )
@@ -1610,6 +1636,8 @@ class TeleopSession:
                         return TeleopCommand()
                     return None
                 self.stats.commands_sent += 1
+                if self.sidecar is not None and not self.sidecar.closed:
+                    self.sidecar.record_command(tick_s, cmd)
                 return cmd
             return None
         finally:
@@ -1948,10 +1976,27 @@ class TeleopSession:
 
         return res
 
+    def _finalize_exit_telemetry(self) -> None:
+        try:
+            snap = self.snapshot()
+        except Exception:
+            return
+        self.stats.actual_hz = float(snap.loop.actual_hz)
+        self.stats.step_ms_avg = float(snap.loop.step_ms_avg)
+        self.stats.step_ms_max = float(snap.loop.step_ms_max)
+        self.stats.overrun_count = int(snap.loop.overrun_count)
+        if snap.servo is not None:
+            self.stats.servo_frames_sent = int(snap.servo.frames_sent)
+            self.stats.servo_rejected = int(snap.servo.rejected_count)
+            self.stats.servo_avg_rtt_ms = float(snap.servo.avg_rtt_ms)
+            self.stats.servo_p99_rtt_ms = float(snap.servo.p99_rtt_ms)
+            self.stats.servo_max_gap_ms = float(snap.servo.max_gap_ms)
+
     def close(self) -> None:
         if self._closed:
             self.phase = "stopped"
             return
+        self._finalize_exit_telemetry()
         self._closed = True
         with self._worker_lock:
             self._connect_generation += 1

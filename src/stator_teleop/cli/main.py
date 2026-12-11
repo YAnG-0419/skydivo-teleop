@@ -19,6 +19,7 @@ from stator_teleop.core import (
     ArmSide,
     EmbodimentProfile,
     JointArmMappingConfig,
+    OneEuroConfig,
     RecordingConfig,
     SessionConfig,
     get_profile,
@@ -255,6 +256,22 @@ def _load_retargeter_config_yaml(
     return dict(raw), {}
 
 
+def _resolve_joint_one_euro(
+    cutoff_hz: float | None, *, arm_input_kind: str
+) -> OneEuroConfig | None:
+    """Resolve joint-space One-Euro config (defaults disabled for GELLO inputs)."""
+    if cutoff_hz is None:
+        if arm_input_kind.startswith("gello"):
+            return None
+        return OneEuroConfig(min_cutoff=2.0, beta=0.3, d_cutoff=1.0)
+    val = float(cutoff_hz)
+    if not math.isfinite(val) or val < 0.0:
+        raise ValueError("--joint-filter-cutoff must be finite and >= 0.0")
+    if val <= 0.0:
+        return None
+    return OneEuroConfig(min_cutoff=val, beta=0.3, d_cutoff=1.0)
+
+
 def _cmd_run(args: argparse.Namespace) -> int:
     profile = get_profile(args.profile)
     retargeter_overrides: dict[ArmSide, str] = {}
@@ -292,24 +309,41 @@ def _cmd_run(args: argparse.Namespace) -> int:
         keyboard_echo=not use_tui,
     )
 
+    cli_joint_cutoff = getattr(args, "joint_filter_cutoff", None)
+    base_one_euro = _resolve_joint_one_euro(
+        cli_joint_cutoff, arm_input_kind=args.arm_input
+    )
     base_joint_cfg = JointArmMappingConfig(
         start_align_tol_rad=args.align_tol_rad,
         slew_rate_rad_s=args.slew_rate_rad_s,
+        one_euro=base_one_euro,
         mode=getattr(args, "joint_mode", "absolute"),
         max_target_velocity_rad_s=getattr(args, "max_target_velocity", 0.0),
     )
     joint_overrides: dict[ArmSide, JointArmMappingConfig] = {}
     if isinstance(arm_input, GelloArmInput):
         for side, gello_cfg in arm_input.arm_configs.items():
+            side_one_euro = base_joint_cfg.one_euro
+            if cli_joint_cutoff is None and gello_cfg.filter_min_cutoff is not None:
+                side_one_euro = (
+                    None
+                    if gello_cfg.filter_min_cutoff <= 0.0
+                    else OneEuroConfig(
+                        min_cutoff=gello_cfg.filter_min_cutoff,
+                        beta=0.3,
+                        d_cutoff=1.0,
+                    )
+                )
             if (
                 gello_cfg.joint_sensitivity is not None
                 or gello_cfg.max_relative_delta is not None
+                or gello_cfg.filter_min_cutoff is not None
             ):
                 joint_overrides[side] = JointArmMappingConfig(
                     start_align_tol_rad=base_joint_cfg.start_align_tol_rad,
                     slew_rate_rad_s=base_joint_cfg.slew_rate_rad_s,
                     input_timeout_s=base_joint_cfg.input_timeout_s,
-                    one_euro=base_joint_cfg.one_euro,
+                    one_euro=side_one_euro,
                     mode=base_joint_cfg.mode,
                     joint_sensitivity=gello_cfg.joint_sensitivity,
                     max_relative_delta_rad=gello_cfg.max_relative_delta,
@@ -887,6 +921,15 @@ def build_parser() -> argparse.ArgumentParser:
         choices=("absolute", "relative"),
         default="absolute",
         help="Joint-space leader mapping mode: absolute or relative incremental (default: absolute).",
+    )
+    run_parser.add_argument(
+        "--joint-filter-cutoff",
+        type=float,
+        default=None,
+        help=(
+            "Joint-space One-Euro min_cutoff in Hz (0.0 disables filtering for 0 ms lag; "
+            "default: 0.0/disabled for GELLO inputs, 2.0 for other inputs)."
+        ),
     )
     run_parser.add_argument(
         "--max-target-velocity",

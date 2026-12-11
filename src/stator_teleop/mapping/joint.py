@@ -91,7 +91,15 @@ class JointArmMapper:
 
         self.config = config
         self._dof = dof
-        self._filter = OneEuroVectorFilter(config.one_euro, dim=dof)
+        self._filter: OneEuroVectorFilter | None
+        if config.one_euro is None:
+            self._filter = None
+        elif not math.isfinite(config.one_euro.min_cutoff):
+            raise ValueError("OneEuroConfig.min_cutoff must be finite")
+        elif config.one_euro.min_cutoff <= 0.0:
+            self._filter = None
+        else:
+            self._filter = OneEuroVectorFilter(config.one_euro, dim=dof)
         self._state: ArmState = "clutched"
         self._last_align_error_rad: float | None = None
         self._slew_q: np.ndarray | None = None
@@ -159,7 +167,8 @@ class JointArmMapper:
         self._clamped_limits = False
         self._slew_clamped = False
         self._delta_clamped = False
-        self._filter.reset()
+        if self._filter is not None:
+            self._filter.reset()
 
     def reset(self) -> None:
         self._clear_tracking()
@@ -236,7 +245,9 @@ class JointArmMapper:
     def _filter_sample(
         self, sample: ArmJointSample, value_q: np.ndarray, now_s: float
     ) -> np.ndarray:
-        if self._last_sample_stamp_s is None or self._last_filtered_q is None:
+        if self._filter is None:
+            filtered = value_q.copy()
+        elif self._last_sample_stamp_s is None or self._last_filtered_q is None:
             filtered = self._filter.filter(value_q, 0.0)
         elif (
             sample.stamp_s == self._last_sample_stamp_s
@@ -263,7 +274,9 @@ class JointArmMapper:
         *,
         clamp_output: bool = True,
     ) -> tuple[float, ...]:
-        seeded = self._filter.seed(seed_q)
+        seeded = (
+            self._filter.seed(seed_q) if self._filter is not None else seed_q.copy()
+        )
         self._slew_q = None
         self._last_slew_now_s = None
         self._last_sample_stamp_s = float(sample.stamp_s)
