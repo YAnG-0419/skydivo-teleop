@@ -44,6 +44,9 @@ class RecordingConfig:
     enabled: bool = False
     run_id: str | None = None
     collection_mode: str = "teleop"
+    task: str | None = None
+    task_id: str | None = None
+    operator_id: str | None = None
     tags: Mapping[str, str] = field(default_factory=dict)
     metadata: Mapping[str, Any] = field(default_factory=dict)
     sidecar_dir: Path | None = None

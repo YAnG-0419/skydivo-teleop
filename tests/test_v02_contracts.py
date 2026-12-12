@@ -1208,7 +1208,10 @@ def test_hand_retargeter_per_side_override_config_reset_and_episode_metadata(
                     "right": "linker_g20-skeleton",
                 },
                 "side_configs": {"left": {"scale": 2.0, "bias": 0.05}},
-            }
+            },
+            "teleop_sidecar_path": str(
+                (tmp_path / "sidecars" / "ep_retarget_meta.jsonl").resolve()
+            ),
         }
 
         session.start_episode(run_id="ep_retarget_meta_2")

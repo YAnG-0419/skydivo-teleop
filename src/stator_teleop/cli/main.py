@@ -436,6 +436,9 @@ def _cmd_run(args: argparse.Namespace) -> int:
             enabled=args.record,
             run_id=args.run_id,
             collection_mode=args.collection_mode,
+            task=getattr(args, "task", None),
+            task_id=getattr(args, "task_id", None),
+            operator_id=getattr(args, "operator_id", None),
             sidecar_dir=args.sidecar_dir,
         ),
     )
@@ -949,6 +952,21 @@ def build_parser() -> argparse.ArgumentParser:
         "--collection-mode",
         default="teleop",
         help="Bronze recording collection mode (default: teleop).",
+    )
+    run_parser.add_argument(
+        "--task",
+        default=None,
+        help="Optional human-readable task name or instruction forwarded to recorder.start.",
+    )
+    run_parser.add_argument(
+        "--task-id",
+        default=None,
+        help="Optional stable task identifier forwarded to recorder.start.",
+    )
+    run_parser.add_argument(
+        "--operator-id",
+        default=None,
+        help="Optional operator identifier forwarded to recorder.start.",
     )
     run_parser.add_argument(
         "--sidecar-dir",

@@ -51,6 +51,9 @@ class ControlSink(Protocol):
         *,
         run_id: str | None = None,
         collection_mode: str = "teleop",
+        task: str | None = None,
+        task_id: str | None = None,
+        operator_id: str | None = None,
         tags: Mapping[str, str] | None = None,
         metadata: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]: ...

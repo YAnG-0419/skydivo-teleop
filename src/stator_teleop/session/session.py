@@ -56,6 +56,36 @@ def _trace_scope_cm(trace_id: str) -> AbstractContextManager[str]:
     return trace_scope(trace_id)
 
 
+def _normalize_marker_source(source: str | None) -> str:
+    if not source:
+        return "trigger"
+    if source in ("usb_pedal", "pedal", "foot_pedal"):
+        return "pedal"
+    if source in ("keyboard", "kb"):
+        return "keyboard"
+    return source
+
+
+def _side_label(sides: Sequence[ArmSide], *, explicit: ArmSide | None = None) -> str:
+    if explicit is not None:
+        return explicit
+    unique = tuple(dict.fromkeys(sides))
+    if len(unique) == 1:
+        return unique[0]
+    return "both"
+
+
+def _sides_from_arm_tools(tool_names: Sequence[str]) -> tuple[ArmSide, ...]:
+    sides: list[ArmSide] = []
+    for name in tool_names:
+        parts = name.split(".")
+        if len(parts) >= 3 and parts[0] == "arm" and parts[1] in ("left", "right"):
+            side: ArmSide = "left" if parts[1] == "left" else "right"
+            if side not in sides:
+                sides.append(side)
+    return tuple(sides)
+
+
 @dataclass(frozen=True, slots=True)
 class _ConnectResult:
     ok: bool
@@ -256,6 +286,12 @@ class TeleopSession:
         self._tool_in_flight: bool = False
         self._tool_thread: threading.Thread | None = None
         self._tool_result: _ToolActionResult | None = None
+        self._marker_cond = threading.Condition()
+        self._marker_queue: deque[tuple[str, dict[str, Any], str] | None] = deque()
+        self._marker_in_flight: int = 0
+        self._marker_thread: threading.Thread | None = None
+        self._marker_stopped: bool = False
+        self._marker_max_queue: int = 256
 
         self._events: deque[EventEntry] = deque(maxlen=50)
         self._step_ms_sum: float = 0.0
@@ -654,14 +690,32 @@ class TeleopSession:
 
         any_ok = any(o.ok for o in result.outcomes)
         all_ok = bool(result.outcomes) and all(o.ok for o in result.outcomes)
+        action_sides = _sides_from_arm_tools([o.tool_name for o in result.outcomes])
+        side_label = _side_label(action_sides)
         if result.action == "recover_arms":
+            was_free_drive = self._free_drive_active
             if any_ok:
                 with self._telemetry_lock:
                     self._free_drive_active = False
+            self._emit_recording_marker(
+                "arm_recovery_completed",
+                {"side": side_label, "ok": all_ok},
+            )
+            if was_free_drive and any_ok:
+                self._emit_recording_marker(
+                    "free_drive_exited",
+                    {"side": side_label, "ok": all_ok},
+                )
         elif result.action == "teach_on":
             if any_ok:
+                was_free_drive = self._free_drive_active
                 with self._telemetry_lock:
                     self._free_drive_active = True
+                if not was_free_drive:
+                    self._emit_recording_marker(
+                        "free_drive_entered",
+                        {"side": side_label, "ok": all_ok},
+                    )
                 if all_ok:
                     self._record_event(
                         "INFO",
@@ -676,9 +730,15 @@ class TeleopSession:
                     )
         elif result.action == "teach_off":
             if all_ok:
+                was_free_drive = self._free_drive_active
                 with self._telemetry_lock:
                     self._free_drive_active = False
                 self._clutch_arms_locally()
+                if was_free_drive:
+                    self._emit_recording_marker(
+                        "free_drive_exited",
+                        {"side": side_label, "ok": True},
+                    )
                 self._record_event(
                     "INFO",
                     "teach",
@@ -698,6 +758,7 @@ class TeleopSession:
             return
         self._clutch_all_locally()
         if self.recording_active:
+            self._discard_queued_markers()
             if self.sidecar is not None:
                 try:
                     self.sidecar.close()
@@ -823,10 +884,108 @@ class TeleopSession:
         with self._telemetry_lock:
             self._events.append(entry)
 
+    def _ensure_marker_worker_locked(self) -> None:
+        if self._marker_thread is not None and self._marker_thread.is_alive():
+            return
+        thread = threading.Thread(
+            target=self._marker_worker,
+            name="teleop-recorder-mark",
+            daemon=True,
+        )
+        self._marker_thread = thread
+        thread.start()
+
+    def _marker_worker(self) -> None:
+        while True:
+            with self._marker_cond:
+                while not self._marker_queue:
+                    self._marker_cond.wait()
+                item = self._marker_queue.popleft()
+            if item is None:
+                return
+            kind, data, trace_id = item
+            try:
+                with _trace_scope_cm(trace_id):
+                    self.sink.mark_recording(kind, data)
+            except Exception as exc:
+                logger.warning("Failed to emit recording marker %r: %s", kind, exc)
+                self._record_event(
+                    "WARN",
+                    "recorder",
+                    f"Marker {kind} failed: {exc}",
+                )
+            finally:
+                with self._marker_cond:
+                    self._marker_in_flight = max(0, self._marker_in_flight - 1)
+                    if self._marker_in_flight == 0:
+                        self._marker_cond.notify_all()
+
+    def _emit_recording_marker(
+        self, kind: str, payload: Mapping[str, Any] | None = None
+    ) -> None:
+        if not self.recording_active or self._connection_state != "connected":
+            return
+        trace_id = self._ensure_trace_id()
+        data = dict(payload or {})
+        with self._marker_cond:
+            if self._marker_stopped:
+                return
+            if len(self._marker_queue) >= self._marker_max_queue:
+                logger.warning(
+                    "Dropping recording marker %r: marker queue full (%d)",
+                    kind,
+                    self._marker_max_queue,
+                )
+                return
+            self._ensure_marker_worker_locked()
+            self._marker_queue.append((kind, data, trace_id))
+            self._marker_in_flight += 1
+            self._marker_cond.notify_all()
+
+    def _flush_markers(self, timeout_s: float = 1.0) -> bool:
+        deadline = time.monotonic() + max(0.0, timeout_s)
+        with self._marker_cond:
+            while self._marker_in_flight > 0:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.0:
+                    return False
+                self._marker_cond.wait(timeout=remaining)
+            return True
+
+    def _discard_queued_markers(self) -> None:
+        with self._marker_cond:
+            dropped = 0
+            kept: deque[tuple[str, dict[str, Any], str] | None] = deque()
+            for item in self._marker_queue:
+                if item is None:
+                    kept.append(None)
+                else:
+                    dropped += 1
+            self._marker_queue = kept
+            if dropped:
+                self._marker_in_flight = max(0, self._marker_in_flight - dropped)
+                self._marker_cond.notify_all()
+
+    def _stop_marker_worker(self, timeout_s: float = 0.5) -> None:
+        with self._marker_cond:
+            self._marker_stopped = True
+            worker = self._marker_thread
+            if worker is None:
+                return
+            self._marker_queue.append(None)
+            self._marker_cond.notify_all()
+        if worker.is_alive():
+            worker.join(timeout=timeout_s)
+        with self._marker_cond:
+            if self._marker_thread is worker and not worker.is_alive():
+                self._marker_thread = None
+
     def start(self) -> None:
         if self.phase in ("running", "connecting"):
             return
         self._closed = False
+        with self._marker_cond:
+            self._marker_stopped = False
         trace_id = self._ensure_trace_id()
 
         if self._arm_input is not None:
@@ -912,38 +1071,66 @@ class TeleopSession:
     def _engage_clutch(
         self, event: TriggerEvent, *, tick_s: float | None = None
     ) -> None:
-        now_s = event.stamp_s if tick_s is None else tick_s
+        del tick_s
         sides = self._target_sides(event.side)
+        transitioned = False
         if event.side is None:
+            if not sides and (
+                not self._global_pedal_clutched
+                or (not self._hands_independent and self._hand_only_disengaged)
+            ):
+                transitioned = True
             self._global_pedal_clutched = True
             if not self._hands_independent:
                 self._hand_only_disengaged = False
         for side in sides:
-            self._clutch_override[side] = True
             mapper = self._arm_mappers[side]
+            if not self._clutch_override[side] and mapper.state not in (
+                "aligning",
+                "engaged",
+            ):
+                transitioned = True
+            self._clutch_override[side] = True
             if mapper.state != "engaged":
                 mapper.begin_align()
-        if self.recording_active:
-            try:
-                self.sink.mark_recording(
-                    "clutch_engage",
-                    {"source": event.source, "side": event.side},
+        if transitioned:
+            target = (
+                "hand"
+                if (
+                    self._arm_input is None
+                    and self._hand_input is not None
+                    and not self._hands_independent
                 )
-            except Exception as exc:
-                self._handle_sink_error(
-                    exc, tick_s=now_s, context="mark_recording", clutch_arms=False
-                )
+                else "arm"
+            )
+            self._emit_recording_marker(
+                "clutch_engaged",
+                {
+                    "side": _side_label(sides, explicit=event.side),
+                    "target": target,
+                    "source": _normalize_marker_source(event.source),
+                },
+            )
 
     def _release_clutch(
         self, event: TriggerEvent, *, tick_s: float | None = None
     ) -> None:
         now_s = event.stamp_s if tick_s is None else tick_s
         sides = self._target_sides(event.side)
+        transitioned = False
         for side in sides:
+            mapper = self._arm_mappers[side]
+            if self._clutch_override[side] or mapper.state in ("aligning", "engaged"):
+                transitioned = True
             self._clutch_override[side] = False
             self.grip_released[side] = False
-            self._arm_mappers[side].set_clutched()
+            mapper.set_clutched()
         if event.side is None:
+            if not sides and (
+                self._global_pedal_clutched
+                or (not self._hands_independent and not self._hand_only_disengaged)
+            ):
+                transitioned = True
             self._global_pedal_clutched = False
             if not self._hands_independent:
                 self._hand_only_disengaged = True
@@ -966,16 +1153,24 @@ class TeleopSession:
         if include_hands:
             self._reset_hand_retargeters(None if event.side is None else (event.side,))
 
-        if self.recording_active:
-            try:
-                self.sink.mark_recording(
-                    "clutch_release",
-                    {"source": event.source, "side": event.side},
+        if transitioned:
+            target = (
+                "hand"
+                if (
+                    self._arm_input is None
+                    and self._hand_input is not None
+                    and not self._hands_independent
                 )
-            except Exception as exc:
-                self._handle_sink_error(
-                    exc, tick_s=now_s, context="mark_recording", clutch_arms=False
-                )
+                else "arm"
+            )
+            self._emit_recording_marker(
+                "clutch_paused",
+                {
+                    "side": _side_label(sides, explicit=event.side),
+                    "target": target,
+                    "source": _normalize_marker_source(event.source),
+                },
+            )
 
     def _handle_trigger(
         self, event: TriggerEvent, *, tick_s: float | None = None
@@ -1045,6 +1240,13 @@ class TeleopSession:
                 "INFO",
                 source,
                 f"Recovering arms ({', '.join(recover_tools)})...",
+            )
+            self._emit_recording_marker(
+                "arm_recovery_started",
+                {
+                    "side": _side_label(_sides_from_arm_tools(recover_tools)),
+                    "source": _normalize_marker_source(source),
+                },
             )
             self._launch_tool_worker(
                 action="recover_arms",
@@ -1174,22 +1376,20 @@ class TeleopSession:
                     self._engage_clutch(side_event, tick_s=now_s)
         elif kind == "hand_clutch_toggle":
             self._hands_independent = True
+            hand_side_label = _side_label(
+                list(self.profile.hands.keys()), explicit=event.side
+            )
             if self._hands_clutched:
                 self._hands_clutched = False
                 self._hand_only_disengaged = False
-                if self.recording_active:
-                    try:
-                        self.sink.mark_recording(
-                            "hand_clutch_engage",
-                            {"source": event.source, "side": event.side},
-                        )
-                    except Exception as exc:
-                        self._handle_sink_error(
-                            exc,
-                            tick_s=now_s,
-                            context="mark_recording",
-                            clutch_arms=False,
-                        )
+                self._emit_recording_marker(
+                    "clutch_engaged",
+                    {
+                        "side": hand_side_label,
+                        "target": "hand",
+                        "source": _normalize_marker_source(event.source),
+                    },
+                )
             else:
                 self._hands_clutched = True
                 self._hand_only_disengaged = True
@@ -1203,19 +1403,14 @@ class TeleopSession:
                         ):
                             return True
                 self._reset_hand_retargeters()
-                if self.recording_active:
-                    try:
-                        self.sink.mark_recording(
-                            "hand_clutch_release",
-                            {"source": event.source, "side": event.side},
-                        )
-                    except Exception as exc:
-                        self._handle_sink_error(
-                            exc,
-                            tick_s=now_s,
-                            context="mark_recording",
-                            clutch_arms=False,
-                        )
+                self._emit_recording_marker(
+                    "clutch_paused",
+                    {
+                        "side": hand_side_label,
+                        "target": "hand",
+                        "source": _normalize_marker_source(event.source),
+                    },
+                )
         elif kind == "record_toggle":
             if self.recording_active:
                 reason = event.payload.get("outcome_reason")
@@ -1277,16 +1472,10 @@ class TeleopSession:
                         exc, tick_s=now_s, context="stop_episode", clutch_arms=False
                     )
         elif kind == "mode_next":
-            if self.recording_active:
-                try:
-                    self.sink.mark_recording(
-                        "mode_next",
-                        {"source": event.source, "payload": dict(event.payload)},
-                    )
-                except Exception as exc:
-                    self._handle_sink_error(
-                        exc, tick_s=now_s, context="mark_recording", clutch_arms=False
-                    )
+            self._emit_recording_marker(
+                "mode_next",
+                {"source": event.source, "payload": dict(event.payload)},
+            )
 
         side_suffix = f" side={event.side}" if event.side is not None else ""
         self._record_event(
@@ -1494,6 +1683,11 @@ class TeleopSession:
                             return TeleopCommand()
                 if disengaged_sides and not self._hands_independent:
                     self._reset_hand_retargeters(disengaged_sides)
+                for side in disengaged_sides:
+                    self._emit_recording_marker(
+                        "clutch_paused",
+                        {"side": side, "target": "arm", "source": "grip"},
+                    )
 
                 any_aligning = any(
                     self._arm_mappers[side].state == "aligning"
@@ -1512,6 +1706,7 @@ class TeleopSession:
 
                 paused_groups: list[str] = []
                 paused_sides: list[ArmSide] = []
+                engaged_paused_sides: list[ArmSide] = []
                 for side, arm_prof in self.profile.arms.items():
                     mapper = self._arm_mappers[side]
                     prev_state = mapper.state
@@ -1552,6 +1747,24 @@ class TeleopSession:
                             side,
                             arm_prof.group,
                         )
+                        if prev_state == "paused":
+                            self._emit_recording_marker(
+                                "clutch_engaged",
+                                {
+                                    "side": side,
+                                    "target": "arm",
+                                    "source": (
+                                        "input_recovery"
+                                        if self._clutch_override[side]
+                                        else "grip"
+                                    ),
+                                },
+                            )
+                        elif not self._clutch_override[side]:
+                            self._emit_recording_marker(
+                                "clutch_engaged",
+                                {"side": side, "target": "arm", "source": "grip"},
+                            )
                     if (
                         prev_state in ("aligning", "engaged")
                         and mapper.state == "paused"
@@ -1569,6 +1782,8 @@ class TeleopSession:
                         )
                         paused_groups.append(arm_prof.group)
                         paused_sides.append(side)
+                        if prev_state == "engaged":
+                            engaged_paused_sides.append(side)
 
                 if paused_groups:
                     try:
@@ -1580,6 +1795,11 @@ class TeleopSession:
                             return TeleopCommand()
                 if paused_sides and not self._hands_independent:
                     self._reset_hand_retargeters(paused_sides)
+                for side in engaged_paused_sides:
+                    self._emit_recording_marker(
+                        "clutch_paused",
+                        {"side": side, "target": "arm", "source": "input_timeout"},
+                    )
 
             if self._hand_input is not None:
                 hand_samples = self._hand_input.poll(tick_s)
@@ -1885,13 +2105,25 @@ class TeleopSession:
             "input_devices": input_devices,
             "hand_retargeters": self._hand_retargeter_metadata(),
         }
+        if self.config.recording.sidecar_dir is not None and run_id is not None:
+            metadata["teleop_sidecar_path"] = str(
+                (Path(self.config.recording.sidecar_dir) / f"{run_id}.jsonl").resolve()
+            )
 
-        res = self.sink.start_recording(
-            run_id=run_id,
-            collection_mode=self.config.recording.collection_mode,
-            tags=tags,
-            metadata=metadata,
-        )
+        start_kwargs: dict[str, Any] = {
+            "run_id": run_id,
+            "collection_mode": self.config.recording.collection_mode,
+            "tags": tags,
+            "metadata": metadata,
+        }
+        if self.config.recording.task is not None:
+            start_kwargs["task"] = self.config.recording.task
+        if self.config.recording.task_id is not None:
+            start_kwargs["task_id"] = self.config.recording.task_id
+        if self.config.recording.operator_id is not None:
+            start_kwargs["operator_id"] = self.config.recording.operator_id
+
+        res = self.sink.start_recording(**start_kwargs)
         effective_run_id = str(
             res.get("run_id") or run_id or f"episode_{self.stats.episodes_started + 1}"
         )
@@ -1903,24 +2135,36 @@ class TeleopSession:
         self.stats.episodes_started += 1
         self._record_event("INFO", "recorder", f"Episode started: {effective_run_id}")
 
-        self.sink.mark_recording(
-            "episode_start",
-            {
-                "collection_mode": self.config.recording.collection_mode,
-                "run_id": effective_run_id,
-            },
-        )
+        try:
+            self.sink.mark_recording(
+                "episode_start",
+                {
+                    "collection_mode": self.config.recording.collection_mode,
+                    "run_id": effective_run_id,
+                },
+            )
+        except Exception as exc:
+            logger.warning("Failed to emit episode_start marker: %s", exc)
+            self._record_event(
+                "WARN",
+                "recorder",
+                f"Marker episode_start failed: {exc}",
+            )
 
         if self.config.recording.sidecar_dir is not None:
             if self.sidecar is not None:
                 self.sidecar.close()
             sidecar_path = (
                 Path(self.config.recording.sidecar_dir) / f"{effective_run_id}.jsonl"
-            )
+            ).resolve()
+            sidecar_metadata = {
+                **metadata,
+                "teleop_sidecar_path": str(sidecar_path),
+            }
             self.sidecar = JsonlInputSidecar(
                 sidecar_path,
                 run_id=effective_run_id,
-                metadata=metadata,
+                metadata=sidecar_metadata,
             )
 
         return res
@@ -1936,7 +2180,7 @@ class TeleopSession:
 
         run_id = self.active_run_id
         sidecar = self.sidecar
-        sidecar_path = str(sidecar.path) if sidecar is not None else None
+        sidecar_path = str(sidecar.path.resolve()) if sidecar is not None else None
 
         mark_payload: dict[str, Any] = {"outcome": outcome}
         if outcome_reason is not None:
@@ -1946,18 +2190,32 @@ class TeleopSession:
 
         res: dict[str, Any]
         try:
+            self._flush_markers(timeout_s=1.0)
             try:
                 self.sink.mark_recording("episode_end", mark_payload)
+            except Exception as exc:
+                logger.warning("Failed to emit episode_end marker: %s", exc)
+                self._record_event(
+                    "WARN",
+                    "recorder",
+                    f"Marker episode_end failed: {exc}",
+                )
             finally:
                 self._reset_hand_retargeters()
                 self.sidecar = None
                 if sidecar is not None:
                     sidecar.close()
 
+            metadata_update: dict[str, Any] = {
+                "hand_retargeters": self._hand_retargeter_metadata(),
+            }
+            if sidecar_path is not None:
+                metadata_update["teleop_sidecar_path"] = sidecar_path
+
             res = self.sink.stop_recording(
                 outcome=outcome,
                 outcome_reason=outcome_reason,
-                metadata_update={"hand_retargeters": self._hand_retargeter_metadata()},
+                metadata_update=metadata_update,
             )
         finally:
             self.recording_active = False
@@ -2024,13 +2282,23 @@ class TeleopSession:
                 worker.join(timeout=0.5)
 
         if self._free_drive_active and self._connection_state == "connected":
-            for tool_name in self._matching_arm_tools("free_drive"):
+            fd_tools = self._matching_arm_tools("free_drive")
+            all_fd_ok = True
+            for tool_name in fd_tools:
                 try:
                     self._sink_call_tool(tool_name, {"data": False})
                 except Exception:
-                    pass
+                    all_fd_ok = False
             with self._telemetry_lock:
                 self._free_drive_active = False
+            if self.recording_active and fd_tools:
+                self._emit_recording_marker(
+                    "free_drive_exited",
+                    {
+                        "side": _side_label(_sides_from_arm_tools(fd_tools)),
+                        "ok": all_fd_ok,
+                    },
+                )
 
         if self.recording_active:
             if self._connection_state == "connected":
@@ -2045,6 +2313,8 @@ class TeleopSession:
             else:
                 self.recording_active = False
                 self.active_run_id = None
+
+        self._stop_marker_worker(timeout_s=0.5)
 
         if self.sidecar is not None:
             try:

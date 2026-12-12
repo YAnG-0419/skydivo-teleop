@@ -147,17 +147,26 @@ class FakeControlSink:
         *,
         run_id: str | None = None,
         collection_mode: str = "teleop",
+        task: str | None = None,
+        task_id: str | None = None,
+        operator_id: str | None = None,
         tags: Mapping[str, str] | None = None,
         metadata: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         self._run_counter += 1
         effective_id = run_id or f"run_{self._run_counter:03d}"
-        entry = {
+        entry: dict[str, Any] = {
             "run_id": effective_id,
             "collection_mode": collection_mode,
             "tags": dict(tags or {}),
             "metadata": dict(metadata or {}),
         }
+        if task is not None:
+            entry["task"] = task
+        if task_id is not None:
+            entry["task_id"] = task_id
+        if operator_id is not None:
+            entry["operator_id"] = operator_id
         self.recording_starts.append(entry)
         return {"run_id": effective_id, "status": "recording"}
 
@@ -600,18 +609,29 @@ def test_episode_lifecycle_discard_then_success_with_jsonl_sidecar(
     mark_kinds = [m["kind"] for m in sink.recording_marks]
     assert mark_kinds == [
         "episode_start",
-        "clutch_engage",
+        "clutch_engaged",
         "mode_next",
         "episode_end",
         "episode_start",
         "episode_end",
     ]
+    assert sink.recording_marks[1]["payload"] == {
+        "side": "both",
+        "target": "arm",
+        "source": "pedal",
+    }
 
-    # Verify both JSONL sidecar files contain valid structured records.
+    # Verify both JSONL sidecar files contain valid structured records and stop metadata links them.
     sidecar1 = sidecar_dir / "run_001.jsonl"
     sidecar2 = sidecar_dir / "run_002.jsonl"
     assert sidecar1.exists()
     assert sidecar2.exists()
+    assert sink.recording_stops[0]["metadata_update"]["teleop_sidecar_path"] == str(
+        sidecar1.resolve()
+    )
+    assert sink.recording_stops[1]["metadata_update"]["teleop_sidecar_path"] == str(
+        sidecar2.resolve()
+    )
 
     records1 = [
         json.loads(line) for line in sidecar1.read_text(encoding="utf-8").splitlines()
@@ -1090,12 +1110,41 @@ def test_start_clutched_per_arm_clutch_hand_hold_and_record_toggle(
     assert session.stats.episodes_completed == 1
     assert sink.recording_stops[-1]["outcome"] == "success"
 
-    # Verify recording marks captured clutch_engage/clutch_release/hand_clutch_*
-    mark_names = [m["kind"] for m in sink.recording_marks]
-    assert "clutch_engage" in mark_names
-    assert "clutch_release" in mark_names
-    assert "hand_clutch_engage" in mark_names
-    assert "hand_clutch_release" in mark_names
+    # Verify recording marks captured arm and hand clutch_engaged / clutch_paused transitions
+    arm_engaged = [
+        m
+        for m in sink.recording_marks
+        if m["kind"] == "clutch_engaged" and m["payload"].get("target") == "arm"
+    ]
+    arm_paused = [
+        m
+        for m in sink.recording_marks
+        if m["kind"] == "clutch_paused" and m["payload"].get("target") == "arm"
+    ]
+    hand_engaged = [
+        m
+        for m in sink.recording_marks
+        if m["kind"] == "clutch_engaged" and m["payload"].get("target") == "hand"
+    ]
+    hand_paused = [
+        m
+        for m in sink.recording_marks
+        if m["kind"] == "clutch_paused" and m["payload"].get("target") == "hand"
+    ]
+    assert len(arm_engaged) == 3
+    assert len(arm_paused) == 1
+    assert arm_paused[0]["payload"] == {
+        "side": "left",
+        "target": "arm",
+        "source": "pedal",
+    }
+    assert len(hand_engaged) == 2
+    assert len(hand_paused) == 1
+    assert hand_paused[0]["payload"] == {
+        "side": "both",
+        "target": "hand",
+        "source": "pedal",
+    }
 
     session.close()
 
@@ -1721,3 +1770,410 @@ def test_teach_toggle_free_drive_guard_exit_and_close_teardown() -> None:
         ("arm.right.free_drive", {"data": False}),
     ]
     assert session.free_drive_active is False
+
+
+def test_cli_run_forwards_task_operator_and_sidecar_metadata(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    sidecar_dir = tmp_path / "bronze_sidecars"
+    run_sink = FakeControlSink()
+    monkeypatch.setattr(
+        cli_main_module,
+        "StatorControlSink",
+        lambda **_kwargs: run_sink,
+    )
+    rc = cli_main(
+        [
+            "run",
+            "--target",
+            "sim:50051",
+            "--profile",
+            "tianji-sharpa",
+            "--arm-input",
+            "none",
+            "--hand-input",
+            "none",
+            "--trigger",
+            "none",
+            "--rate-hz",
+            "200",
+            "--max-ticks",
+            "2",
+            "--record",
+            "--run-id",
+            "ep_bronze_01",
+            "--task",
+            "pick and place red cube",
+            "--task-id",
+            "pick_place_cube_v1",
+            "--operator-id",
+            "op_alice",
+            "--sidecar-dir",
+            str(sidecar_dir),
+            "--no-tui",
+        ]
+    )
+    assert rc == 0
+    _ = json.loads(capsys.readouterr().out)
+
+    expected_sidecar = str((sidecar_dir / "ep_bronze_01.jsonl").resolve())
+    assert len(run_sink.recording_starts) == 1
+    start_call = run_sink.recording_starts[0]
+    assert start_call["run_id"] == "ep_bronze_01"
+    assert start_call["task"] == "pick and place red cube"
+    assert start_call["task_id"] == "pick_place_cube_v1"
+    assert start_call["operator_id"] == "op_alice"
+    assert start_call["metadata"]["teleop_sidecar_path"] == expected_sidecar
+
+    assert len(run_sink.recording_stops) == 1
+    assert (
+        run_sink.recording_stops[0]["metadata_update"]["teleop_sidecar_path"]
+        == expected_sidecar
+    )
+
+    # Omitting --task / --task-id / --operator-id omits them from recorder.start (older gateway compat)
+    compat_sink = FakeControlSink()
+    monkeypatch.setattr(
+        cli_main_module,
+        "StatorControlSink",
+        lambda **_kwargs: compat_sink,
+    )
+    rc2 = cli_main(
+        [
+            "run",
+            "--target",
+            "sim:50051",
+            "--profile",
+            "tianji-sharpa",
+            "--arm-input",
+            "none",
+            "--hand-input",
+            "none",
+            "--trigger",
+            "none",
+            "--rate-hz",
+            "200",
+            "--max-ticks",
+            "2",
+            "--record",
+            "--no-tui",
+        ]
+    )
+    assert rc2 == 0
+    _ = json.loads(capsys.readouterr().out)
+    assert "task" not in compat_sink.recording_starts[0]
+    assert "task_id" not in compat_sink.recording_starts[0]
+    assert "operator_id" not in compat_sink.recording_starts[0]
+    assert "teleop_sidecar_path" not in compat_sink.recording_starts[0]["metadata"]
+    assert (
+        "teleop_sidecar_path" not in compat_sink.recording_stops[0]["metadata_update"]
+    )
+
+
+def test_sidecar_linkage_for_server_generated_and_explicit_run_ids(
+    tmp_path: Path,
+) -> None:
+    sidecar_dir = tmp_path / "nested" / "sidecars"
+    sink = FakeControlSink()
+    session = TeleopSession(
+        TIANJI_SHARPA_PROFILE,
+        SessionConfig(
+            recording=RecordingConfig(
+                enabled=False,
+                task="fold towel",
+                task_id="fold_towel_v2",
+                operator_id="op_bob",
+                sidecar_dir=sidecar_dir,
+            )
+        ),
+        sink,
+    )
+    session.start()
+    try:
+        # 1. Server-generated run_id (run_id=None): not guessed on start, resolved & linked on stop
+        session.start_episode()
+        assert "teleop_sidecar_path" not in sink.recording_starts[0]["metadata"]
+        assert sink.recording_starts[0]["task"] == "fold towel"
+        assert sink.recording_starts[0]["task_id"] == "fold_towel_v2"
+        assert sink.recording_starts[0]["operator_id"] == "op_bob"
+        session.stop_episode(outcome="success")
+
+        expected_gen = str((sidecar_dir / "run_001.jsonl").resolve())
+        assert (
+            sink.recording_stops[0]["metadata_update"]["teleop_sidecar_path"]
+            == expected_gen
+        )
+        assert Path(expected_gen).exists()
+
+        # 2. Explicit run_id: linked on both recorder.start metadata and recorder.stop metadata_update
+        session.start_episode(run_id="explicit_42")
+        expected_exp = str((sidecar_dir / "explicit_42.jsonl").resolve())
+        assert (
+            sink.recording_starts[1]["metadata"]["teleop_sidecar_path"] == expected_exp
+        )
+        session.stop_episode(outcome="success")
+        assert (
+            sink.recording_stops[1]["metadata_update"]["teleop_sidecar_path"]
+            == expected_exp
+        )
+        assert Path(expected_exp).exists()
+    finally:
+        session.close()
+
+
+def test_recording_markers_only_on_transitions_and_never_when_idle() -> None:
+    sink = _ResilientFakeSink(
+        tools=(
+            "arm.left.recover",
+            "arm.right.recover",
+            "arm.left.free_drive",
+            "arm.right.free_drive",
+        )
+    )
+    arm_in = FakeArmInput()
+    hand_in = FakeHandInput()
+    trig = FakeTriggerSource(name="keyboard")
+    session = TeleopSession(
+        TIANJI_SHARPA_PROFILE,
+        SessionConfig(start_clutched=True, require_grip=True),
+        sink,
+        arm_input=arm_in,
+        hand_input=hand_in,
+        triggers=(trig,),
+    )
+    session.start()
+    try:
+        arm_in.samples = {
+            "left": ArmInputSample(
+                "left", Pose("torso", 0.0, 0.0, 0.0), gripped=False, stamp_s=-1.0
+            ),
+            "right": ArmInputSample(
+                "right", Pose("torso", 0.0, 0.0, 0.0), gripped=False, stamp_s=-1.0
+            ),
+        }
+
+        # While NOT recording: clutch, hand toggle, recovery, and free-drive emit ZERO markers
+        trig.emit(
+            TriggerEvent(kind="left_clutch_toggle", stamp_s=1.0, source="usb_pedal")
+        )
+        session.step(1.0)
+        trig.emit(
+            TriggerEvent(kind="hand_clutch_toggle", stamp_s=1.02, source="keyboard")
+        )
+        session.step(1.02)
+        trig.emit(TriggerEvent(kind="recover_arms", stamp_s=1.04, source="keyboard"))
+        assert _wait_step_until(
+            session,
+            lambda: session.pending_action is None and len(sink.tool_calls) == 2,
+            tick_s=1.04,
+        )
+        trig.emit(TriggerEvent(kind="teach_toggle", stamp_s=1.2, source="keyboard"))
+        assert _wait_step_until(
+            session,
+            lambda: (
+                session.free_drive_active is True and session.pending_action is None
+            ),
+            tick_s=1.2,
+        )
+        trig.emit(TriggerEvent(kind="teach_toggle", stamp_s=1.4, source="keyboard"))
+        assert _wait_step_until(
+            session,
+            lambda: (
+                session.free_drive_active is False and session.pending_action is None
+            ),
+            tick_s=1.4,
+        )
+        assert sink.recording_marks == []
+
+        # Start recording: emit markers ONLY on actual state transitions, never per tick
+        session.start_episode(run_id="ep_markers")
+
+        # Engage left arm once, then run multiple steady ticks + redundant clutch_hold -> only 1 marker
+        trig.emit(
+            TriggerEvent(
+                kind="clutch_hold", stamp_s=2.0, side="left", source="usb_pedal"
+            )
+        )
+        session.step(2.0)
+        for i in range(5):
+            session.step(2.02 + 0.02 * i)
+        trig.emit(
+            TriggerEvent(
+                kind="clutch_hold", stamp_s=2.14, side="left", source="usb_pedal"
+            )
+        )
+        session.step(2.14)
+
+        # Release left arm once, then redundant clutch_release -> only 1 pause marker
+        trig.emit(
+            TriggerEvent(
+                kind="clutch_release", stamp_s=2.16, side="left", source="usb_pedal"
+            )
+        )
+        session.step(2.16)
+        trig.emit(
+            TriggerEvent(
+                kind="clutch_release", stamp_s=2.18, side="left", source="usb_pedal"
+            )
+        )
+        session.step(2.18)
+
+        # Hand clutch toggle OFF -> ON -> OFF (hands started LIVE from idle toggle above -> toggle pauses then engages)
+        assert session.hands_clutched is False
+        trig.emit(
+            TriggerEvent(kind="hand_clutch_toggle", stamp_s=2.20, source="keyboard")
+        )
+        session.step(2.20)
+        trig.emit(
+            TriggerEvent(kind="hand_clutch_toggle", stamp_s=2.22, source="keyboard")
+        )
+        session.step(2.22)
+
+        # Arm fault recovery (success)
+        prev_calls = len(sink.tool_calls)
+        trig.emit(TriggerEvent(kind="recover_arms", stamp_s=2.24, source="keyboard"))
+        assert _wait_step_until(
+            session,
+            lambda: (
+                session.pending_action is None
+                and len(sink.tool_calls) == prev_calls + 2
+            ),
+            tick_s=2.24,
+        )
+
+        # Arm fault recovery (partial failure -> ok=False)
+        sink.tool_errors["arm.right.recover"] = RuntimeError("brake fault")
+        prev_calls = len(sink.tool_calls)
+        trig.emit(TriggerEvent(kind="recover_arms", stamp_s=2.50, source="keyboard"))
+        assert _wait_step_until(
+            session,
+            lambda: (
+                session.pending_action is None
+                and len(sink.tool_calls) == prev_calls + 2
+            ),
+            tick_s=2.50,
+        )
+        sink.tool_errors.clear()
+
+        # Free-drive teach enter -> exit
+        trig.emit(TriggerEvent(kind="teach_toggle", stamp_s=2.80, source="keyboard"))
+        assert _wait_step_until(
+            session,
+            lambda: (
+                session.free_drive_active is True and session.pending_action is None
+            ),
+            tick_s=2.80,
+        )
+        trig.emit(TriggerEvent(kind="teach_toggle", stamp_s=3.00, source="keyboard"))
+        assert _wait_step_until(
+            session,
+            lambda: (
+                session.free_drive_active is False and session.pending_action is None
+            ),
+            tick_s=3.00,
+        )
+
+        session.stop_episode(outcome="success")
+
+        expected = [
+            ("episode_start", {"collection_mode": "teleop", "run_id": "ep_markers"}),
+            ("clutch_engaged", {"side": "left", "target": "arm", "source": "pedal"}),
+            ("clutch_paused", {"side": "left", "target": "arm", "source": "pedal"}),
+            ("clutch_paused", {"side": "both", "target": "hand", "source": "keyboard"}),
+            (
+                "clutch_engaged",
+                {"side": "both", "target": "hand", "source": "keyboard"},
+            ),
+            ("arm_recovery_started", {"side": "both", "source": "keyboard"}),
+            ("arm_recovery_completed", {"side": "both", "ok": True}),
+            ("arm_recovery_started", {"side": "both", "source": "keyboard"}),
+            ("arm_recovery_completed", {"side": "both", "ok": False}),
+            ("free_drive_entered", {"side": "both", "ok": True}),
+            ("free_drive_exited", {"side": "both", "ok": True}),
+            ("episode_end", {"outcome": "success", "run_id": "ep_markers"}),
+        ]
+        observed = [(m["kind"], m["payload"]) for m in sink.recording_marks]
+        assert observed == expected
+    finally:
+        session.close()
+
+
+def test_recording_marker_failures_and_slow_rpc_never_crash_or_stall_loop() -> None:
+    import time
+
+    class _SlowFailingMarkSink(FakeControlSink):
+        def __init__(self) -> None:
+            super().__init__()
+            self.mark_delay_s = 0.0
+            self.fail_marks = False
+
+        def mark_recording(
+            self, kind: str, payload: Mapping[str, Any] | None = None
+        ) -> dict[str, Any]:
+            if self.mark_delay_s > 0.0:
+                time.sleep(self.mark_delay_s)
+            if self.fail_marks:
+                raise RuntimeError(f"transient marker RPC failure for {kind}")
+            return super().mark_recording(kind, payload)
+
+    sink = _SlowFailingMarkSink()
+    arm_in = FakeArmInput()
+    trig = FakeTriggerSource(name="usb_pedal")
+    session = TeleopSession(
+        TIANJI_SHARPA_PROFILE,
+        SessionConfig(start_clutched=True, require_grip=True),
+        sink,
+        arm_input=arm_in,
+        triggers=(trig,),
+    )
+    session.start()
+    try:
+        arm_in.samples = {
+            "left": ArmInputSample(
+                "left", Pose("torso", 0.0, 0.0, 0.0), gripped=False, stamp_s=-1.0
+            ),
+        }
+        session.start_episode(run_id="ep_nonblock")
+
+        # 1. Slow 250ms mark_recording RPC must not block step()
+        sink.mark_delay_s = 0.25
+        trig.emit(
+            TriggerEvent(kind="left_clutch_toggle", stamp_s=1.0, source="usb_pedal")
+        )
+        t0 = time.perf_counter()
+        cmd = session.step(1.0)
+        elapsed_s = time.perf_counter() - t0
+        assert cmd is not None
+        assert elapsed_s < 0.05, (
+            f"step() stalled on mark_recording RPC: {elapsed_s:.3f}s"
+        )
+
+        # Wait for slow marker to complete cleanly, then test transient failures
+        assert _wait_step_until(
+            session,
+            lambda: any(m["kind"] == "clutch_engaged" for m in sink.recording_marks),
+            tick_s=1.05,
+        )
+
+        # 2. Transient mark_recording failure logs warning and never crashes or drops episode stop
+        sink.mark_delay_s = 0.0
+        sink.fail_marks = True
+        trig.emit(
+            TriggerEvent(kind="left_clutch_toggle", stamp_s=2.0, source="usb_pedal")
+        )
+        session.step(2.0)
+        assert session.phase == "running"
+        assert session.recording_active is True
+
+        res = session.stop_episode(outcome="success")
+        assert res is not None
+        assert session.recording_active is False
+        assert len(sink.recording_stops) == 1
+        assert any(
+            "Marker clutch_paused failed" in ev.message
+            for ev in session.snapshot().events
+        )
+    finally:
+        session.close()

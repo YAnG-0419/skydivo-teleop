@@ -674,6 +674,9 @@ def test_recording_tools_lifecycle_and_errors() -> None:
     start_res = sink.start_recording(
         run_id="run-42",
         collection_mode="teleop",
+        task="fold the blue towel",
+        task_id="fold_cloth_v1",
+        operator_id="op_alice",
         tags={"task": "fold_cloth"},
         metadata={"operator": "alice", "station": "tianji-01"},
     )
@@ -683,6 +686,9 @@ def test_recording_tools_lifecycle_and_errors() -> None:
         {
             "run_id": "run-42",
             "collection_mode": "teleop",
+            "task": "fold the blue towel",
+            "task_id": "fold_cloth_v1",
+            "operator_id": "op_alice",
             "tags": {"task": "fold_cloth"},
             "metadata": {"operator": "alice", "station": "tianji-01"},
         },

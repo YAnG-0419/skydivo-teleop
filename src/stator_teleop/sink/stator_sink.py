@@ -493,6 +493,9 @@ class StatorControlSink:
         *,
         run_id: str | None = None,
         collection_mode: str = "teleop",
+        task: str | None = None,
+        task_id: str | None = None,
+        operator_id: str | None = None,
         tags: Mapping[str, str] | None = None,
         metadata: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
@@ -500,6 +503,12 @@ class StatorControlSink:
         kwargs: dict[str, Any] = {"collection_mode": collection_mode}
         if run_id is not None:
             kwargs["run_id"] = run_id
+        if task is not None:
+            kwargs["task"] = task
+        if task_id is not None:
+            kwargs["task_id"] = task_id
+        if operator_id is not None:
+            kwargs["operator_id"] = operator_id
         if tags is not None:
             kwargs["tags"] = dict(tags)
         if metadata is not None:
