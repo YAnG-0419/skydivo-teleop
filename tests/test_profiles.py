@@ -20,6 +20,7 @@ from stator_teleop.core import (
     PROFILES,
     TIANJI_SHARPA_PROFILE,
     TIANJI_WUJI_PROFILE,
+    TRON2A_WUJI_PROFILE,
     UR6_JOINT_PROFILE,
     WUJI_HAND2_JOINT_LIMITS,
     WUJI_UNPREFIXED_JOINTS,
@@ -35,6 +36,8 @@ from stator_teleop.core import (
 )
 from stator_teleop.inputs import (
     GelloArmInput,
+    PicoArmInput,
+    SyntheticArmInput,
     SyntheticSkeletonHandInput,
     create_arm_input,
     franka7_gello_config,
@@ -198,6 +201,7 @@ def test_existing_dual_arm_profiles_unchanged_and_list_profiles_cli(
 ) -> None:
     assert get_profile("tianji-sharpa") is TIANJI_SHARPA_PROFILE
     assert get_profile("tianji-wuji") is TIANJI_WUJI_PROFILE
+    assert get_profile("tron2a-wuji") is TRON2A_WUJI_PROFILE
     assert get_profile("franka-sharpa") is FRANKA_SHARPA_PROFILE
     assert get_profile("franka-wuji") is FRANKA_WUJI_PROFILE
     assert get_profile("franka-lsharpa-rg20") is FRANKA_LSHARPA_RG20_PROFILE
@@ -213,6 +217,7 @@ def test_existing_dual_arm_profiles_unchanged_and_list_profiles_cli(
     assert {
         "tianji-sharpa",
         "tianji-wuji",
+        "tron2a-wuji",
         "franka-left",
         "franka-right",
         "franka-left-wuji",
@@ -264,6 +269,144 @@ def test_tianji_wuji_profile_and_wuji_hand2_urdf_limits() -> None:
             (-1.047, 2.094),
             (-1.047, 1.570),
         )
+
+
+def test_tron2a_wuji_profile_and_list_profiles_cli(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    profile = get_profile("tron2a-wuji")
+    assert profile is TRON2A_WUJI_PROFILE
+    assert "tron2a-wuji" in PROFILES
+    assert profile.operator_frame == "base_Link"
+    assert profile.arm_groups() == ("left_arm", "right_arm")
+    assert profile.hand_groups() == ("left_hand", "right_hand")
+    assert profile.all_groups() == ("left_arm", "right_arm", "left_hand", "right_hand")
+    # Decision D3: 2-DOF head is held fixed in Phase 1 (no head group exposed yet).
+    assert "head" not in profile.all_groups()
+
+    for side, expected_tip in (("left", "TCP_Link_L"), ("right", "TCP_Link_R")):
+        arm = profile.arms[side]
+        assert arm.side == side
+        assert arm.group == f"{side}_arm"
+        assert arm.base_frame == "base_Link"
+        assert arm.tip_frame == expected_tip
+        assert arm.control_space == "cartesian"
+
+        hand = profile.hands[side]
+        short = "l" if side == "left" else "r"
+        assert hand.side == side
+        assert hand.group == f"{side}_hand"
+        assert hand.hand_model == "wuji"
+        assert hand.unit == "rad"
+        assert hand.canonical_joints == tuple(
+            f"{short}_{j}" for j in WUJI_UNPREFIXED_JOINTS
+        )
+        assert len(hand.canonical_joints) == 20
+        assert hand.joint_limits == WUJI_HAND2_JOINT_LIMITS
+
+    rc = cli_main(["list-profiles"])
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    entry = next(item for item in payload if item["name"] == "tron2a-wuji")
+    assert entry == {
+        "name": "tron2a-wuji",
+        "operator_frame": "base_Link",
+        "arms": {
+            "left": {
+                "group": "left_arm",
+                "base_frame": "base_Link",
+                "tip_frame": "TCP_Link_L",
+                "control_space": "cartesian",
+            },
+            "right": {
+                "group": "right_arm",
+                "base_frame": "base_Link",
+                "tip_frame": "TCP_Link_R",
+                "control_space": "cartesian",
+            },
+        },
+        "hands": {
+            "left": {
+                "group": "left_hand",
+                "hand_model": "wuji",
+                "unit": "rad",
+                "dof": 20,
+            },
+            "right": {
+                "group": "right_hand",
+                "hand_model": "wuji",
+                "unit": "rad",
+                "dof": 20,
+            },
+        },
+    }
+
+
+def test_cli_wires_tron2a_operator_frame_to_pico_and_synthetic_arm_inputs(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    captured: dict[str, Any] = {}
+
+    class _CapturingSession:
+        def __init__(
+            self,
+            profile: Any,
+            config: SessionConfig,
+            sink: Any,
+            **kwargs: Any,
+        ) -> None:
+            captured["profile"] = profile
+            captured["config"] = config
+            captured["arm_input"] = kwargs.get("arm_input")
+
+        def run(self, **kwargs: Any) -> Any:
+            from stator_teleop.session.session import SessionStats
+
+            return SessionStats(ticks=1)
+
+    monkeypatch.setattr(cli_main_module, "TeleopSession", _CapturingSession)
+
+    rc_pico = cli_main(
+        [
+            "run",
+            "--profile",
+            "tron2a-wuji",
+            "--arm-input",
+            "pico",
+            "--pico-calibrate-heading",
+            "--no-tui",
+            "--max-ticks",
+            "1",
+        ]
+    )
+    assert rc_pico == 0
+    capsys.readouterr()
+    assert captured["profile"] is TRON2A_WUJI_PROFILE
+    assert captured["config"].arm_mapping.operator_frame == "base_Link"
+    pico_in = captured["arm_input"]
+    assert isinstance(pico_in, PicoArmInput)
+    assert pico_in._operator_frame == "base_Link"  # noqa: SLF001
+    assert pico_in.heading_ready is False
+
+    rc_syn = cli_main(
+        [
+            "run",
+            "--profile",
+            "tron2a-wuji",
+            "--arm-input",
+            "synthetic",
+            "--no-tui",
+            "--max-ticks",
+            "1",
+        ]
+    )
+    assert rc_syn == 0
+    capsys.readouterr()
+    assert captured["config"].arm_mapping.operator_frame == "base_Link"
+    syn_in = captured["arm_input"]
+    assert isinstance(syn_in, SyntheticArmInput)
+    assert syn_in._frame_id == "base_Link"  # noqa: SLF001
 
 
 @pytest.mark.parametrize(

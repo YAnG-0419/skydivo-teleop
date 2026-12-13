@@ -37,6 +37,7 @@ L0  _version.py Package version constant
 - **Embodiments (`stator-teleop list-profiles`)**:
   - `tianji-sharpa`: Tianji dual-arm Cartesian (`servo_pose` in `torso`) + dual 22-DOF Sharpa hands (`servo_joint`).
   - `tianji-wuji`: Tianji dual-arm Cartesian (`servo_pose` in `torso`) + dual 20-DOF Wuji Hand 2 hands (`servo_joint` in `rad` with Wuji Hand 2 URDF joint limits).
+  - `tron2a-wuji`: LimX Dynamics TRON2A dual-arm Cartesian (`servo_pose` in `base_Link` → `TCP_Link_L`/`TCP_Link_R`) + dual 20-DOF Wuji Hand 2 hands (`servo_joint` in `rad` with Wuji Hand 2 URDF joint limits; 54 active DOF, 2-DOF head fixed in Phase 1 per D3).
   - `franka-sharpa`: Dual FR3 7-DOF joint-space (`servo_joint`) + dual 22-DOF Sharpa hands.
   - `franka-wuji`: Dual FR3 7-DOF joint-space (`servo_joint`) + dual 20-DOF Wuji Hand 2 hands (`rad`).
   - `franka-lsharpa-rg20`: Dual FR3 7-DOF joint-space (`servo_joint`) + left 22-DOF Sharpa (`rad`) + right 16-DOF Linker G20 (`normalized [0,1]`).
@@ -102,6 +103,20 @@ uv sync --frozen --extra pico --extra manus
 uv run --frozen stator-teleop run \
   --target localhost:50051 \
   --profile tianji-wuji \
+  --arm-input pico \
+  --pico-calibrate-heading \
+  --hand-input manus \
+  --trigger pico \
+  --trigger keyboard
+```
+
+Run LimX TRON2A + Wuji Hand 2 teleop with PICO VR controllers (`servo_pose` in `base_Link`) and Manus MetaGloves (or `--hand-input litchi-glove`; 2-DOF head is held fixed in Phase 1 per D3):
+
+```bash
+uv run --frozen stator-teleop check-station --target localhost:50051 --profile tron2a-wuji
+uv run --frozen stator-teleop run \
+  --target localhost:50051 \
+  --profile tron2a-wuji \
   --arm-input pico \
   --pico-calibrate-heading \
   --hand-input manus \

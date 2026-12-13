@@ -85,6 +85,10 @@ def _build_arm_input(
             kwargs["default_gripped"] = False
     elif kind == "pico":
         kwargs["calibrate_heading"] = pico_calibrate_heading
+        if profile is not None:
+            kwargs["operator_frame"] = profile.operator_frame
+            if profile.arms:
+                kwargs["sides"] = tuple(profile.arms.keys())
         if arm_input_timeout_s is not None:
             kwargs["stale_timeout_s"] = arm_input_timeout_s
     elif kind == "synthetic-joint":
@@ -95,6 +99,8 @@ def _build_arm_input(
     elif kind == "synthetic":
         if profile is not None:
             kwargs["frame_id"] = profile.operator_frame
+            if profile.arms:
+                kwargs["sides"] = tuple(profile.arms.keys())
         if start_clutched:
             kwargs["gripped"] = False
 

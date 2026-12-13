@@ -303,6 +303,25 @@ def _tianji_m6s809_arms() -> dict[ArmSide, ArmGroupProfile]:
     }
 
 
+def _tron2a_arms() -> dict[ArmSide, ArmGroupProfile]:
+    return {
+        "left": ArmGroupProfile(
+            side="left",
+            group="left_arm",
+            base_frame="base_Link",
+            tip_frame="TCP_Link_L",
+            control_space="cartesian",
+        ),
+        "right": ArmGroupProfile(
+            side="right",
+            group="right_arm",
+            base_frame="base_Link",
+            tip_frame="TCP_Link_R",
+            control_space="cartesian",
+        ),
+    }
+
+
 TIANJI_SHARPA_PROFILE = EmbodimentProfile(
     name="tianji-sharpa",
     operator_frame="torso",
@@ -330,6 +349,21 @@ TIANJI_M6S809_DM_PROFILE = EmbodimentProfile(
     hands={
         "left": _dm_gripper_hand("left"),
         "right": _dm_gripper_hand("right"),
+    },
+)
+
+# LimX Dynamics TRON2A + dual 20-DOF Wuji Hand 2 (54 active revolute joints).
+# Decision D3 (Phase 1): 2-DOF head (head_yaw_Joint, head_pitch_Joint) is held
+# fixed in stator-workcell, so no ``head`` motion group is exposed here yet.
+# Future head teleoperation should add an optional head group/profile extension
+# once workcell enables an actuated head controller.
+TRON2A_WUJI_PROFILE = EmbodimentProfile(
+    name="tron2a-wuji",
+    operator_frame="base_Link",
+    arms=_tron2a_arms(),
+    hands={
+        "left": _wuji_hand("left"),
+        "right": _wuji_hand("right"),
     },
 )
 
@@ -436,6 +470,7 @@ PROFILES: dict[str, EmbodimentProfile] = {
     TIANJI_SHARPA_PROFILE.name: TIANJI_SHARPA_PROFILE,
     TIANJI_WUJI_PROFILE.name: TIANJI_WUJI_PROFILE,
     TIANJI_M6S809_DM_PROFILE.name: TIANJI_M6S809_DM_PROFILE,
+    TRON2A_WUJI_PROFILE.name: TRON2A_WUJI_PROFILE,
     FRANKA_SHARPA_PROFILE.name: FRANKA_SHARPA_PROFILE,
     FRANKA_WUJI_PROFILE.name: FRANKA_WUJI_PROFILE,
     FRANKA_LSHARPA_RG20_PROFILE.name: FRANKA_LSHARPA_RG20_PROFILE,
