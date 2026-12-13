@@ -40,6 +40,7 @@ from stator_teleop.core import (  # noqa: E402
     ArmMappingConfig,
     OneEuroConfig,
     SessionConfig,
+    get_profile,
 )
 from stator_teleop.inputs import PicoArmInput, SyntheticSkeletonHandInput  # noqa: E402
 from stator_teleop.session import TeleopSession  # noqa: E402
@@ -275,35 +276,121 @@ def test_tron2a_wuji_check_station_rev3(
 
     server = StatorServer(backend, acquisition_dir=tmp_path / "runs")
     with server.serve_in_background("127.0.0.1:0") as host:
+        for profile_arg in ("tron2a-wuji", "tron2a_wuji", "auto"):
+            rc = cli_main(
+                [
+                    "check-station",
+                    "--target",
+                    host,
+                    "--profile",
+                    profile_arg,
+                ]
+            )
+            assert rc == 0
+            report = json.loads(capsys.readouterr().out)
+            assert report["ok"] is True
+            assert report["profile"] == "tron2a-wuji"
+            assert report["protocol_revision"] == PROTOCOL_REVISION
+            assert report["robot_type"] == "tron2a_wuji"
+            assert report["issues"] == []
+
+            for side, tip in (("left", "TCP_Link_L"), ("right", "TCP_Link_R")):
+                arm_info = report["arms"][f"{side}_arm"]
+                assert arm_info["exists"] is True
+                assert arm_info["control_space"] == "cartesian"
+                assert arm_info["supports_servo_pose"] is True
+                assert arm_info["base_frame"] == "base_Link"
+                assert arm_info["tip_frame"] == tip
+                assert arm_info["dof"] == 7
+
+                hand_info = report["hands"][f"{side}_hand"]
+                assert hand_info["exists"] is True
+                assert hand_info["supports_servo_joint"] is True
+                assert hand_info["dof"] == 20
+
+
+def test_tron2a_wuji_dynamic_describe_auto_profile_e2e(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Prove dynamic Describe() (--profile auto) matches tron2a-wuji and drives rev 3 servo."""
+    assert get_profile("tron2a_wuji") is TRON2A_WUJI_PROFILE
+
+    backend = _Tron2aWujiTestBackend()
+    server = StatorServer(backend, acquisition_dir=tmp_path / "runs")
+
+    with server.serve_in_background("127.0.0.1:0") as host:
+        with StatorControlSink(
+            target=host,
+            client_id="tron2a_describe_probe",
+            time_sync_enabled=False,
+        ) as sink:
+            dyn = sink.describe_profile()
+
+        assert dyn.name == "tron2a-wuji"
+        assert dyn.operator_frame == "base_Link"
+        assert dyn.arm_groups() == ("left_arm", "right_arm")
+        assert dyn.hand_groups() == ("left_hand", "right_hand")
+        assert dyn.arms["left"].control_space == "cartesian"
+        assert dyn.arms["left"].base_frame == "base_Link"
+        assert dyn.arms["left"].tip_frame == "TCP_Link_L"
+        assert dyn.arms["left"].joint_names == _TRON2A_LEFT_ARM_JOINTS
+        assert dyn.arms["right"].control_space == "cartesian"
+        assert dyn.arms["right"].base_frame == "base_Link"
+        assert dyn.arms["right"].tip_frame == "TCP_Link_R"
+        assert dyn.arms["right"].joint_names == _TRON2A_RIGHT_ARM_JOINTS
+        for side, prefix in (("left", "l"), ("right", "r")):
+            hand = dyn.hands[side]
+            assert hand.hand_model == "wuji"
+            assert hand.unit == "rad"
+            assert hand.canonical_joints == tuple(
+                f"{prefix}_{j}" for j in WUJI_UNPREFIXED_JOINTS
+            )
+            assert hand.joint_limits == WUJI_HAND2_JOINT_LIMITS
+
+        # Drive live CLI run with --profile auto end-to-end against StatorServer.
         rc = cli_main(
             [
-                "check-station",
+                "run",
                 "--target",
                 host,
                 "--profile",
-                "tron2a-wuji",
+                "auto",
+                "--arm-input",
+                "synthetic",
+                "--hand-input",
+                "synthetic-skeleton",
+                "--no-tui",
+                "--max-ticks",
+                "4",
+                "--rate-hz",
+                "100",
             ]
         )
         assert rc == 0
-        report = json.loads(capsys.readouterr().out)
-        assert report["ok"] is True
-        assert report["protocol_revision"] == PROTOCOL_REVISION
-        assert report["robot_type"] == "tron2a_wuji"
-        assert report["issues"] == []
+        stats = json.loads(capsys.readouterr().out)
+        assert stats["ticks"] == 4
 
-        for side, tip in (("left", "TCP_Link_L"), ("right", "TCP_Link_R")):
-            arm_info = report["arms"][f"{side}_arm"]
-            assert arm_info["exists"] is True
-            assert arm_info["control_space"] == "cartesian"
-            assert arm_info["supports_servo_pose"] is True
-            assert arm_info["base_frame"] == "base_Link"
-            assert arm_info["tip_frame"] == tip
-            assert arm_info["dof"] == 7
+        by_group = _targets_by_group(backend.servo_commands)
+        for arm_grp in ("left_arm", "right_arm"):
+            assert len(by_group[arm_grp]) >= 2
+            assert all(
+                tgt.pose is not None and tgt.pose.frame_id == "base_Link"
+                for tgt in by_group[arm_grp]
+            )
+        for hand_grp in ("left_hand", "right_hand"):
+            assert len(by_group[hand_grp]) >= 2
+            for tgt in by_group[hand_grp]:
+                assert tgt.joints is not None
+                assert len(tgt.joints.positions) == 20
+                for q, (lo, hi) in zip(
+                    tgt.joints.positions, WUJI_HAND2_JOINT_LIMITS, strict=True
+                ):
+                    assert math.isfinite(q)
+                    assert lo - 1e-9 <= q <= hi + 1e-9
 
-            hand_info = report["hands"][f"{side}_hand"]
-            assert hand_info["exists"] is True
-            assert hand_info["supports_servo_joint"] is True
-            assert hand_info["dof"] == 20
+        with RobotClient(host, client_id="verifier", acquire_lease=False) as check:
+            assert check.inspect().active_leases == {}
 
 
 def test_tron2a_wuji_pico_heading_and_wuji_skeleton_rev3_e2e(tmp_path: Path) -> None:
