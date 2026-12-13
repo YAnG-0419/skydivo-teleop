@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Mapping, Sequence
+from contextvars import ContextVar
+import logging
 from pathlib import Path
 import re
 import threading
@@ -25,6 +27,8 @@ from stator.core.tls import TlsConfig
 from stator_teleop.core import (
     AcquireMode,
     ArmControlSpace,
+    ArmSide,
+    EmbodimentProfile,
     EpisodeKind,
     EpisodeOutcome,
     Pose,
@@ -33,12 +37,69 @@ from stator_teleop.core import (
     ServoTelemetry,
     TeleopCommand,
     TlsSettings,
+    profile_from_embodiment_spec,
+    validate_traceparent,
 )
 
 from .sidecar import DEFAULT_RUN_DIR_SIDECAR_FILENAME
 
+logger = logging.getLogger(__name__)
+
 _TRANSPORT_GRPC_CODES: frozenset[str] = frozenset({"UNAVAILABLE", "DEADLINE_EXCEEDED"})
 _UNSAFE_SEGMENT_RE = re.compile(r"[^A-Za-z0-9._-]+")
+_DEFAULT_TIME_SYNC_INTERVAL_S: float = 15.0
+_DEFAULT_TIME_SYNC_INITIAL_SAMPLES: int = 3
+_ACTIVE_GRPC_TRACEPARENT: ContextVar[str | None] = ContextVar(
+    "_stator_teleop_grpc_traceparent", default=None
+)
+
+
+class _TraceparentAcquisitionStub:
+    """Thin proxy over DataAcquisitionServiceStub injecting W3C traceparent gRPC metadata."""
+
+    def __init__(self, inner: Any) -> None:
+        self._inner = inner
+
+    def StartAcquisition(self, request: Any, *args: Any, **kwargs: Any) -> Any:
+        tp = _ACTIVE_GRPC_TRACEPARENT.get()
+        if tp:
+            existing = tuple(kwargs.get("metadata") or ())
+            if not any(str(k).lower() == "traceparent" for k, _ in existing):
+                kwargs["metadata"] = (*existing, ("traceparent", tp))
+        return self._inner.StartAcquisition(request, *args, **kwargs)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+
+def _install_traceparent_stub_wrapper(client: Any) -> None:
+    acq = getattr(client, "acquisition", None)
+    if acq is None:
+        return
+    stub = getattr(acq, "_stub", None)
+    if (
+        stub is None
+        or isinstance(stub, _TraceparentAcquisitionStub)
+        or not callable(getattr(stub, "StartAcquisition", None))
+    ):
+        return
+    try:
+        acq._stub = _TraceparentAcquisitionStub(stub)
+    except Exception:
+        pass
+
+
+def _serialize_clock_quality(quality: Any) -> dict[str, Any] | None:
+    if quality is None:
+        return None
+    server_wall_ns = getattr(quality, "server_wall_ns", None)
+    return {
+        "source": str(getattr(quality, "source", "unknown")),
+        "synchronized": bool(getattr(quality, "synchronized", False)),
+        "server_wall_ns": (int(server_wall_ns) if server_wall_ns is not None else None),
+        "estimated_error_ns": int(getattr(quality, "estimated_error_ns", 0)),
+        "host_boot_id": str(getattr(quality, "host_boot_id", "")),
+    }
 
 
 def _sanitize_producer_id(raw: str | None) -> str:
@@ -153,6 +214,10 @@ class StatorControlSink:
         rpc_timeout_s: float = 10.0,
         client_factory: Callable[..., Any] | None = None,
         tls: TlsConfig | TlsSettings | None = None,
+        *,
+        time_sync_enabled: bool = True,
+        time_sync_interval_s: float = _DEFAULT_TIME_SYNC_INTERVAL_S,
+        time_sync_initial_samples: int = _DEFAULT_TIME_SYNC_INITIAL_SAMPLES,
     ) -> None:
         self._target = target
         self._client_id = client_id
@@ -160,7 +225,11 @@ class StatorControlSink:
         self._rpc_timeout_s = rpc_timeout_s
         self._client_factory = client_factory or RobotClient
         self._tls = _resolve_tls_config(tls)
+        self._time_sync_enabled = bool(time_sync_enabled)
+        self._time_sync_interval_s = float(time_sync_interval_s)
+        self._time_sync_initial_samples = int(time_sync_initial_samples)
         self._client: Any | None = None
+        self._spec: Any | None = None
         self._servo: Any | None = None
         self._lease_epoch: int | None = None
         self._lease_epochs: dict[str, int] = {}
@@ -220,6 +289,49 @@ class StatorControlSink:
         except Exception:
             pass
 
+    def _start_time_sync(self, client: Any) -> None:
+        if not self._time_sync_enabled:
+            return
+        ts = getattr(client, "time_sync", None)
+        if ts is None:
+            return
+        start_bg = getattr(ts, "start_background_resync", None)
+        if callable(start_bg):
+            try:
+                start_bg(
+                    interval_s=self._time_sync_interval_s,
+                    initial_samples=self._time_sync_initial_samples,
+                )
+            except Exception as exc:
+                logger.debug(
+                    "TimeSyncClient background resync unavailable for %s (non-fatal): %s",
+                    self._target,
+                    exc,
+                )
+            return
+        establish_fn = getattr(ts, "establish", None)
+        if callable(establish_fn):
+            try:
+                establish_fn(samples=self._time_sync_initial_samples)
+            except Exception as exc:
+                logger.debug(
+                    "TimeSyncClient establish unavailable for %s (non-fatal): %s",
+                    self._target,
+                    exc,
+                )
+
+    @staticmethod
+    def _stop_time_sync(client: Any) -> None:
+        ts = getattr(client, "time_sync", None)
+        if ts is None:
+            return
+        stop_bg = getattr(ts, "stop_background_resync", None)
+        if callable(stop_bg):
+            try:
+                stop_bg()
+            except Exception:
+                pass
+
     def connect(self) -> None:
         if self._client is not None:
             self.disconnect()
@@ -234,28 +346,78 @@ class StatorControlSink:
             init_kwargs["tls"] = self._tls
         client = self._client_factory(**init_kwargs)
         try:
-            client.describe()
+            spec = client.describe()
         except Exception:
             try:
                 client.close()
             except Exception:
                 pass
             raise
+        _install_traceparent_stub_wrapper(client)
         self._client = client
+        self._spec = spec if spec is not None else getattr(client, "spec", None)
+        self._start_time_sync(client)
 
     def disconnect(self) -> None:
-        """Tear down servo and client safely so connect() can be retried cleanly."""
+        """Tear down servo, time sync, and client safely so connect() can be retried cleanly."""
         self._close_servo(suppress_errors=True)
         client = self._client
         self._client = None
+        self._spec = None
         self._lease_epoch = None
         self._lease_epochs.clear()
         self._auto_recording_lease = False
         if client is not None:
+            self._stop_time_sync(client)
             try:
                 client.close()
             except Exception:
                 pass
+
+    def describe_spec(self) -> Any:
+        """Return the cached EmbodimentSpec from Describe(), querying if needed."""
+        client = self._require_client()
+        if self._spec is None:
+            spec = client.describe()
+            self._spec = spec if spec is not None else getattr(client, "spec", None)
+        if self._spec is None:
+            raise RuntimeError("Workcell Describe() did not return an EmbodimentSpec")
+        return self._spec
+
+    def describe_profile(
+        self,
+        *,
+        control_space_override: ArmControlSpace
+        | Mapping[ArmSide, ArmControlSpace]
+        | None = None,
+    ) -> EmbodimentProfile:
+        """Dynamically synthesize an EmbodimentProfile from Describe()."""
+        return profile_from_embodiment_spec(
+            self.describe_spec(),
+            control_space_override=control_space_override,
+        )
+
+    def time_sync_metadata(self) -> dict[str, Any] | None:
+        """Return latest clock skew, RTT, drift, and ClockQuality telemetry, or None."""
+        client = self._client
+        if client is None:
+            return None
+        ts = getattr(client, "time_sync", None)
+        if ts is None:
+            return None
+        est = getattr(ts, "best_estimate", None)
+        if est is None:
+            return None
+        quality = getattr(est, "server_clock_quality", None) or getattr(
+            ts, "clock_quality", None
+        )
+        drift_ppm = getattr(est, "clock_drift_ppm", None)
+        return {
+            "clock_skew_ns": int(est.clock_skew_ns),
+            "clock_rtt_ns": int(est.round_trip_ns),
+            "clock_drift_ppm": float(drift_ppm) if drift_ppm is not None else None,
+            "clock_quality": _serialize_clock_quality(quality),
+        }
 
     @property
     def lease_error(self) -> Exception | None:
@@ -742,8 +904,12 @@ class StatorControlSink:
         retention_policy: RetentionPolicy | None = None,
         assignment_id: str | None = None,
         scene_id: str | None = None,
+        traceparent: str | None = None,
     ) -> dict[str, Any]:
         client = self._require_client()
+        validated_tp = (
+            validate_traceparent(traceparent) if traceparent is not None else None
+        )
         acquired_here = False
         if not self._has_recording_lease(client):
             info = client.acquire_lease(
@@ -765,24 +931,36 @@ class StatorControlSink:
             if failure_mode is not None:
                 merged_metadata.setdefault("failure_mode", failure_mode)
 
+        acq_kwargs: dict[str, Any] = {
+            "run_id": run_id or "",
+            "collection_mode": collection_mode,
+            "task": task or "",
+            "task_id": task_id or "",
+            "scene_id": scene_id or "",
+            "operator_id": operator_id or "",
+            "assignment_id": assignment_id or "",
+            "episode_kind": episode_kind,
+            "retention_policy": retention_policy,
+            "tags": dict(tags) if tags is not None else None,
+            "metadata": merged_metadata,
+        }
+        if validated_tp is not None:
+            acq_kwargs["trace_id"] = validated_tp
+
+        tp_token = (
+            _ACTIVE_GRPC_TRACEPARENT.set(validated_tp)
+            if validated_tp is not None
+            else None
+        )
         try:
-            status = client.acquisition.start(
-                run_id=run_id or "",
-                collection_mode=collection_mode,
-                task=task or "",
-                task_id=task_id or "",
-                scene_id=scene_id or "",
-                operator_id=operator_id or "",
-                assignment_id=assignment_id or "",
-                episode_kind=episode_kind,
-                retention_policy=retention_policy,
-                tags=dict(tags) if tags is not None else None,
-                metadata=merged_metadata,
-            )
+            status = client.acquisition.start(**acq_kwargs)
         except Exception:
             if acquired_here:
                 self._release_recording_lease_best_effort(client)
             raise
+        finally:
+            if tp_token is not None:
+                _ACTIVE_GRPC_TRACEPARENT.reset(tp_token)
         return _acquisition_status_to_dict(status)
 
     def mark_recording(
@@ -958,10 +1136,12 @@ class StatorControlSink:
                 pass
         client = self._client
         self._client = None
+        self._spec = None
         self._lease_epoch = None
         self._lease_epochs.clear()
         self._auto_recording_lease = False
         if client is not None:
+            self._stop_time_sync(client)
             try:
                 client.close()
             except Exception:

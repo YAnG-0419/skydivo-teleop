@@ -92,8 +92,11 @@ def _build_arm_input(
             kwargs["profile"] = profile
         if start_clutched:
             kwargs["gripped"] = False
-    elif kind == "synthetic" and start_clutched:
-        kwargs["gripped"] = False
+    elif kind == "synthetic":
+        if profile is not None:
+            kwargs["frame_id"] = profile.operator_frame
+        if start_clutched:
+            kwargs["gripped"] = False
 
     try:
         return create_arm_input(kind, **kwargs)
@@ -257,9 +260,17 @@ def _add_tls_arguments(parser: argparse.ArgumentParser) -> None:
     )
 
 
+def _try_get_preset_profile(name: str) -> EmbodimentProfile | None:
+    if name.strip().lower() == "auto":
+        return None
+    try:
+        return get_profile(name)
+    except KeyError:
+        return None
+
+
 def _cmd_check_station(args: argparse.Namespace) -> int:
-    profile = get_profile(args.profile)
-    arm_spaces = {arm.group: arm.control_space for arm in profile.arms.values()}
+    preset_profile = _try_get_preset_profile(args.profile)
     action_sources: Any = None
     inspect_report: dict[str, Any] | None = None
     tls = _build_tls_settings(args)
@@ -271,6 +282,16 @@ def _cmd_check_station(args: argparse.Namespace) -> int:
     if tls is not None:
         sink_kwargs["tls"] = tls
     with StatorControlSink(**sink_kwargs) as sink:
+        if preset_profile is None:
+            describe_fn = getattr(sink, "describe_profile", None)
+            if not callable(describe_fn):
+                raise KeyError(
+                    f"Unknown embodiment profile {args.profile!r} and sink does not support dynamic Describe()"
+                )
+            profile = describe_fn()
+        else:
+            profile = preset_profile
+        arm_spaces = {arm.group: arm.control_space for arm in profile.arms.values()}
         report = dict(
             sink.check_capabilities(
                 profile.arm_groups(),
@@ -305,6 +326,7 @@ def _cmd_check_station(args: argparse.Namespace) -> int:
         sidecar_enabled=sidecar_enabled,
         action_sources=action_sources,
     )
+    report.setdefault("profile", profile.name)
     report["warnings"] = warnings
     report["action_source_ok"] = not warnings
     if action_sources is not None:
@@ -434,7 +456,21 @@ def _parse_max_target_velocity(
 
 
 def _cmd_run(args: argparse.Namespace) -> int:
-    profile = get_profile(args.profile)
+    tls = _build_tls_settings(args)
+    preset_profile = _try_get_preset_profile(args.profile)
+    if preset_profile is None:
+        probe_kwargs: dict[str, Any] = {
+            "target": args.target,
+            "client_id": args.client_id,
+            "lease_s": args.lease_s,
+            "time_sync_enabled": False,
+        }
+        if tls is not None:
+            probe_kwargs["tls"] = tls
+        with StatorControlSink(**probe_kwargs) as probe:
+            profile = probe.describe_profile()
+    else:
+        profile = preset_profile
     retargeter_overrides: dict[ArmSide, str] = {}
     if getattr(args, "left_retargeter", None) is not None:
         retargeter_overrides["left"] = args.left_retargeter
@@ -540,7 +576,6 @@ def _cmd_run(args: argparse.Namespace) -> int:
         getattr(args, "arm_filter_beta", None),
         arm_input_kind=args.arm_input,
     )
-    tls = _build_tls_settings(args)
     config = SessionConfig(
         target=args.target,
         client_id=args.client_id,
@@ -582,6 +617,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
             retention_policy=getattr(args, "retention_policy", None),
             assignment_id=getattr(args, "assignment_id", None),
             scene_id=getattr(args, "scene_id", None),
+            traceparent=getattr(args, "traceparent", None),
         ),
     )
 
@@ -935,7 +971,7 @@ def build_parser() -> argparse.ArgumentParser:
     check_parser.add_argument(
         "--profile",
         default="tianji-sharpa",
-        help="Embodiment profile name (default: tianji-sharpa).",
+        help="Embodiment profile name or 'auto' to derive dynamically from workcell Describe() (default: tianji-sharpa).",
     )
     check_parser.add_argument(
         "--client-id",
@@ -975,7 +1011,7 @@ def build_parser() -> argparse.ArgumentParser:
     run_parser.add_argument(
         "--profile",
         default="tianji-sharpa",
-        help="Embodiment profile name (default: tianji-sharpa).",
+        help="Embodiment profile name or 'auto' to derive dynamically from workcell Describe() (default: tianji-sharpa).",
     )
     run_parser.add_argument(
         "--client-id",
@@ -1219,6 +1255,14 @@ def build_parser() -> argparse.ArgumentParser:
         "--scene-id",
         default=None,
         help="Optional environment/scene identifier forwarded to DataAcquisitionService.StartAcquisition.",
+    )
+    run_parser.add_argument(
+        "--traceparent",
+        default=None,
+        help=(
+            "Optional W3C traceparent ('00-<32hex>-<16hex>-01') to propagate in "
+            "StartAcquisition and teleop_input.jsonl sidecar metadata (auto-generated per episode when unset)."
+        ),
     )
     run_parser.add_argument(
         "--acquire-mode",

@@ -7,6 +7,8 @@ from .config import (
     TlsSettings,
 )
 from .profiles import (
+    DM_GRIPPER_JOINT_LIMITS,
+    DM_GRIPPER_UNPREFIXED_JOINTS,
     FRANKA_LEFT_PROFILE,
     FRANKA_LEFT_WUJI_PROFILE,
     FRANKA_LSHARPA_RG20_PROFILE,
@@ -18,6 +20,7 @@ from .profiles import (
     LINKER_O30I_UNPREFIXED_JOINTS,
     PROFILES,
     SHARPA_UNPREFIXED_JOINTS,
+    TIANJI_M6S809_DM_PROFILE,
     TIANJI_SHARPA_PROFILE,
     TIANJI_WUJI_PROFILE,
     UR5E_LEFT_O30I_PROFILE,
@@ -32,6 +35,7 @@ from .profiles import (
     EmbodimentProfile,
     HandGroupProfile,
     get_profile,
+    profile_from_embodiment_spec,
     register_profile,
 )
 from .telemetry import (
@@ -43,6 +47,11 @@ from .telemetry import (
     LoopTelemetry,
     ServoTelemetry,
     SessionSnapshot,
+)
+from .tracing import (
+    generate_traceparent,
+    is_valid_traceparent,
+    validate_traceparent,
 )
 from .types import (
     MANUS_25_KEYPOINT_NAMES,
@@ -82,6 +91,8 @@ __all__ = [
     "ArmState",
     "ArmTelemetry",
     "ConnectionState",
+    "DM_GRIPPER_JOINT_LIMITS",
+    "DM_GRIPPER_UNPREFIXED_JOINTS",
     "EmbodimentProfile",
     "EpisodeKind",
     "EpisodeOutcome",
@@ -118,6 +129,7 @@ __all__ = [
     "SessionConfig",
     "SessionPhase",
     "SessionSnapshot",
+    "TIANJI_M6S809_DM_PROFILE",
     "TIANJI_SHARPA_PROFILE",
     "TIANJI_WUJI_PROFILE",
     "TeleopCommand",
@@ -132,6 +144,10 @@ __all__ = [
     "UR7E_O30I_PROFILE",
     "WUJI_HAND2_JOINT_LIMITS",
     "WUJI_UNPREFIXED_JOINTS",
+    "generate_traceparent",
     "get_profile",
+    "is_valid_traceparent",
+    "profile_from_embodiment_spec",
     "register_profile",
+    "validate_traceparent",
 ]

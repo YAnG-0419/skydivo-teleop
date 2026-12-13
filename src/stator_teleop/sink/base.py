@@ -6,6 +6,8 @@ from typing import Any, Protocol
 from stator_teleop.core import (
     AcquireMode,
     ArmControlSpace,
+    ArmSide,
+    EmbodimentProfile,
     EpisodeKind,
     EpisodeOutcome,
     RetentionPolicy,
@@ -65,6 +67,7 @@ class ControlSink(Protocol):
         retention_policy: RetentionPolicy | None = None,
         assignment_id: str | None = None,
         scene_id: str | None = None,
+        traceparent: str | None = None,
     ) -> dict[str, Any]: ...
 
     def mark_recording(
@@ -117,6 +120,19 @@ class ControlSink(Protocol):
 
     def inspect(self) -> dict[str, Any]:
         return {}
+
+    def describe_profile(
+        self,
+        *,
+        control_space_override: ArmControlSpace
+        | Mapping[ArmSide, ArmControlSpace]
+        | None = None,
+    ) -> EmbodimentProfile | None:
+        del control_space_override
+        return None
+
+    def time_sync_metadata(self) -> dict[str, Any] | None:
+        return None
 
     def list_tools(self) -> tuple[str, ...]:
         return ()

@@ -850,3 +850,258 @@ def test_rev3_mtls_handshake_and_auto_push_on_close(tmp_path: Path) -> None:
                 expected_run_id="mtls_run_01", outcome="success"
             )
             supervisor.release_lease(resource="recording")
+
+
+def test_rev3_timesync_resync_and_w3c_traceparent_over_real_grpc(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """End-to-end rev 3 StatorServer test for C06 TimeSyncClient + C40 W3C traceparent."""
+    import importlib.util
+    import time
+
+    from stator.server import _servicers
+    from stator_teleop.core import is_valid_traceparent
+
+    schema_path = (
+        Path(__file__).resolve().parents[1]
+        / "contracts"
+        / "teleop_sidecar_v1.schema.json"
+    )
+    validator_mod_path = Path(__file__).resolve().parent / "test_bronze_contract_v1.py"
+    validator_spec = importlib.util.spec_from_file_location(
+        "_rev3_sidecar_schema_mod", validator_mod_path
+    )
+    assert validator_spec is not None and validator_spec.loader is not None
+    validator_mod = importlib.util.module_from_spec(validator_spec)
+    validator_spec.loader.exec_module(validator_mod)
+    _validate_schema = validator_mod._validate_schema
+
+    schema = json.loads(schema_path.read_text(encoding="utf-8"))
+    observed_start_rpcs: list[tuple[str, dict[str, str]]] = []
+    orig_start = _servicers._DataAcquisitionServicer.StartAcquisition
+
+    def _spy_start(self_srv: Any, request: Any, context: Any) -> Any:
+        md = {str(k).lower(): str(v) for k, v in (context.invocation_metadata() or ())}
+        observed_start_rpcs.append((str(request.header.trace_id), md))
+        return orig_start(self_srv, request, context)
+
+    monkeypatch.setattr(
+        _servicers._DataAcquisitionServicer, "StartAcquisition", _spy_start
+    )
+
+    acq_root = tmp_path / "p2b_runs"
+    backend = _TianjiSharpaTestBackend()
+    server = StatorServer(
+        backend,
+        acquisition_dir=acq_root,
+        clock_sync_source="ptp",
+    )
+
+    external_tp = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+    with server.serve_in_background("127.0.0.1:0") as host:
+        sink = StatorControlSink(
+            target=host,
+            client_id="teleop_p2b",
+            lease_s=15.0,
+            time_sync_interval_s=0.05,
+            time_sync_initial_samples=3,
+        )
+        session = TeleopSession(
+            TIANJI_SHARPA_PROFILE,
+            SessionConfig(
+                target=host,
+                client_id="teleop_p2b",
+                recording=RecordingConfig(
+                    enabled=False,
+                    stream_sidecar=True,
+                ),
+            ),
+            sink,
+        )
+        session.start()
+        ts_client = sink._client.time_sync
+        try:
+            # 1. Verify initial 3 TimeSync samples populated skew, RTT, drift, and ClockQuality.
+            assert ts_client.update_count >= 3
+            meta = sink.time_sync_metadata()
+            assert meta is not None
+            assert isinstance(meta["clock_skew_ns"], int)
+            assert isinstance(meta["clock_rtt_ns"], int) and meta["clock_rtt_ns"] >= 0
+            assert meta["clock_drift_ppm"] is not None
+            assert meta["clock_quality"]["source"] == "ptp"
+            assert meta["clock_quality"]["synchronized"] is True
+            assert meta["clock_quality"]["host_boot_id"]
+
+            # 2. Verify periodic background resync actually ticks beyond initial 3 samples.
+            deadline = time.monotonic() + 1.0
+            while ts_client.update_count <= 3 and time.monotonic() < deadline:
+                time.sleep(0.02)
+            assert ts_client.update_count > 3
+
+            # 3. Episode 1: auto-generated W3C traceparent propagates in header + gRPC metadata + sidecar.
+            session.start_episode(run_id="p2b_auto_tp")
+            auto_tp = session.active_traceparent
+            assert auto_tp is not None and is_valid_traceparent(auto_tp)
+            session.stop_episode(outcome="success")
+
+            # 4. Episode 2: externally supplied W3C traceparent propagates verbatim.
+            session.start_episode(run_id="p2b_ext_tp", traceparent=external_tp)
+            assert session.active_traceparent == external_tp
+            session.stop_episode(outcome="success")
+        finally:
+            session.close()
+
+        # 5. Verify background resync thread stopped cleanly on close().
+        assert ts_client._resync_thread is None
+        final_count = ts_client.update_count
+        time.sleep(0.12)
+        assert ts_client.update_count == final_count
+
+        # 6. Verify real gRPC server saw both RequestHeader.trace_id and invocation_metadata["traceparent"].
+        assert len(observed_start_rpcs) == 2
+        assert observed_start_rpcs[0][0] == auto_tp
+        assert observed_start_rpcs[0][1].get("traceparent") == auto_tp
+        assert observed_start_rpcs[1][0] == external_tp
+        assert observed_start_rpcs[1][1].get("traceparent") == external_tp
+
+        # 7. Verify both streamed teleop_input.jsonl headers match teleop_sidecar_v1.schema.json.
+        for run_id, expected_tp in (
+            ("p2b_auto_tp", auto_tp),
+            ("p2b_ext_tp", external_tp),
+        ):
+            committed = (
+                acq_root
+                / run_id
+                / "sidecars"
+                / "teleop_p2b"
+                / DEFAULT_RUN_DIR_SIDECAR_FILENAME
+            )
+            assert committed.is_file()
+            header = json.loads(committed.read_text(encoding="utf-8").splitlines()[0])
+            assert _validate_schema(schema, schema, header) == []
+            h_meta = header["metadata"]
+            assert h_meta["traceparent"] == expected_tp
+            assert isinstance(h_meta["clock_skew_ns"], int)
+            assert isinstance(h_meta["clock_rtt_ns"], int)
+            assert h_meta["clock_drift_ppm"] is not None
+            assert h_meta["clock_quality"]["source"] == "ptp"
+            assert h_meta["clock_quality"]["synchronized"] is True
+
+
+def test_rev3_dynamic_describe_profile_auto_check_and_run_for_unknown_robot(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Unknown custom EmbodimentSpec resolves end-to-end via Describe() without hardcoded PROFILES."""
+    from stator_teleop.core import PROFILES
+
+    assert "custom-atlas-v9" not in PROFILES
+
+    class _UnknownCustomBackend(_TianjiSharpaTestBackend):
+        def describe(self) -> EmbodimentSpec:
+            return EmbodimentSpec(
+                protocol_revision=PROTOCOL_REVISION,
+                station=StationIdentity(
+                    robot_type="custom_atlas_v9",
+                    robot_id="atlas-cell-09",
+                ),
+                provenance=SoftwareProvenance(spec_version="v3.0.0", use_sim_time=True),
+                model=RobotModel(
+                    groups=(
+                        MotionGroupSpec(
+                            name="left_arm",
+                            joints=tuple(
+                                JointSpec(f"atlas_l_j{i}", "rad", -3.0, 3.0)
+                                for i in range(1, 8)
+                            ),
+                            allowed_modes=("servo_pose",),
+                            base_frame="pelvis",
+                            tip_frame="atlas_l_tcp",
+                            supported_spaces=("cartesian",),
+                            capabilities=("servo_pose",),
+                        ),
+                        MotionGroupSpec(
+                            name="right_arm",
+                            joints=tuple(
+                                JointSpec(f"atlas_r_j{i}", "rad", -3.0, 3.0)
+                                for i in range(1, 8)
+                            ),
+                            allowed_modes=("servo_pose",),
+                            base_frame="pelvis",
+                            tip_frame="atlas_r_tcp",
+                            supported_spaces=("cartesian",),
+                            capabilities=("servo_pose",),
+                        ),
+                        MotionGroupSpec(
+                            name="left_gripper",
+                            joints=(JointSpec("atlas_l_grip", "rad", 0.0, 1.5),),
+                            allowed_modes=("servo_joint",),
+                            supported_spaces=("joint",),
+                            capabilities=("servo_joint",),
+                        ),
+                        MotionGroupSpec(
+                            name="head",
+                            joints=(JointSpec("atlas_head_yaw", "rad"),),
+                            capabilities=("servo_joint",),
+                        ),
+                    )
+                ),
+            )
+
+        def observe(self) -> BackendObservation:
+            return BackendObservation(
+                groups={
+                    "left_arm": BackendGroupState(
+                        positions={f"atlas_l_j{i}": 0.0 for i in range(1, 8)},
+                        control_mode="servo_pose",
+                        tcp_pose=Pose3D("pelvis", 0.3, 0.2, 0.4, 0.0, 0.0, 0.0, 1.0),
+                    ),
+                    "right_arm": BackendGroupState(
+                        positions={f"atlas_r_j{i}": 0.0 for i in range(1, 8)},
+                        control_mode="servo_pose",
+                        tcp_pose=Pose3D("pelvis", 0.3, -0.2, 0.4, 0.0, 0.0, 0.0, 1.0),
+                    ),
+                    "left_gripper": BackendGroupState(
+                        positions={"atlas_l_grip": 0.0},
+                        control_mode="servo_joint",
+                    ),
+                    "head": BackendGroupState(
+                        positions={"atlas_head_yaw": 0.0},
+                        control_mode="servo_joint",
+                    ),
+                }
+            )
+
+    backend = _UnknownCustomBackend()
+    server = StatorServer(backend)
+    with server.serve_in_background("127.0.0.1:0") as host:
+        # 1. check-station --profile auto resolves unknown custom robot dynamically.
+        rc_chk = cli_main(["check-station", "--target", host, "--profile", "auto"])
+        assert rc_chk == 0
+        report = json.loads(capsys.readouterr().out)
+        assert report["ok"] is True
+        assert report["profile"] == "custom-atlas-v9"
+        assert set(report["arms"]) == {"left_arm", "right_arm"}
+        assert set(report["hands"]) == {"left_gripper"}
+
+        # 2. run --profile auto connects, synthesizes profile from Describe(), and drives servo commands.
+        rc_run = cli_main(
+            [
+                "run",
+                "--target",
+                host,
+                "--profile",
+                "auto",
+                "--arm-input",
+                "synthetic",
+                "--no-tui",
+                "--max-ticks",
+                "15",
+                "--rate-hz",
+                "100",
+            ]
+        )
+        assert rc_run == 0
+        run_stats = json.loads(capsys.readouterr().out)
+        assert run_stats["ticks"] >= 1
+        assert len(backend.servo_commands) >= 1

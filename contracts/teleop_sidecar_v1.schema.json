@@ -237,7 +237,58 @@
           "description": "Optional globally unique episode UUID assigned by the workcell recorder."
         },
         "metadata": {
-          "type": "object"
+          "type": "object",
+          "additionalProperties": true,
+          "properties": {
+            "traceparent": {
+              "type": "string",
+              "minLength": 55,
+              "description": "W3C Trace Context Level 1 traceparent (00-<32hex>-<16hex>-<2hex>) propagated across episode acquisition and sidecar."
+            },
+            "clock_skew_ns": {
+              "type": "integer",
+              "description": "Latest estimated operator-to-workcell monotonic clock skew in nanoseconds from TimeSyncService."
+            },
+            "clock_rtt_ns": {
+              "type": "integer",
+              "description": "Latest minimum-window round-trip time in nanoseconds from TimeSyncService."
+            },
+            "clock_drift_ppm": {
+              "type": [
+                "number",
+                "null"
+              ],
+              "description": "Latest estimated clock drift rate in parts-per-million from TimeSyncService, or null if unavailable."
+            },
+            "clock_quality": {
+              "type": [
+                "object",
+                "null"
+              ],
+              "description": "Server ClockQuality snapshot reported by rev 3 TimeSyncService, or null if unavailable.",
+              "additionalProperties": true,
+              "properties": {
+                "source": {
+                  "type": "string"
+                },
+                "synchronized": {
+                  "type": "boolean"
+                },
+                "server_wall_ns": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "estimated_error_ns": {
+                  "type": "integer"
+                },
+                "host_boot_id": {
+                  "type": "string"
+                }
+              }
+            }
+          }
         }
       }
     },

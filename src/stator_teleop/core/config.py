@@ -5,6 +5,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from .tracing import validate_traceparent
 from .types import (
     AcquireMode,
     ArmSide,
@@ -81,6 +82,13 @@ class RecordingConfig:
     retention_policy: RetentionPolicy | None = None
     assignment_id: str | None = None
     scene_id: str | None = None
+    traceparent: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.traceparent is not None:
+            object.__setattr__(
+                self, "traceparent", validate_traceparent(self.traceparent)
+            )
 
 
 @dataclass(frozen=True, slots=True)

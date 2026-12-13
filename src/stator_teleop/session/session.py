@@ -42,6 +42,8 @@ from stator_teleop.core import (
     SessionSnapshot,
     TeleopCommand,
     TriggerEvent,
+    generate_traceparent,
+    validate_traceparent,
 )
 from stator_teleop.inputs.base import ArmInputAdapter, HandInputAdapter, TriggerSource
 from stator_teleop.mapping import (
@@ -399,6 +401,7 @@ class TeleopSession:
         self.recording_active: bool = False
         self.active_run_id: str | None = None
         self.active_episode_uuid: str | None = None
+        self.active_traceparent: str | None = None
         self.sidecar: JsonlInputSidecar | None = None
         self._active_sidecar_manifest_path: str | None = None
         self._active_sidecar_origin: str | None = None
@@ -774,6 +777,25 @@ class TeleopSession:
     def _sink_lease_error(self) -> Exception | None:
         err = getattr(self.sink, "lease_error", None)
         return err if isinstance(err, Exception) else None
+
+    def _sink_time_sync_metadata(self) -> dict[str, Any] | None:
+        fn = getattr(self.sink, "time_sync_metadata", None)
+        if not callable(fn):
+            return None
+        try:
+            raw = fn()
+        except Exception:
+            return None
+        if not isinstance(raw, Mapping) or not raw:
+            return None
+        return dict(raw)
+
+    def _resolve_episode_traceparent(self, explicit: str | None = None) -> str:
+        if explicit is not None:
+            return validate_traceparent(explicit)
+        if self.config.recording.traceparent is not None:
+            return validate_traceparent(self.config.recording.traceparent)
+        return generate_traceparent()
 
     def _sink_mark_recording(
         self,
@@ -2818,6 +2840,7 @@ class TeleopSession:
         retention_policy: RetentionPolicy | None = None,
         assignment_id: str | None = None,
         scene_id: str | None = None,
+        traceparent: str | None = None,
     ) -> dict[str, Any]:
         if self.recording_active:
             raise RuntimeError("Recording episode is already active")
@@ -2826,6 +2849,7 @@ class TeleopSession:
                 "External sidecar is attached; call push_sidecar() before starting a teleop-owned episode"
             )
 
+        episode_traceparent = self._resolve_episode_traceparent(traceparent)
         self._reset_hand_retargeters()
         tags: dict[str, str] = {
             **self.config.recording.tags,
@@ -2841,9 +2865,13 @@ class TeleopSession:
             **(dict(extra_metadata) if extra_metadata is not None else {}),
             "profile": self.profile.name,
             "trace_id": self._ensure_trace_id(),
+            "traceparent": episode_traceparent,
             "input_devices": input_devices,
             "hand_retargeters": self._hand_retargeter_metadata(),
         }
+        time_sync_meta = self._sink_time_sync_metadata()
+        if time_sync_meta is not None:
+            metadata.update(time_sync_meta)
         use_stream_sidecar = (
             self.config.recording.stream_sidecar
             and self._sink_supports_upload_sidecar()
@@ -2870,6 +2898,8 @@ class TeleopSession:
             "tags": tags,
             "metadata": metadata,
         }
+        if _sink_accepts_kwarg(self.sink.start_recording, "traceparent"):
+            start_kwargs["traceparent"] = episode_traceparent
         if self.config.recording.task is not None:
             start_kwargs["task"] = self.config.recording.task
         if self.config.recording.task_id is not None:
@@ -3013,6 +3043,7 @@ class TeleopSession:
         self.recording_active = True
         self.active_run_id = effective_run_id
         self.active_episode_uuid = episode_uuid
+        self.active_traceparent = episode_traceparent
         with self._telemetry_lock:
             self._recording_started_monotonic_s = time.monotonic()
         self.stats.episodes_started += 1
@@ -3061,6 +3092,7 @@ class TeleopSession:
             return None
 
         run_id = self.active_run_id
+        active_traceparent = self.active_traceparent
         sidecar = self.sidecar
         sidecar_path = str(sidecar.path.resolve()) if sidecar is not None else None
         manifest_sidecar_path = self._active_sidecar_manifest_path
@@ -3124,6 +3156,9 @@ class TeleopSession:
             metadata_update: dict[str, Any] = {
                 "hand_retargeters": self._hand_retargeter_metadata(),
             }
+            time_sync_meta = self._sink_time_sync_metadata()
+            if time_sync_meta is not None:
+                metadata_update.update(time_sync_meta)
             if manifest_sidecar_path is not None:
                 metadata_update["teleop_sidecar_path"] = manifest_sidecar_path
             elif clear_start_sidecar_path:
@@ -3159,6 +3194,7 @@ class TeleopSession:
             self.recording_active = False
             self.active_run_id = None
             self.active_episode_uuid = None
+            self.active_traceparent = None
             self._active_sidecar_manifest_path = None
             self._active_sidecar_origin = None
             self._clear_start_sidecar_path = False
@@ -3170,6 +3206,8 @@ class TeleopSession:
         summary: dict[str, Any] = dict(res)
         if run_id is not None:
             summary.setdefault("run_id", run_id)
+        if active_traceparent is not None:
+            summary["traceparent"] = active_traceparent
         summary["outcome"] = outcome
         if outcome_reason is not None:
             summary["outcome_reason"] = outcome_reason
@@ -3215,6 +3253,7 @@ class TeleopSession:
             self.recording_active = False
             self.active_run_id = None
             self.active_episode_uuid = None
+            self.active_traceparent = None
             self._active_sidecar_manifest_path = None
             self._active_sidecar_origin = None
             self._clear_start_sidecar_path = False
@@ -3236,6 +3275,7 @@ class TeleopSession:
         *,
         episode_uuid: str | None = None,
         metadata: Mapping[str, Any] | None = None,
+        traceparent: str | None = None,
     ) -> JsonlInputSidecar:
         """Attach a teleop_input.jsonl sidecar to an external supervisor-owned run_id.
 
@@ -3268,14 +3308,19 @@ class TeleopSession:
             "hand": self._hand_input.name if self._hand_input is not None else None,
             "triggers": [trigger.name for trigger in self._triggers],
         }
+        episode_traceparent = self._resolve_episode_traceparent(traceparent)
         sidecar_metadata: dict[str, Any] = {
             **self.config.recording.metadata,
             **(dict(metadata) if metadata is not None else {}),
             "profile": self.profile.name,
             "trace_id": self._ensure_trace_id(),
+            "traceparent": episode_traceparent,
             "input_devices": input_devices,
             "hand_retargeters": self._hand_retargeter_metadata(),
         }
+        time_sync_meta = self._sink_time_sync_metadata()
+        if time_sync_meta is not None:
+            sidecar_metadata.update(time_sync_meta)
         try:
             new_sidecar = JsonlInputSidecar(
                 local_path,
@@ -3394,10 +3439,12 @@ class TeleopSession:
                     self.recording_active = False
                     self.active_run_id = None
                     self.active_episode_uuid = None
+                    self.active_traceparent = None
             else:
                 self.recording_active = False
                 self.active_run_id = None
                 self.active_episode_uuid = None
+                self.active_traceparent = None
         elif self._attached_run_id is not None and self.sidecar is not None:
             if (
                 self._connection_state == "connected"
