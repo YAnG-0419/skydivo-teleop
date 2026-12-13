@@ -350,6 +350,28 @@ def _load_retargeter_config_yaml(
     return dict(raw), {}
 
 
+def _resolve_arm_one_euro(
+    cutoff_hz: float | None,
+    beta: float | None,
+    *,
+    arm_input_kind: str,
+) -> OneEuroConfig:
+    """Resolve Cartesian SE(3) One-Euro config (lower lag default for PICO VR)."""
+    default_cutoff = 2.5 if arm_input_kind == "pico" else 1.0
+    default_beta = 0.7 if arm_input_kind == "pico" else 0.5
+    resolved_cutoff = default_cutoff if cutoff_hz is None else float(cutoff_hz)
+    resolved_beta = default_beta if beta is None else float(beta)
+    if not math.isfinite(resolved_cutoff) or resolved_cutoff < 0.0:
+        raise ValueError("--arm-filter-cutoff must be finite and >= 0.0")
+    if not math.isfinite(resolved_beta) or resolved_beta < 0.0:
+        raise ValueError("--arm-filter-beta must be finite and >= 0.0")
+    return OneEuroConfig(
+        min_cutoff=resolved_cutoff,
+        beta=resolved_beta,
+        d_cutoff=1.0,
+    )
+
+
 def _resolve_joint_one_euro(
     cutoff_hz: float | None, *, arm_input_kind: str
 ) -> OneEuroConfig | None:
@@ -513,6 +535,11 @@ def _cmd_run(args: argparse.Namespace) -> int:
                     max_target_velocities_rad_s=side_max_vel_vec,
                 )
 
+    arm_one_euro = _resolve_arm_one_euro(
+        getattr(args, "arm_filter_cutoff", None),
+        getattr(args, "arm_filter_beta", None),
+        arm_input_kind=args.arm_input,
+    )
     tls = _build_tls_settings(args)
     config = SessionConfig(
         target=args.target,
@@ -528,6 +555,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
             operator_frame=profile.operator_frame,
             position_scale=args.position_scale,
             input_timeout_s=arm_input_timeout_s,
+            one_euro=arm_one_euro,
         ),
         joint_arm_mapping=base_joint_cfg,
         joint_arm_mapping_overrides=joint_overrides,
@@ -981,6 +1009,24 @@ def build_parser() -> argparse.ArgumentParser:
         help=(
             "Arm input stale timeout in seconds before pausing arms "
             "(default: 0.35 for pico, 0.2 otherwise)."
+        ),
+    )
+    run_parser.add_argument(
+        "--arm-filter-cutoff",
+        type=float,
+        default=None,
+        help=(
+            "Cartesian SE(3) One-Euro min_cutoff in Hz (0.0 disables filtering; "
+            "default: 2.5 for pico, 1.0 otherwise)."
+        ),
+    )
+    run_parser.add_argument(
+        "--arm-filter-beta",
+        type=float,
+        default=None,
+        help=(
+            "Cartesian SE(3) One-Euro speed slope beta "
+            "(default: 0.7 for pico, 0.5 otherwise)."
         ),
     )
     run_parser.add_argument(

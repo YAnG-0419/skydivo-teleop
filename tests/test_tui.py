@@ -516,6 +516,7 @@ class TestCliTuiFlags:
                 **kwargs: Any,
             ) -> None:
                 captured["profile"] = profile
+                captured["config"] = config
                 captured["arm_input"] = kwargs.get("arm_input")
                 captured["triggers"] = kwargs.get("triggers")
 
@@ -549,6 +550,8 @@ class TestCliTuiFlags:
         assert rc == 0
         capsys.readouterr()
         assert captured["profile"].name == "tianji-wuji"
+        assert captured["config"].arm_mapping.one_euro.min_cutoff == pytest.approx(2.5)
+        assert captured["config"].arm_mapping.one_euro.beta == pytest.approx(0.7)
         assert isinstance(captured["arm_input"], PicoArmInput)
         assert captured["arm_input"].heading_ready is False
         triggers = captured["triggers"]
@@ -563,6 +566,10 @@ class TestCliTuiFlags:
                 "tianji-wuji",
                 "--arm-input",
                 "pico",
+                "--arm-filter-cutoff",
+                "3.5",
+                "--arm-filter-beta",
+                "0.9",
                 "--no-tui",
                 "--max-ticks",
                 "1",
@@ -570,8 +577,27 @@ class TestCliTuiFlags:
         )
         assert rc_plain == 0
         capsys.readouterr()
+        assert captured["config"].arm_mapping.one_euro.min_cutoff == pytest.approx(3.5)
+        assert captured["config"].arm_mapping.one_euro.beta == pytest.approx(0.9)
         assert isinstance(captured["arm_input"], PicoArmInput)
         assert captured["arm_input"].heading_ready is True
+
+        rc_syn = main(
+            [
+                "run",
+                "--profile",
+                "tianji-wuji",
+                "--arm-input",
+                "synthetic",
+                "--no-tui",
+                "--max-ticks",
+                "1",
+            ]
+        )
+        assert rc_syn == 0
+        capsys.readouterr()
+        assert captured["config"].arm_mapping.one_euro.min_cutoff == pytest.approx(1.0)
+        assert captured["config"].arm_mapping.one_euro.beta == pytest.approx(0.5)
 
         rc_dev = main(["list-devices"])
         assert rc_dev == 0
