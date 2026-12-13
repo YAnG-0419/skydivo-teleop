@@ -12,6 +12,8 @@ from stator_teleop.core.profiles import (
     LINKER_G20_UNPREFIXED_JOINTS,
     SHARPA_UNPREFIXED_JOINTS,
     TIANJI_SHARPA_PROFILE,
+    TIANJI_WUJI_PROFILE,
+    WUJI_HAND2_JOINT_LIMITS,
     WUJI_UNPREFIXED_JOINTS,
     HandGroupProfile,
 )
@@ -243,6 +245,32 @@ def test_wuji_hand_retargeter(side: ArmSide) -> None:
     assert clamped_q is not None
     assert all(0.0 <= v <= 0.5 for v in clamped_q)
     assert clamped_q[4] == pytest.approx(0.5)
+
+    # Wuji Hand 2 thumb_cmc_flex safe upper bound (1.291 rad) clamps excessive flexion
+    # both with TIANJI_WUJI_PROFILE (URDF limits) and even without profile.joint_limits.
+    base_frame = make_synthetic_human_hand_frame(side, curl=1.0)
+    extreme_pts = np.array(base_frame.positions, copy=True)
+    # Point thumb proximal bone straight into palmar (-Z) direction (~pi/2 = 1.57 rad > 1.291).
+    extreme_pts[2] = extreme_pts[1] + np.array([0.0, 0.0, -0.042], dtype=np.float64)
+    extreme_frame = HumanHandFrame(side=side, positions=extreme_pts, stamp_s=1.0)
+
+    for test_prof in (
+        TIANJI_WUJI_PROFILE.hands[side],
+        HandGroupProfile(
+            side=profile.side,
+            group=profile.group,
+            canonical_joints=profile.canonical_joints,
+            home_positions=profile.home_positions,
+            hand_model=profile.hand_model,
+            unit=profile.unit,
+            joint_limits=(),
+        ),
+    ):
+        extreme_q = retargeter.retarget(extreme_frame, test_prof)
+        assert extreme_q is not None
+        assert extreme_q[0] == pytest.approx(1.291, abs=1e-6)
+        for val, (lo, hi) in zip(extreme_q, WUJI_HAND2_JOINT_LIMITS, strict=True):
+            assert lo <= val <= hi
 
 
 def test_linker_g20_retargeter() -> None:

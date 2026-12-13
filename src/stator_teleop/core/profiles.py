@@ -53,6 +53,25 @@ WUJI_UNPREFIXED_JOINTS: tuple[str, ...] = (
     "pinky_dip",
 )
 
+# Joint limits from Wuji Hand 2 URDF (wuji_description/hand2/hand2_beta2/body/urdf/{left,right}-ros.urdf)
+_WUJI_HAND2_FINGER_LIMITS: tuple[tuple[float, float], ...] = (
+    (-1.047, 1.570),  # mcp_flex
+    (-0.698, 0.698),  # mcp_abd
+    (-1.047, 2.094),  # pip
+    (-1.047, 1.570),  # dip
+)
+
+WUJI_HAND2_JOINT_LIMITS: tuple[tuple[float, float], ...] = (
+    (-1.187, 1.291),  # thumb_cmc_flex
+    (-1.484, 0.698),  # thumb_cmc_abd
+    (-1.047, 1.570),  # thumb_mcp
+    (-1.047, 1.570),  # thumb_ip
+    *_WUJI_HAND2_FINGER_LIMITS,  # index
+    *_WUJI_HAND2_FINGER_LIMITS,  # middle
+    *_WUJI_HAND2_FINGER_LIMITS,  # ring
+    *_WUJI_HAND2_FINGER_LIMITS,  # pinky
+)
+
 LINKER_G20_UNPREFIXED_JOINTS: tuple[str, ...] = (
     "thumb_base",
     "index_finger_base",
@@ -184,6 +203,7 @@ def _wuji_hand(side: ArmSide) -> HandGroupProfile:
         home_positions=(0.0,) * len(WUJI_UNPREFIXED_JOINTS),
         hand_model="wuji",
         unit="rad",
+        joint_limits=WUJI_HAND2_JOINT_LIMITS,
     )
 
 
@@ -230,10 +250,8 @@ def _linker_o30i_hand(side: ArmSide) -> HandGroupProfile:
     )
 
 
-TIANJI_SHARPA_PROFILE = EmbodimentProfile(
-    name="tianji-sharpa",
-    operator_frame="torso",
-    arms={
+def _tianji_arms() -> dict[ArmSide, ArmGroupProfile]:
+    return {
         "left": ArmGroupProfile(
             side="left",
             group="left_arm",
@@ -246,10 +264,26 @@ TIANJI_SHARPA_PROFILE = EmbodimentProfile(
             base_frame="torso",
             tip_frame="TCP_Link_R",
         ),
-    },
+    }
+
+
+TIANJI_SHARPA_PROFILE = EmbodimentProfile(
+    name="tianji-sharpa",
+    operator_frame="torso",
+    arms=_tianji_arms(),
     hands={
         "left": _sharpa_hand("left"),
         "right": _sharpa_hand("right"),
+    },
+)
+
+TIANJI_WUJI_PROFILE = EmbodimentProfile(
+    name="tianji-wuji",
+    operator_frame="torso",
+    arms=_tianji_arms(),
+    hands={
+        "left": _wuji_hand("left"),
+        "right": _wuji_hand("right"),
     },
 )
 
@@ -354,6 +388,7 @@ UR5E_RIGHT_O30I_PROFILE = EmbodimentProfile(
 
 PROFILES: dict[str, EmbodimentProfile] = {
     TIANJI_SHARPA_PROFILE.name: TIANJI_SHARPA_PROFILE,
+    TIANJI_WUJI_PROFILE.name: TIANJI_WUJI_PROFILE,
     FRANKA_SHARPA_PROFILE.name: FRANKA_SHARPA_PROFILE,
     FRANKA_WUJI_PROFILE.name: FRANKA_WUJI_PROFILE,
     FRANKA_LSHARPA_RG20_PROFILE.name: FRANKA_LSHARPA_RG20_PROFILE,

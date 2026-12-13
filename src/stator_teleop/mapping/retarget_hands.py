@@ -40,7 +40,7 @@ _FOUR_FINGER_CHAINS: tuple[tuple[str, tuple[int, int, int, int, int]], ...] = (
 _THUMB_CHAIN: tuple[int, int, int, int, int] = (0, 1, 2, 3, 4)
 
 _WUJI_SAFE_LIMITS: tuple[tuple[float, float], ...] = (
-    _SAFE_FLEX_LIMITS,  # thumb_cmc_flex
+    (0.0, 1.291),  # thumb_cmc_flex (Wuji Hand 2 URDF upper limit)
     _SAFE_ABD_LIMITS,  # thumb_cmc_abd
     _SAFE_FLEX_LIMITS,  # thumb_mcp
     _SAFE_FLEX_LIMITS,  # thumb_ip

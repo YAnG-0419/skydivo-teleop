@@ -19,7 +19,9 @@ from stator_teleop.core import (
     FRANKA_WUJI_PROFILE,
     PROFILES,
     TIANJI_SHARPA_PROFILE,
+    TIANJI_WUJI_PROFILE,
     UR6_JOINT_PROFILE,
+    WUJI_HAND2_JOINT_LIMITS,
     WUJI_UNPREFIXED_JOINTS,
     AcquireMode,
     ArmControlSpace,
@@ -182,6 +184,7 @@ def test_single_arm_franka_profiles_registered_and_well_formed(
             f"{short}_{j}" for j in WUJI_UNPREFIXED_JOINTS
         )
         assert len(hand.canonical_joints) == 20
+        assert hand.joint_limits == WUJI_HAND2_JOINT_LIMITS
         assert profile.hand_groups() == (f"{side}_hand",)
         assert profile.all_groups() == (f"{side}_arm", f"{side}_hand")
     else:
@@ -194,6 +197,7 @@ def test_existing_dual_arm_profiles_unchanged_and_list_profiles_cli(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     assert get_profile("tianji-sharpa") is TIANJI_SHARPA_PROFILE
+    assert get_profile("tianji-wuji") is TIANJI_WUJI_PROFILE
     assert get_profile("franka-sharpa") is FRANKA_SHARPA_PROFILE
     assert get_profile("franka-wuji") is FRANKA_WUJI_PROFILE
     assert get_profile("franka-lsharpa-rg20") is FRANKA_LSHARPA_RG20_PROFILE
@@ -207,12 +211,59 @@ def test_existing_dual_arm_profiles_unchanged_and_list_profiles_cli(
     payload = json.loads(capsys.readouterr().out)
     names = {entry["name"] for entry in payload}
     assert {
+        "tianji-sharpa",
+        "tianji-wuji",
         "franka-left",
         "franka-right",
         "franka-left-wuji",
         "franka-right-wuji",
         "franka-wuji",
     }.issubset(names)
+
+
+def test_tianji_wuji_profile_and_wuji_hand2_urdf_limits() -> None:
+    profile = get_profile("tianji-wuji")
+    assert profile is TIANJI_WUJI_PROFILE
+    assert profile.operator_frame == "torso"
+    assert profile.arm_groups() == ("left_arm", "right_arm")
+    assert profile.hand_groups() == ("left_hand", "right_hand")
+    assert profile.all_groups() == ("left_arm", "right_arm", "left_hand", "right_hand")
+
+    for side, expected_tip in (("left", "TCP_Link_L"), ("right", "TCP_Link_R")):
+        arm = profile.arms[side]
+        assert arm.side == side
+        assert arm.group == f"{side}_arm"
+        assert arm.base_frame == "torso"
+        assert arm.tip_frame == expected_tip
+        assert arm.control_space == "cartesian"
+
+        hand = profile.hands[side]
+        short = "l" if side == "left" else "r"
+        assert hand.side == side
+        assert hand.group == f"{side}_hand"
+        assert hand.hand_model == "wuji"
+        assert hand.unit == "rad"
+        assert hand.canonical_joints == tuple(
+            f"{short}_{j}" for j in WUJI_UNPREFIXED_JOINTS
+        )
+        assert len(hand.joint_limits) == 20
+        assert hand.joint_limits == WUJI_HAND2_JOINT_LIMITS
+
+    # Verify exact Wuji Hand 2 URDF bounds on thumb and four fingers.
+    assert WUJI_HAND2_JOINT_LIMITS[:4] == (
+        (-1.187, 1.291),
+        (-1.484, 0.698),
+        (-1.047, 1.570),
+        (-1.047, 1.570),
+    )
+    for finger_idx in range(4):
+        base = 4 + finger_idx * 4
+        assert WUJI_HAND2_JOINT_LIMITS[base : base + 4] == (
+            (-1.047, 1.570),
+            (-0.698, 0.698),
+            (-1.047, 2.094),
+            (-1.047, 1.570),
+        )
 
 
 @pytest.mark.parametrize(
