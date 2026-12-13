@@ -267,9 +267,12 @@ class TestPicoArmInput:
         s2 = adapter.poll(1.02)
         assert s2["left"].gripped is True
 
-        # Cached frame within stale_timeout_s (0.05s <= 0.2s): returns {} without resetting
+        # Cached frame within stale_timeout_s (0.05s <= 0.2s): returns cached sample
+        # with its original fresh stamp_s without resetting hysteresis.
         s_cached = adapter.poll(1.07)
-        assert s_cached == {}
+        assert set(s_cached) == {"left"}
+        assert s_cached["left"].gripped is True
+        assert s_cached["left"].stamp_s == pytest.approx(1.02)
 
         # Frame 3: fresh stamp with deadband grip (0.5) stays gripped True
         sdk.stamp_ns = 300
@@ -387,6 +390,149 @@ class TestPicoArmInput:
         assert recal_samples["left"].pose.y == pytest.approx(0.5, abs=1e-6)
         adapter.close()
         assert adapter.heading_ready is False
+
+    def test_pico_jitter_within_timeout_keeps_session_engaged_without_stop(
+        self,
+    ) -> None:
+        from stator_teleop.core import (
+            ArmMappingConfig,
+            Pose,
+            RobotStateSnapshot,
+            SessionConfig,
+            get_profile,
+        )
+        from stator_teleop.session import TeleopSession
+
+        class _FakeSink:
+            def __init__(self) -> None:
+                self.stops: list[tuple[str, tuple[str, ...]]] = []
+                self.servos: int = 0
+
+            def connect(self) -> None:
+                return None
+
+            def close(self) -> None:
+                return None
+
+            def check_capabilities(
+                self, arm_groups, hand_groups, *, arm_spaces=None
+            ) -> dict[str, object]:
+                return {"ok": True, "issues": [], "warnings": [], "tools": []}
+
+            def acquire_lease(
+                self, *, resource="body", mode="exclusive", stop_on_takeover=True
+            ) -> int:
+                return 1
+
+            def release_lease(self, *, resource="body") -> None:
+                return None
+
+            def observe(self, arm_groups, hand_groups) -> RobotStateSnapshot:
+                return RobotStateSnapshot(
+                    arm_poses={g: Pose("torso", 0.5, 0.0, 0.2) for g in arm_groups},
+                    hand_positions={},
+                    stamp_s=1.0,
+                )
+
+            def start_servo(self, groups, *, ttl_s: float) -> None:
+                return None
+
+            def send_servo(self, command) -> None:
+                self.servos += 1
+
+            def stop(self, level="controlled_stop", groups=None) -> None:
+                self.stops.append((level, tuple(groups or ())))
+
+            def start_recording(self, **kwargs):
+                return {"ok": True, "run_id": "test"}
+
+            def stop_recording(self, **kwargs):
+                return {"ok": True}
+
+            def cancel_recording(self, **kwargs):
+                return {"ok": True}
+
+            def mark_event(self, **kwargs):
+                return {"ok": True}
+
+            def stream_sidecar(self, **kwargs):
+                return {"ok": True}
+
+        sdk = _MockPicoSDK()
+        sdk.stamp_ns = 100
+        sdk.left_grip = 0.0
+        sdk.right_grip = 0.0
+
+        arm_input = PicoArmInput(
+            sdk=sdk,
+            sides=("left", "right"),
+            stale_timeout_s=0.35,
+        )
+        sink = _FakeSink()
+        profile = get_profile("tianji-wuji")
+        cfg = SessionConfig(
+            rate_hz=60.0,
+            arm_mapping=ArmMappingConfig(
+                operator_frame="torso",
+                input_timeout_s=0.35,
+            ),
+        )
+        session = TeleopSession(profile, cfg, sink, arm_input=arm_input)  # type: ignore[arg-type]
+        session.start()
+
+        # Frame 1: grips released -> arms hysteresis
+        session.step(now_s=1.00)
+        # Frame 2: squeeze right grip -> engages right_arm
+        sdk.stamp_ns = 200
+        sdk.right_grip = 1.0
+        session.step(now_s=1.02)
+        assert session.arm_states["right"] == "engaged"
+        assert sink.stops == []
+
+        # Simulate 60 Hz ticks across a 280ms PICO jitter spike (no new stamp_ns)
+        for step_idx in range(1, 17):  # 1.02 + 0.272 = 1.292 (gap 0.272 <= 0.35)
+            session.step(now_s=1.02 + step_idx * 0.017)
+            assert session.arm_states["right"] == "engaged"
+            assert sink.stops == []
+
+        # Fresh frame arrives at 1.30 (280ms after 1.02): stays engaged with zero stops
+        sdk.stamp_ns = 300
+        sdk.right_grip = 1.0
+        session.step(now_s=1.30)
+        assert session.arm_states["right"] == "engaged"
+        assert sink.stops == []
+        assert sink.servos >= 17
+
+        # True disconnect (> 0.35s without fresh frame) DOES pause and trigger controlled_stop
+        session.step(now_s=1.70)
+        assert session.arm_states["right"] == "paused"
+        assert sink.stops == [("controlled_stop", ("right_arm",))]
+        session.close()
+
+    def test_pico_reconnect_fires_after_prolonged_silence(self) -> None:
+        sdk = _MockPicoSDK()
+        sdk.stamp_ns = 0
+        adapter = PicoArmInput(
+            sdk=sdk,
+            sides=("left",),
+            stale_timeout_s=0.35,
+            reconnect_interval_s=3.0,
+        )
+        adapter.start()
+        assert sdk.init_calls == 1
+        assert sdk.close_calls == 0
+
+        # First stale poll records reconnect timer baseline
+        assert adapter.poll(10.0) == {}
+        assert sdk.init_calls == 1
+        # Before 3.0s elapsed: no reconnect
+        assert adapter.poll(12.5) == {}
+        assert sdk.init_calls == 1
+        # At >= 3.0s elapsed: triggers close() + init()
+        assert adapter.poll(13.1) == {}
+        assert sdk.close_calls == 1
+        assert sdk.init_calls == 2
+        adapter.close()
 
 
 class TestPicoTriggerSource:

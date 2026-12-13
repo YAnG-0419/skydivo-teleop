@@ -67,6 +67,7 @@ def _build_arm_input(
     profile: EmbodimentProfile | None = None,
     start_clutched: bool = False,
     pico_calibrate_heading: bool = False,
+    arm_input_timeout_s: float | None = None,
 ) -> ArmInputAdapter | None:
     is_gello = kind in ("gello", "gello-franka", "gello-ur")
     if gello_config is not None and not is_gello:
@@ -84,6 +85,8 @@ def _build_arm_input(
             kwargs["default_gripped"] = False
     elif kind == "pico":
         kwargs["calibrate_heading"] = pico_calibrate_heading
+        if arm_input_timeout_s is not None:
+            kwargs["stale_timeout_s"] = arm_input_timeout_s
     elif kind == "synthetic-joint":
         if profile is not None:
             kwargs["profile"] = profile
@@ -426,12 +429,19 @@ def _cmd_run(args: argparse.Namespace) -> int:
 
     start_clutched = bool(getattr(args, "start_clutched", False))
     pico_calibrate_heading = bool(getattr(args, "pico_calibrate_heading", False))
+    raw_arm_timeout = getattr(args, "arm_input_timeout_s", None)
+    arm_input_timeout_s = (
+        float(raw_arm_timeout)
+        if raw_arm_timeout is not None
+        else (0.35 if args.arm_input == "pico" else 0.2)
+    )
     arm_input = _build_arm_input(
         args.arm_input,
         gello_config=getattr(args, "gello_config", None),
         profile=profile,
         start_clutched=start_clutched,
         pico_calibrate_heading=pico_calibrate_heading,
+        arm_input_timeout_s=arm_input_timeout_s,
     )
     hand_input = _build_hand_input(
         args.hand_input,
@@ -517,6 +527,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
         arm_mapping=ArmMappingConfig(
             operator_frame=profile.operator_frame,
             position_scale=args.position_scale,
+            input_timeout_s=arm_input_timeout_s,
         ),
         joint_arm_mapping=base_joint_cfg,
         joint_arm_mapping_overrides=joint_overrides,
@@ -961,6 +972,15 @@ def build_parser() -> argparse.ArgumentParser:
         help=(
             "Require PICO headset yaw heading calibration (right A to calibrate, "
             "right B to recalibrate) when --arm-input pico."
+        ),
+    )
+    run_parser.add_argument(
+        "--arm-input-timeout-s",
+        type=float,
+        default=None,
+        help=(
+            "Arm input stale timeout in seconds before pausing arms "
+            "(default: 0.35 for pico, 0.2 otherwise)."
         ),
     )
     run_parser.add_argument(

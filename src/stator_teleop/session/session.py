@@ -458,6 +458,7 @@ class TeleopSession:
         self._step_stamps: deque[float] = deque(maxlen=60)
         self._recording_started_monotonic_s: float | None = None
         self._hand_last_positions: dict[ArmSide, tuple[float, ...]] = {}
+        self._last_sidecar_arm_stamp: dict[ArmSide, float] = {}
         self._hand_retarget_drops: dict[ArmSide, int] = {
             side: 0 for side in profile.hands
         }
@@ -2266,8 +2267,10 @@ class TeleopSession:
             if self._arm_input is not None:
                 arm_samples = self._arm_input.poll(tick_s)
                 if self.sidecar is not None and not self.sidecar.closed:
-                    for sample in arm_samples.values():
-                        self.sidecar.write_arm(sample)
+                    for side, sample in arm_samples.items():
+                        if self._last_sidecar_arm_stamp.get(side) != sample.stamp_s:
+                            self._last_sidecar_arm_stamp[side] = sample.stamp_s
+                            self.sidecar.write_arm(sample)
 
                 groups_to_stop: list[str] = []
                 disengaged_sides: list[ArmSide] = []
@@ -3000,6 +3003,7 @@ class TeleopSession:
             self.sidecar.close()
         self._cleanup_sidecar_staging_dir()
         self.sidecar = new_sidecar
+        self._last_sidecar_arm_stamp.clear()
         self._sidecar_staging_dir = staging_dir
         self._sidecar_stream_enabled = use_stream_sidecar
         self._active_sidecar_manifest_path = manifest_sidecar_path
@@ -3285,6 +3289,7 @@ class TeleopSession:
             raise
 
         self.sidecar = new_sidecar
+        self._last_sidecar_arm_stamp.clear()
         self._attached_run_id = cleaned_run_id
         self._sidecar_staging_dir = staging_dir
         self._record_event(
