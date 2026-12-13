@@ -353,8 +353,8 @@ TIANJI_M6S809_DM_PROFILE = EmbodimentProfile(
 )
 
 # LimX Dynamics TRON2A + dual 20-DOF Wuji Hand 2 (54 active revolute joints).
-# Decision D3 (Phase 1): 2-DOF head (head_yaw_Joint, head_pitch_Joint) is held
-# fixed in stator-workcell, so no ``head`` motion group is exposed here yet.
+# The 2-DOF head (head_yaw_Joint, head_pitch_Joint) is held fixed in Phase 1
+# (head teleop is deferred), so no ``head`` motion group is exposed here yet.
 # Future head teleoperation should add an optional head group/profile extension
 # once workcell enables an actuated head controller.
 TRON2A_WUJI_PROFILE = EmbodimentProfile(

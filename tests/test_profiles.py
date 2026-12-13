@@ -281,7 +281,7 @@ def test_tron2a_wuji_profile_and_list_profiles_cli(
     assert profile.arm_groups() == ("left_arm", "right_arm")
     assert profile.hand_groups() == ("left_hand", "right_hand")
     assert profile.all_groups() == ("left_arm", "right_arm", "left_hand", "right_hand")
-    # Decision D3: 2-DOF head is held fixed in Phase 1 (no head group exposed yet).
+    # 2-DOF head is held fixed in Phase 1 (head teleop is deferred).
     assert "head" not in profile.all_groups()
 
     for side, expected_tip in (("left", "TCP_Link_L"), ("right", "TCP_Link_R")):
@@ -347,6 +347,12 @@ def test_cli_wires_tron2a_operator_frame_to_pico_and_synthetic_arm_inputs(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     captured: dict[str, Any] = {}
+    factory_kwargs: dict[str, dict[str, Any]] = {}
+    real_create_arm_input = cli_main_module.create_arm_input
+
+    def _recording_create_arm_input(name: str, **kwargs: Any) -> Any:
+        factory_kwargs[name] = dict(kwargs)
+        return real_create_arm_input(name, **kwargs)
 
     class _CapturingSession:
         def __init__(
@@ -366,6 +372,9 @@ def test_cli_wires_tron2a_operator_frame_to_pico_and_synthetic_arm_inputs(
             return SessionStats(ticks=1)
 
     monkeypatch.setattr(cli_main_module, "TeleopSession", _CapturingSession)
+    monkeypatch.setattr(
+        cli_main_module, "create_arm_input", _recording_create_arm_input
+    )
 
     rc_pico = cli_main(
         [
@@ -386,7 +395,8 @@ def test_cli_wires_tron2a_operator_frame_to_pico_and_synthetic_arm_inputs(
     assert captured["config"].arm_mapping.operator_frame == "base_Link"
     pico_in = captured["arm_input"]
     assert isinstance(pico_in, PicoArmInput)
-    assert pico_in._operator_frame == "base_Link"  # noqa: SLF001
+    assert factory_kwargs["pico"]["operator_frame"] == "base_Link"
+    assert factory_kwargs["pico"]["sides"] == ("left", "right")
     assert pico_in.heading_ready is False
 
     rc_syn = cli_main(
@@ -406,7 +416,14 @@ def test_cli_wires_tron2a_operator_frame_to_pico_and_synthetic_arm_inputs(
     assert captured["config"].arm_mapping.operator_frame == "base_Link"
     syn_in = captured["arm_input"]
     assert isinstance(syn_in, SyntheticArmInput)
-    assert syn_in._frame_id == "base_Link"  # noqa: SLF001
+    syn_in.start()
+    try:
+        samples = syn_in.poll(1.0)
+    finally:
+        syn_in.close()
+    assert set(samples) == {"left", "right"}
+    assert samples["left"].pose.frame_id == "base_Link"
+    assert samples["right"].pose.frame_id == "base_Link"
 
 
 @pytest.mark.parametrize(

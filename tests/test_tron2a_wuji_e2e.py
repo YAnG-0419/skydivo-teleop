@@ -269,7 +269,9 @@ def test_tron2a_wuji_check_station_rev3(
     """Verify check-station --profile tron2a-wuji against a 54-DOF rev 3 StatorServer."""
     backend = _Tron2aWujiTestBackend()
     total_dof = sum(len(grp.joints) for grp in backend.describe().model.groups)
-    assert total_dof == 54  # 7L arm + 7R arm + 20L Wuji + 20R Wuji (head fixed per D3)
+    assert (
+        total_dof == 54
+    )  # 7L arm + 7R arm + 20L Wuji + 20R Wuji (2-DOF head fixed in Phase 1)
 
     server = StatorServer(backend, acquisition_dir=tmp_path / "runs")
     with server.serve_in_background("127.0.0.1:0") as host:
