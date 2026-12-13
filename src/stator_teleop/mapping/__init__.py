@@ -1,3 +1,9 @@
+from .heading import (
+    HeadingCalibrationEvent,
+    HeadingCalibrationKey,
+    HeadingCalibrationState,
+    PicoHeadingCalibrator,
+)
 from .incremental import GripHysteresis, IncrementalArmMapper
 from .joint import JointArmMapper
 from .low_pass import FirstOrderLowPassFilter, validate_lp_alpha
@@ -41,6 +47,9 @@ __all__ = [
     "FirstOrderLowPassFilter",
     "GripHysteresis",
     "HandRetargeter",
+    "HeadingCalibrationEvent",
+    "HeadingCalibrationKey",
+    "HeadingCalibrationState",
     "HumanFingerAngles",
     "IncrementalArmMapper",
     "JointArmMapper",
@@ -49,6 +58,7 @@ __all__ = [
     "LowPassHandRetargeter",
     "OneEuroPoseFilter",
     "OneEuroVectorFilter",
+    "PicoHeadingCalibrator",
     "SharpaDirectRetargeter",
     "SharpaSkeletonRetargeter",
     "ThumbAngles",
