@@ -46,6 +46,22 @@ class JointArmMappingConfig:
 
 
 @dataclass(frozen=True, slots=True)
+class TlsSettings:
+    """Optional TLS / mTLS certificate paths for step-ca / gRPC transport."""
+
+    ca_cert_path: Path | None = None
+    cert_path: Path | None = None
+    key_path: Path | None = None
+    server_name_override: str | None = None
+
+    def __post_init__(self) -> None:
+        if bool(self.cert_path) != bool(self.key_path):
+            raise ValueError(
+                "TlsSettings requires both cert_path and key_path when either is set"
+            )
+
+
+@dataclass(frozen=True, slots=True)
 class RecordingConfig:
     enabled: bool = False
     run_id: str | None = None
@@ -57,6 +73,8 @@ class RecordingConfig:
     metadata: Mapping[str, Any] = field(default_factory=dict)
     sidecar_dir: Path | None = None
     sidecar_in_run_dir: bool = True
+    stream_sidecar: bool = True
+    attach_run_id: str | None = None
     episode_kind: EpisodeKind | None = None
     contains_recovery: bool | None = None
     failure_mode: str | None = None
@@ -96,3 +114,4 @@ class SessionConfig:
         default_factory=dict
     )
     control_socket: Path | None = None
+    tls: TlsSettings | None = None

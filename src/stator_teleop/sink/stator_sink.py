@@ -1,10 +1,18 @@
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from pathlib import Path
+import re
 import threading
 from typing import Any
 
 from stator.client import RobotClient
+from stator.core.acquisition import (
+    AcquisitionServiceInfo,
+    AcquisitionStatus,
+    SidecarChunk,
+    SidecarResult,
+)
 from stator.core.control import ServoCommand, ServoSetpoint, ServoTarget, ToolCallResult
 from stator.core.errors import (
     StatorLeaseError,
@@ -13,6 +21,7 @@ from stator.core.errors import (
     StatorValidationError,
 )
 from stator.core.geometry import Pose3D as StatorPose3D
+from stator.core.tls import TlsConfig
 from stator_teleop.core import (
     AcquireMode,
     ArmControlSpace,
@@ -23,15 +32,92 @@ from stator_teleop.core import (
     RobotStateSnapshot,
     ServoTelemetry,
     TeleopCommand,
+    TlsSettings,
 )
 
-_REQUIRED_RECORDER_TOOLS: tuple[str, ...] = (
-    "recorder.start",
-    "recorder.mark",
-    "recorder.stop",
-)
+from .sidecar import DEFAULT_RUN_DIR_SIDECAR_FILENAME
 
 _TRANSPORT_GRPC_CODES: frozenset[str] = frozenset({"UNAVAILABLE", "DEADLINE_EXCEEDED"})
+_UNSAFE_SEGMENT_RE = re.compile(r"[^A-Za-z0-9._-]+")
+
+
+def _sanitize_producer_id(raw: str | None) -> str:
+    cleaned = _UNSAFE_SEGMENT_RE.sub("_", (raw or "").strip())
+    while ".." in cleaned:
+        cleaned = cleaned.replace("..", "_")
+    cleaned = cleaned.strip(".")
+    return cleaned or "stator_teleop"
+
+
+def _resolve_tls_config(tls: TlsConfig | TlsSettings | None) -> TlsConfig | None:
+    if tls is None:
+        return None
+    if isinstance(tls, TlsConfig):
+        return tls
+    if isinstance(tls, TlsSettings):
+        return TlsConfig(
+            ca_cert_path=(
+                str(tls.ca_cert_path) if tls.ca_cert_path is not None else None
+            ),
+            cert_path=str(tls.cert_path) if tls.cert_path is not None else None,
+            key_path=str(tls.key_path) if tls.key_path is not None else None,
+            server_name_override=tls.server_name_override,
+        )
+    raise TypeError(f"Unsupported tls config type: {type(tls).__name__}")
+
+
+def _acquisition_service_info_to_dict(info: AcquisitionServiceInfo) -> dict[str, Any]:
+    return {
+        "collection_modes": list(info.collection_modes),
+        "min_free_bytes": int(info.min_free_bytes),
+        "free_bytes": int(info.free_bytes),
+        "embodiment_ready": bool(info.embodiment_ready),
+        "embodiment_sha256": info.embodiment_sha256,
+        "recorded_topics": list(info.recorded_topics),
+    }
+
+
+def _acquisition_status_to_dict(status: AcquisitionStatus) -> dict[str, Any]:
+    summary = status.summary
+    recording = summary.state in ("starting", "recording", "finalizing")
+    out: dict[str, Any] = {
+        "ok": status.op_status in ("succeeded", "accepted"),
+        "recording": recording,
+        "state": summary.state,
+        "status": summary.state,
+        "run_id": summary.run_id,
+        "active_run_id": summary.run_id if recording else None,
+        "episode_uuid": summary.episode_uuid,
+        "run_dir": status.run_dir,
+        "embodiment_sha256": status.embodiment_sha256,
+        "dropped_messages": int(summary.dropped_messages),
+        "bytes_written": int(summary.bytes_written),
+        "op_status": status.op_status,
+        "replayed": bool(status.replayed),
+    }
+    if summary.started_wall_ns is not None:
+        out["started_wall_ns"] = int(summary.started_wall_ns)
+    if status.outcome is not None:
+        out["outcome"] = status.outcome
+    return out
+
+
+def _sidecar_result_to_dict(result: SidecarResult) -> dict[str, Any]:
+    return {
+        "run_id": result.run_id,
+        "relative_path": result.relative_path,
+        "bytes_written": int(result.bytes_written),
+        "sha256_hex": result.sha256_hex,
+    }
+
+
+def _format_fault(fault: Any) -> str:
+    fault_id = getattr(fault, "fault_id", None)
+    alarm_id = getattr(fault_id, "alarm_id", None)
+    if isinstance(alarm_id, str) and alarm_id:
+        severity = getattr(fault, "severity", "")
+        return f"{severity}:{alarm_id}" if severity else alarm_id
+    return str(fault)
 
 
 def is_transport_error(exc: BaseException) -> bool:
@@ -57,7 +143,7 @@ def is_transport_error(exc: BaseException) -> bool:
 
 
 class StatorControlSink:
-    """ControlSink implementation over stator.client.RobotClient."""
+    """ControlSink implementation over rev 3 stator.client.RobotClient."""
 
     def __init__(
         self,
@@ -66,15 +152,19 @@ class StatorControlSink:
         lease_s: float = 15.0,
         rpc_timeout_s: float = 10.0,
         client_factory: Callable[..., Any] | None = None,
+        tls: TlsConfig | TlsSettings | None = None,
     ) -> None:
         self._target = target
         self._client_id = client_id
         self._lease_s = lease_s
         self._rpc_timeout_s = rpc_timeout_s
         self._client_factory = client_factory or RobotClient
+        self._tls = _resolve_tls_config(tls)
         self._client: Any | None = None
         self._servo: Any | None = None
         self._lease_epoch: int | None = None
+        self._lease_epochs: dict[str, int] = {}
+        self._auto_recording_lease: bool = False
         self._stats_lock = threading.Lock()
         self._observe_errors: int = 0
         self._send_errors: int = 0
@@ -116,16 +206,33 @@ class StatorControlSink:
             return {}
         return {"result": res.result}
 
+    def _has_recording_lease(self, client: Any) -> bool:
+        lease_for = getattr(client, "lease_for", None)
+        if callable(lease_for):
+            return lease_for("recording") is not None or lease_for("all") is not None
+        return "recording" in self._lease_epochs or "all" in self._lease_epochs
+
+    def _release_recording_lease_best_effort(self, client: Any) -> None:
+        self._lease_epochs.pop("recording", None)
+        self._auto_recording_lease = False
+        try:
+            client.release_lease(resource="recording")
+        except Exception:
+            pass
+
     def connect(self) -> None:
         if self._client is not None:
             self.disconnect()
-        client = self._client_factory(
-            target=self._target,
-            client_id=self._client_id,
-            lease_s=self._lease_s,
-            acquire_lease=False,
-            rpc_timeout_s=self._rpc_timeout_s,
-        )
+        init_kwargs: dict[str, Any] = {
+            "target": self._target,
+            "client_id": self._client_id,
+            "lease_s": self._lease_s,
+            "acquire_lease": False,
+            "rpc_timeout_s": self._rpc_timeout_s,
+        }
+        if self._tls is not None:
+            init_kwargs["tls"] = self._tls
+        client = self._client_factory(**init_kwargs)
         try:
             client.describe()
         except Exception:
@@ -142,6 +249,8 @@ class StatorControlSink:
         client = self._client
         self._client = None
         self._lease_epoch = None
+        self._lease_epochs.clear()
+        self._auto_recording_lease = False
         if client is not None:
             try:
                 client.close()
@@ -173,6 +282,39 @@ class StatorControlSink:
         res = client.tools.call(name, dict(payload) if payload is not None else {})
         return self._unwrap_tool_result(name, res)
 
+    def inspect(self) -> dict[str, Any]:
+        """Query server session state and multi-resource active_leases via Inspect."""
+        client = self._require_client()
+        result = client.inspect()
+        leases_out: dict[str, dict[str, Any]] = {}
+        for res_name, info in result.active_leases.items():
+            leases_out[res_name] = {
+                "lease_id": info.lease_id,
+                "client_id": info.client_id,
+                "lease_epoch": int(info.lease_epoch),
+                "resource": info.resource,
+                "duration_s": float(info.duration_s),
+            }
+        acq_summary = result.active_acquisition
+        acq_out: dict[str, Any] | None = None
+        if acq_summary is not None:
+            acq_out = {
+                "run_id": acq_summary.run_id,
+                "episode_uuid": acq_summary.episode_uuid,
+                "state": acq_summary.state,
+                "dropped_messages": int(acq_summary.dropped_messages),
+                "bytes_written": int(acq_summary.bytes_written),
+            }
+        return {
+            "session_id": result.session_id,
+            "phase": result.phase,
+            "operational_mode": result.operational_mode,
+            "active_leases": leases_out,
+            "active_operations": dict(result.active_operations),
+            "last_operation_id": result.last_operation_id,
+            "active_acquisition": acq_out,
+        }
+
     def check_capabilities(
         self,
         arm_groups: Sequence[str],
@@ -182,7 +324,8 @@ class StatorControlSink:
     ) -> dict[str, Any]:
         client = self._require_client()
         spec = client.spec
-        groups_by_name = {grp.name: grp for grp in spec.groups}
+        model_groups = spec.model.groups
+        groups_by_name = {grp.name: grp for grp in model_groups}
 
         issues: list[str] = []
         arms_info: dict[str, dict[str, Any]] = {}
@@ -274,51 +417,99 @@ class StatorControlSink:
                     f"(capabilities={caps}, allowed_modes={modes})"
                 )
 
-        try:
-            tool_specs = client.tools.list()
-            tool_names = {tool.name for tool in tool_specs}
-            recorder_available = all(
-                name in tool_names for name in _REQUIRED_RECORDER_TOOLS
-            )
-        except Exception:
-            recorder_available = False
+        acquisition_info: dict[str, Any] | None = None
+        recorder_available = False
+        acq_client = getattr(client, "acquisition", None)
+        if acq_client is not None:
+            try:
+                svc_info = acq_client.get_service_info()
+                acquisition_info = _acquisition_service_info_to_dict(svc_info)
+                recorder_available = True
+            except Exception:
+                recorder_available = False
 
-        return {
+        tree = spec.lease_resource_tree
+        lease_resources = sorted(tree.all_resources()) if tree is not None else []
+        station = spec.station
+        provenance = spec.provenance
+
+        report: dict[str, Any] = {
             "ok": not issues,
-            "robot_type": spec.robot_type,
-            "robot_id": spec.robot_id,
+            "protocol_revision": int(spec.protocol_revision),
+            "robot_type": station.robot_type,
+            "robot_id": station.robot_id,
+            "station": {
+                "robot_type": station.robot_type,
+                "robot_id": station.robot_id,
+                "site": station.site,
+                "area": station.area,
+                "cell": station.cell,
+                "station_id": station.station_id,
+                "node_id": station.node_id,
+            },
+            "provenance": {
+                "spec_version": provenance.spec_version,
+                "release_id": provenance.release_id,
+                "host_boot_id": provenance.host_boot_id,
+                "embodiment_sha256": provenance.embodiment_sha256,
+                "calibration_digest": provenance.calibration_digest,
+                "calibration_status": provenance.calibration_status,
+                "use_sim_time": bool(provenance.use_sim_time),
+            },
+            "lease_resources": lease_resources,
             "arms": arms_info,
             "hands": hands_info,
             "recorder_available": recorder_available,
             "issues": issues,
         }
+        if acquisition_info is not None:
+            report["acquisition_info"] = acquisition_info
+        return report
 
     def acquire_lease(
         self,
         *,
+        resource: str = "body",
         mode: AcquireMode = "exclusive",
         stop_on_takeover: bool = True,
     ) -> int:
         client = self._require_client()
         info = client.acquire_lease(
+            resource=resource,
             mode=mode,
             stop_on_takeover=stop_on_takeover,
             auto_renew=True,
         )
-        self._lease_epoch = int(info.lease_epoch)
-        return self._lease_epoch
+        epoch = int(info.lease_epoch)
+        self._lease_epochs[resource] = epoch
+        if resource in ("body", "all"):
+            self._lease_epoch = epoch
+        return epoch
 
-    def release_lease(self) -> None:
+    def release_lease(self, *, resource: str = "body") -> None:
         try:
-            self._close_servo(suppress_errors=True)
+            if resource in ("body", "all"):
+                self._close_servo(suppress_errors=True)
         finally:
             client = self._client
-            had_lease = self._lease_epoch is not None or (
-                client is not None and getattr(client, "lease", None) is not None
+            lease_for = getattr(client, "lease_for", None)
+            client_holds = (
+                lease_for(resource) is not None
+                if callable(lease_for)
+                else (
+                    resource == "body"
+                    and client is not None
+                    and getattr(client, "lease", None) is not None
+                )
             )
-            self._lease_epoch = None
+            had_lease = resource in self._lease_epochs or client_holds
+            self._lease_epochs.pop(resource, None)
+            if resource in ("body", "all"):
+                self._lease_epoch = None
+            if resource == "recording":
+                self._auto_recording_lease = False
             if client is not None and had_lease:
-                client.release_lease()
+                client.release_lease(resource=resource)
 
     def observe(
         self, arm_groups: Sequence[str], hand_groups: Sequence[str]
@@ -335,6 +526,7 @@ class StatorControlSink:
         arm_poses: dict[str, Pose] = {}
         arm_joints: dict[str, tuple[float, ...]] = {}
         snap_groups = getattr(snap, "groups", None)
+        latest_sample_mono_ns = 0
         for group in arm_groups:
             try:
                 q_arm = snap.q(group)
@@ -345,6 +537,13 @@ class StatorControlSink:
 
             if isinstance(snap_groups, Mapping):
                 sample = snap_groups.get(group)
+                if sample is not None:
+                    sample_mono = getattr(sample.stamp, "server_monotonic_ns", None)
+                    if (
+                        isinstance(sample_mono, int)
+                        and sample_mono > latest_sample_mono_ns
+                    ):
+                        latest_sample_mono_ns = sample_mono
                 if sample is None or sample.tcp_pose is None:
                     continue
             try:
@@ -366,18 +565,55 @@ class StatorControlSink:
 
         hand_positions: dict[str, tuple[float, ...]] = {}
         for group in hand_groups:
+            if isinstance(snap_groups, Mapping):
+                sample = snap_groups.get(group)
+                if sample is not None:
+                    sample_mono = getattr(sample.stamp, "server_monotonic_ns", None)
+                    if (
+                        isinstance(sample_mono, int)
+                        and sample_mono > latest_sample_mono_ns
+                    ):
+                        latest_sample_mono_ns = sample_mono
             try:
                 q = snap.q(group)
             except StatorValidationError:
                 continue
             hand_positions[group] = tuple(float(v) for v in q)
 
-        stamp_s = float(getattr(snap, "server_monotonic_s", 0.0))
+        raw_mono_ns = getattr(snap, "server_monotonic_ns", None)
+        if isinstance(raw_mono_ns, int) and raw_mono_ns > 0:
+            server_monotonic_ns = raw_mono_ns
+        elif latest_sample_mono_ns > 0:
+            server_monotonic_ns = latest_sample_mono_ns
+        else:
+            server_monotonic_ns = 0
+        stamp_s = (
+            server_monotonic_ns * 1e-9
+            if server_monotonic_ns > 0
+            else float(getattr(snap, "server_monotonic_s", 0.0))
+        )
+
+        raw_faults = getattr(snap, "active_faults", ()) or ()
+        active_faults = tuple(_format_fault(f) for f in raw_faults)
+
+        active_acq = getattr(snap, "active_acquisition", None)
+        active_run_id: str | None = None
+        if (
+            active_acq is not None
+            and getattr(active_acq, "state", "idle")
+            in ("starting", "recording", "finalizing")
+            and getattr(active_acq, "run_id", "")
+        ):
+            active_run_id = str(active_acq.run_id)
+
         return RobotStateSnapshot(
             arm_poses=arm_poses,
             hand_positions=hand_positions,
             stamp_s=stamp_s,
             arm_joints=arm_joints,
+            server_monotonic_ns=server_monotonic_ns,
+            active_faults=active_faults,
+            active_run_id=active_run_id,
         )
 
     def start_servo(self, groups: Sequence[str], *, ttl_s: float) -> None:
@@ -508,33 +744,46 @@ class StatorControlSink:
         scene_id: str | None = None,
     ) -> dict[str, Any]:
         client = self._require_client()
-        kwargs: dict[str, Any] = {"collection_mode": collection_mode}
-        if run_id is not None:
-            kwargs["run_id"] = run_id
-        if task is not None:
-            kwargs["task"] = task
-        if task_id is not None:
-            kwargs["task_id"] = task_id
-        if operator_id is not None:
-            kwargs["operator_id"] = operator_id
-        if tags is not None:
-            kwargs["tags"] = dict(tags)
-        if metadata is not None:
-            kwargs["metadata"] = dict(metadata)
-        if episode_kind is not None:
-            kwargs["episode_kind"] = episode_kind
-        if contains_recovery is not None:
-            kwargs["contains_recovery"] = bool(contains_recovery)
-        if failure_mode is not None:
-            kwargs["failure_mode"] = failure_mode
-        if retention_policy is not None:
-            kwargs["retention_policy"] = retention_policy
-        if assignment_id is not None:
-            kwargs["assignment_id"] = assignment_id
-        if scene_id is not None:
-            kwargs["scene_id"] = scene_id
-        res = client.tools.call("recorder.start", **kwargs)
-        return self._unwrap_tool_result("recorder.start", res)
+        acquired_here = False
+        if not self._has_recording_lease(client):
+            info = client.acquire_lease(
+                resource="recording",
+                mode="exclusive",
+                auto_renew=True,
+            )
+            self._lease_epochs["recording"] = int(info.lease_epoch)
+            self._auto_recording_lease = True
+            acquired_here = True
+
+        merged_metadata: dict[str, Any] | None = (
+            dict(metadata) if metadata is not None else None
+        )
+        if contains_recovery is not None or failure_mode is not None:
+            merged_metadata = dict(merged_metadata or {})
+            if contains_recovery is not None:
+                merged_metadata.setdefault("contains_recovery", bool(contains_recovery))
+            if failure_mode is not None:
+                merged_metadata.setdefault("failure_mode", failure_mode)
+
+        try:
+            status = client.acquisition.start(
+                run_id=run_id or "",
+                collection_mode=collection_mode,
+                task=task or "",
+                task_id=task_id or "",
+                scene_id=scene_id or "",
+                operator_id=operator_id or "",
+                assignment_id=assignment_id or "",
+                episode_kind=episode_kind,
+                retention_policy=retention_policy,
+                tags=dict(tags) if tags is not None else None,
+                metadata=merged_metadata,
+            )
+        except Exception:
+            if acquired_here:
+                self._release_recording_lease_best_effort(client)
+            raise
+        return _acquisition_status_to_dict(status)
 
     def mark_recording(
         self,
@@ -544,14 +793,18 @@ class StatorControlSink:
         expected_run_id: str | None = None,
     ) -> dict[str, Any]:
         client = self._require_client()
-        kwargs: dict[str, Any] = {
-            "kind": kind,
-            "payload": dict(payload or {}),
+        res = client.acquisition.mark_event(
+            kind,
+            payload=dict(payload or {}),
+            expected_run_id=expected_run_id or "",
+        )
+        return {
+            "ok": True,
+            "run_id": res.run_id,
+            "kind": res.kind,
+            "server_monotonic_ns": res.stamp.server_monotonic_ns,
+            "wall_time_ns": res.stamp.wall_time_ns,
         }
-        if expected_run_id is not None:
-            kwargs["expected_run_id"] = expected_run_id
-        res = client.tools.call("recorder.mark", **kwargs)
-        return self._unwrap_tool_result("recorder.mark", res)
 
     def stop_recording(
         self,
@@ -567,45 +820,147 @@ class StatorControlSink:
         failure_mode: str | None = None,
         retention_policy: RetentionPolicy | None = None,
         assignment_id: str | None = None,
+        sidecar_drain_timeout_s: float | None = None,
     ) -> dict[str, Any]:
         client = self._require_client()
-        kwargs: dict[str, Any] = {"diagnose": bool(diagnose)}
-        if outcome is not None:
-            kwargs["outcome"] = outcome
-        if outcome_reason is not None:
-            kwargs["outcome_reason"] = outcome_reason
-        if tags_update is not None:
-            kwargs["tags_update"] = dict(tags_update)
-        if metadata_update is not None:
-            kwargs["metadata_update"] = dict(metadata_update)
-        if expected_run_id is not None:
-            kwargs["expected_run_id"] = expected_run_id
-        if episode_kind is not None:
-            kwargs["episode_kind"] = episode_kind
-        if contains_recovery is not None:
-            kwargs["contains_recovery"] = bool(contains_recovery)
-        if failure_mode is not None:
-            kwargs["failure_mode"] = failure_mode
-        if retention_policy is not None:
-            kwargs["retention_policy"] = retention_policy
-        if assignment_id is not None:
-            kwargs["assignment_id"] = assignment_id
-        res = client.tools.call("recorder.stop", **kwargs)
-        return self._unwrap_tool_result("recorder.stop", res)
+        acquired_temp = False
+        if not self._has_recording_lease(client):
+            info = client.acquire_lease(
+                resource="recording",
+                mode="exclusive",
+                auto_renew=False,
+            )
+            self._lease_epochs["recording"] = int(info.lease_epoch)
+            acquired_temp = True
 
-    def status_recording(self) -> dict[str, Any]:
+        merged_metadata: dict[str, Any] | None = (
+            dict(metadata_update) if metadata_update is not None else None
+        )
+        if assignment_id is not None or diagnose:
+            merged_metadata = dict(merged_metadata or {})
+            if assignment_id is not None:
+                merged_metadata.setdefault("assignment_id", assignment_id)
+            if diagnose:
+                merged_metadata.setdefault("diagnose", True)
+
+        try:
+            status = client.acquisition.stop(
+                expected_run_id=expected_run_id or "",
+                outcome=outcome or "success",
+                outcome_reason=outcome_reason or "",
+                episode_kind=episode_kind,
+                contains_recovery=contains_recovery,
+                failure_mode=failure_mode or "",
+                retention_policy=retention_policy,
+                tags_update=dict(tags_update) if tags_update is not None else None,
+                metadata_update=merged_metadata,
+                sidecar_drain_timeout_s=sidecar_drain_timeout_s,
+            )
+        finally:
+            if acquired_temp or self._auto_recording_lease:
+                self._release_recording_lease_best_effort(client)
+        return _acquisition_status_to_dict(status)
+
+    def cancel_recording(
+        self,
+        *,
+        expected_run_id: str | None = None,
+        reason: str | None = None,
+    ) -> dict[str, Any]:
         client = self._require_client()
-        res = client.tools.call("recorder.status")
-        return self._unwrap_tool_result("recorder.status", res)
+        acquired_temp = False
+        if not self._has_recording_lease(client):
+            info = client.acquire_lease(
+                resource="recording",
+                mode="exclusive",
+                auto_renew=False,
+            )
+            self._lease_epochs["recording"] = int(info.lease_epoch)
+            acquired_temp = True
+
+        try:
+            status = client.acquisition.cancel(
+                expected_run_id=expected_run_id or "",
+                reason=reason or "",
+            )
+        finally:
+            if acquired_temp or self._auto_recording_lease:
+                self._release_recording_lease_best_effort(client)
+        return _acquisition_status_to_dict(status)
+
+    def status_recording(self, *, run_id: str = "") -> dict[str, Any]:
+        client = self._require_client()
+        status = client.acquisition.get_status(run_id=run_id)
+        return _acquisition_status_to_dict(status)
+
+    def upload_sidecar(
+        self,
+        *,
+        run_id: str,
+        payload: bytes,
+        stream_name: str = DEFAULT_RUN_DIR_SIDECAR_FILENAME,
+        producer_id: str | None = None,
+        media_type: str = "application/jsonl",
+        chunk_size: int = 64 * 1024,
+    ) -> dict[str, Any]:
+        """Push a sidecar payload via StreamSidecar by run_id (no recording lease required)."""
+        client = self._require_client()
+        res = client.acquisition.upload_sidecar(
+            run_id=run_id,
+            producer_id=_sanitize_producer_id(producer_id or self._client_id),
+            stream_name=stream_name,
+            payload=payload,
+            media_type=media_type,
+            chunk_size=chunk_size,
+        )
+        return _sidecar_result_to_dict(res)
+
+    def upload_sidecar_file(
+        self,
+        *,
+        run_id: str,
+        path: Path | str,
+        stream_name: str = DEFAULT_RUN_DIR_SIDECAR_FILENAME,
+        producer_id: str | None = None,
+        media_type: str = "application/jsonl",
+        chunk_size: int = 64 * 1024,
+    ) -> dict[str, Any]:
+        """Read a local sidecar file and push it via StreamSidecar."""
+        payload = Path(path).read_bytes()
+        return self.upload_sidecar(
+            run_id=run_id,
+            payload=payload,
+            stream_name=stream_name,
+            producer_id=producer_id,
+            media_type=media_type,
+            chunk_size=chunk_size,
+        )
+
+    def stream_sidecar(self, chunks: Iterable[SidecarChunk]) -> dict[str, Any]:
+        """Stream pre-chunked SidecarChunk records via DataAcquisitionService.StreamSidecar."""
+        client = self._require_client()
+        res = client.acquisition.stream_sidecar(chunks)
+        return _sidecar_result_to_dict(res)
 
     def close(self) -> None:
         try:
-            self.release_lease()
+            self.release_lease(resource="body")
         except Exception:
             pass
+        if self._client is not None and (
+            self._auto_recording_lease
+            or "recording" in self._lease_epochs
+            or self._has_recording_lease(self._client)
+        ):
+            try:
+                self.release_lease(resource="recording")
+            except Exception:
+                pass
         client = self._client
         self._client = None
         self._lease_epoch = None
+        self._lease_epochs.clear()
+        self._auto_recording_lease = False
         if client is not None:
             try:
                 client.close()

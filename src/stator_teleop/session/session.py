@@ -8,7 +8,9 @@ import inspect
 import logging
 import os
 from pathlib import Path
+import shutil
 import signal
+import tempfile
 import threading
 import time
 from typing import Any
@@ -401,6 +403,9 @@ class TeleopSession:
         self._active_sidecar_manifest_path: str | None = None
         self._active_sidecar_origin: str | None = None
         self._clear_start_sidecar_path: bool = False
+        self._sidecar_staging_dir: Path | None = None
+        self._sidecar_stream_enabled: bool = False
+        self._attached_run_id: str | None = None
         self._interrupted_run_id: str | None = None
         self.stats = SessionStats()
         self._closed: bool = False
@@ -816,6 +821,67 @@ class TeleopSession:
                 kwargs[key] = value
         return fn(**kwargs)
 
+    def _sink_acquire_body_lease(
+        self,
+        *,
+        mode: str,
+        stop_on_takeover: bool,
+    ) -> int:
+        fn = self.sink.acquire_lease
+        if _sink_accepts_kwarg(fn, "resource"):
+            return fn(
+                resource="body",
+                mode=mode,  # type: ignore[arg-type]
+                stop_on_takeover=stop_on_takeover,
+            )
+        return fn(
+            mode=mode,  # type: ignore[arg-type]
+            stop_on_takeover=stop_on_takeover,
+        )
+
+    def _sink_supports_upload_sidecar(self) -> bool:
+        return callable(getattr(self.sink, "upload_sidecar", None))
+
+    def _sink_upload_sidecar(
+        self,
+        *,
+        run_id: str,
+        payload: bytes,
+        stream_name: str = DEFAULT_RUN_DIR_SIDECAR_FILENAME,
+    ) -> dict[str, Any]:
+        upload_fn = getattr(self.sink, "upload_sidecar", None)
+        if not callable(upload_fn):
+            raise RuntimeError("ControlSink does not support upload_sidecar()")
+        res = upload_fn(
+            run_id=run_id,
+            payload=payload,
+            stream_name=stream_name,
+        )
+        return dict(res) if isinstance(res, Mapping) else {}
+
+    def _sink_cancel_recording(
+        self,
+        *,
+        expected_run_id: str | None = None,
+        reason: str | None = None,
+    ) -> dict[str, Any]:
+        cancel_fn = getattr(self.sink, "cancel_recording", None)
+        if callable(cancel_fn):
+            res = cancel_fn(expected_run_id=expected_run_id, reason=reason)
+            return dict(res) if isinstance(res, Mapping) else {}
+        return self._sink_stop_recording(
+            outcome="aborted",
+            outcome_reason=reason,
+            expected_run_id=expected_run_id,
+        )
+
+    def _cleanup_sidecar_staging_dir(self, staging_dir: Path | None = None) -> None:
+        target = self._sidecar_staging_dir if staging_dir is None else staging_dir
+        if staging_dir is None or staging_dir == self._sidecar_staging_dir:
+            self._sidecar_staging_dir = None
+        if target is not None:
+            shutil.rmtree(target, ignore_errors=True)
+
     def _sink_status_recording(self) -> dict[str, Any] | None:
         status_fn = getattr(self.sink, "status_recording", None)
         if not callable(status_fn):
@@ -828,7 +894,7 @@ class TeleopSession:
             status = self._sink_status_recording()
         except Exception as exc:
             logger.warning(
-                "Reconnect recorder.status check failed for %s: %s",
+                "Reconnect acquisition status check failed for %s: %s",
                 interrupted_run_id,
                 exc,
             )
@@ -936,7 +1002,7 @@ class TeleopSession:
                     return
                 try:
                     self.sink.connect()
-                    epoch = self.sink.acquire_lease(
+                    epoch = self._sink_acquire_body_lease(
                         mode=self.config.acquire_mode,
                         stop_on_takeover=self.config.stop_on_takeover,
                     )
@@ -1033,6 +1099,19 @@ class TeleopSession:
                 except Exception as exc:
                     self._handle_sink_error(
                         exc, tick_s=tick_s, context="start_episode", clutch_arms=False
+                    )
+            elif (
+                not was_reconnect
+                and not self.config.recording.enabled
+                and self.config.recording.attach_run_id
+                and self._attached_run_id is None
+                and not self.recording_active
+            ):
+                try:
+                    self.attach_sidecar(self.config.recording.attach_run_id)
+                except Exception as exc:
+                    self._handle_sink_error(
+                        exc, tick_s=tick_s, context="attach_sidecar", clutch_arms=False
                     )
             return
 
@@ -1257,6 +1336,8 @@ class TeleopSession:
             self._active_sidecar_manifest_path = None
             self._active_sidecar_origin = None
             self._clear_start_sidecar_path = False
+            self._sidecar_stream_enabled = False
+            self._cleanup_sidecar_staging_dir()
             self._interrupted_run_id = interrupted_run_id
             self.recording_active = False
             self.active_run_id = None
@@ -1268,6 +1349,15 @@ class TeleopSession:
                 "recorder",
                 "Recording interrupted by server disconnect; local sidecar closed",
             )
+        elif self._attached_run_id is not None:
+            if self.sidecar is not None:
+                try:
+                    self.sidecar.close()
+                except Exception:
+                    pass
+                self.sidecar = None
+            self._attached_run_id = None
+            self._cleanup_sidecar_staging_dir()
 
         retry_s = self.config.reconnect_interval_s
         err_text = f"{type(exc).__name__}: {exc}"
@@ -1533,7 +1623,7 @@ class TeleopSession:
 
         try:
             self.sink.connect()
-            epoch = self.sink.acquire_lease(
+            epoch = self._sink_acquire_body_lease(
                 mode=self.config.acquire_mode,
                 stop_on_takeover=self.config.stop_on_takeover,
             )
@@ -1577,6 +1667,8 @@ class TeleopSession:
 
         if self.config.recording.enabled:
             self.start_episode(run_id=self.config.recording.run_id)
+        elif self.config.recording.attach_run_id:
+            self.attach_sidecar(self.config.recording.attach_run_id)
 
     def _write_sidecar_trigger(self, event: TriggerEvent) -> None:
         if self.sidecar is not None and not self.sidecar.closed:
@@ -1951,7 +2043,7 @@ class TeleopSession:
                     )
         elif kind == "takeover":
             try:
-                epoch = self.sink.acquire_lease(
+                epoch = self._sink_acquire_body_lease(
                     mode="takeover",
                     stop_on_takeover=True,
                 )
@@ -2726,6 +2818,10 @@ class TeleopSession:
     ) -> dict[str, Any]:
         if self.recording_active:
             raise RuntimeError("Recording episode is already active")
+        if self._attached_run_id is not None:
+            raise RuntimeError(
+                "External sidecar is attached; call push_sidecar() before starting a teleop-owned episode"
+            )
 
         self._reset_hand_retargeters()
         tags: dict[str, str] = {
@@ -2745,9 +2841,18 @@ class TeleopSession:
             "input_devices": input_devices,
             "hand_retargeters": self._hand_retargeter_metadata(),
         }
+        use_stream_sidecar = (
+            self.config.recording.stream_sidecar
+            and self._sink_supports_upload_sidecar()
+            and (
+                self.config.recording.sidecar_dir is not None
+                or self.config.recording.sidecar_in_run_dir
+            )
+        )
         sent_start_sidecar_path = False
         if (
-            self.config.recording.sidecar_dir is not None
+            not use_stream_sidecar
+            and self.config.recording.sidecar_dir is not None
             and not _is_run_dir_sentinel(self.config.recording.sidecar_dir)
             and run_id is not None
         ):
@@ -2813,16 +2918,32 @@ class TeleopSession:
             res.get("run_id") or run_id or f"episode_{self.stats.episodes_started + 1}"
         )
 
-        (
-            local_sidecar_path,
-            manifest_sidecar_path,
-            sidecar_origin,
-            clear_start_path,
-        ) = self._resolve_sidecar_placement(
-            effective_run_id=effective_run_id,
-            raw_run_dir=res.get("run_dir"),
-            sent_start_sidecar_path=sent_start_sidecar_path,
-        )
+        staging_dir: Path | None = None
+        if use_stream_sidecar:
+            sidecar_dir = self.config.recording.sidecar_dir
+            if sidecar_dir is not None and not _is_run_dir_sentinel(sidecar_dir):
+                local_sidecar_path: Path | None = (
+                    Path(sidecar_dir) / f"{effective_run_id}.jsonl"
+                ).resolve()
+            else:
+                staging_dir = Path(tempfile.mkdtemp(prefix="stator_teleop_sidecar_"))
+                local_sidecar_path = (
+                    staging_dir / DEFAULT_RUN_DIR_SIDECAR_FILENAME
+                ).resolve()
+            manifest_sidecar_path: str | None = None
+            sidecar_origin: str | None = None
+            clear_start_path = False
+        else:
+            (
+                local_sidecar_path,
+                manifest_sidecar_path,
+                sidecar_origin,
+                clear_start_path,
+            ) = self._resolve_sidecar_placement(
+                effective_run_id=effective_run_id,
+                raw_run_dir=res.get("run_dir"),
+                sent_start_sidecar_path=sent_start_sidecar_path,
+            )
 
         raw_episode_uuid = res.get("episode_uuid")
         episode_uuid = (
@@ -2848,6 +2969,8 @@ class TeleopSession:
                     episode_uuid=episode_uuid,
                 )
             except Exception as exc:
+                if staging_dir is not None:
+                    self._cleanup_sidecar_staging_dir(staging_dir)
                 logger.error(
                     "Sidecar init failed for %s at %s (%s); rolling back remote recording",
                     effective_run_id,
@@ -2875,7 +2998,10 @@ class TeleopSession:
 
         if self.sidecar is not None:
             self.sidecar.close()
+        self._cleanup_sidecar_staging_dir()
         self.sidecar = new_sidecar
+        self._sidecar_staging_dir = staging_dir
+        self._sidecar_stream_enabled = use_stream_sidecar
         self._active_sidecar_manifest_path = manifest_sidecar_path
         self._active_sidecar_origin = sidecar_origin
         self._clear_start_sidecar_path = clear_start_path
@@ -2936,6 +3062,8 @@ class TeleopSession:
         manifest_sidecar_path = self._active_sidecar_manifest_path
         sidecar_origin = self._active_sidecar_origin
         clear_start_sidecar_path = self._clear_start_sidecar_path
+        use_stream_sidecar = self._sidecar_stream_enabled
+        staging_dir = self._sidecar_staging_dir
 
         mark_payload: dict[str, Any] = {"outcome": outcome}
         if outcome_reason is not None:
@@ -2944,6 +3072,7 @@ class TeleopSession:
             mark_payload["run_id"] = run_id
 
         res: dict[str, Any]
+        upload_res: dict[str, Any] | None = None
         try:
             self._flush_markers(timeout_s=1.0)
             try:
@@ -2965,6 +3094,29 @@ class TeleopSession:
                 if sidecar is not None:
                     sidecar.close()
 
+            if use_stream_sidecar and sidecar is not None and run_id is not None:
+                try:
+                    payload = sidecar.path.read_bytes()
+                    upload_res = self._sink_upload_sidecar(
+                        run_id=run_id,
+                        payload=payload,
+                        stream_name=DEFAULT_RUN_DIR_SIDECAR_FILENAME,
+                    )
+                    manifest_sidecar_path = str(upload_res.get("relative_path") or "")
+                    if not manifest_sidecar_path:
+                        manifest_sidecar_path = None
+                except Exception as exc:
+                    logger.warning(
+                        "StreamSidecar upload failed for %s: %s", run_id, exc
+                    )
+                    self._record_event(
+                        "WARN",
+                        "recorder",
+                        f"StreamSidecar upload failed for {run_id}: {exc}",
+                    )
+                    if staging_dir is None:
+                        sidecar_origin = "remote_host"
+
             metadata_update: dict[str, Any] = {
                 "hand_retargeters": self._hand_retargeter_metadata(),
             }
@@ -2972,8 +3124,19 @@ class TeleopSession:
                 metadata_update["teleop_sidecar_path"] = manifest_sidecar_path
             elif clear_start_sidecar_path:
                 metadata_update["teleop_sidecar_path"] = None
-            elif sidecar_path is not None and sidecar_origin is None:
+            elif (
+                sidecar_path is not None
+                and sidecar_origin is None
+                and staging_dir is None
+            ):
                 metadata_update["teleop_sidecar_path"] = sidecar_path
+            if upload_res is not None:
+                if upload_res.get("sha256_hex"):
+                    metadata_update["teleop_sidecar_sha256"] = upload_res["sha256_hex"]
+                if "bytes_written" in upload_res:
+                    metadata_update["teleop_sidecar_bytes"] = int(
+                        upload_res["bytes_written"]
+                    )
             if sidecar_origin is not None:
                 metadata_update["teleop_sidecar_origin"] = sidecar_origin
 
@@ -2995,6 +3158,8 @@ class TeleopSession:
             self._active_sidecar_manifest_path = None
             self._active_sidecar_origin = None
             self._clear_start_sidecar_path = False
+            self._sidecar_stream_enabled = False
+            self._cleanup_sidecar_staging_dir(staging_dir)
             with self._telemetry_lock:
                 self._recording_started_monotonic_s = None
 
@@ -3004,7 +3169,10 @@ class TeleopSession:
         summary["outcome"] = outcome
         if outcome_reason is not None:
             summary["outcome_reason"] = outcome_reason
-        if sidecar_path is not None:
+        if upload_res is not None:
+            summary["sidecar_upload"] = dict(upload_res)
+            summary["sidecar_path"] = upload_res.get("relative_path") or sidecar_path
+        elif sidecar_path is not None and staging_dir is None:
             summary["sidecar_path"] = sidecar_path
         self.stats.recording_runs.append(summary)
 
@@ -3023,6 +3191,141 @@ class TeleopSession:
         )
 
         return res
+
+    def cancel_episode(self, *, reason: str | None = None) -> dict[str, Any] | None:
+        """Cancel an active teleop-owned recording via DataAcquisitionService.CancelAcquisition."""
+        if not self.recording_active:
+            return None
+
+        run_id = self.active_run_id
+        sidecar = self.sidecar
+        staging_dir = self._sidecar_staging_dir
+        try:
+            self._discard_queued_markers()
+            self._reset_hand_retargeters()
+            self.sidecar = None
+            if sidecar is not None:
+                sidecar.close()
+            res = self._sink_cancel_recording(expected_run_id=run_id, reason=reason)
+        finally:
+            self.recording_active = False
+            self.active_run_id = None
+            self.active_episode_uuid = None
+            self._active_sidecar_manifest_path = None
+            self._active_sidecar_origin = None
+            self._clear_start_sidecar_path = False
+            self._sidecar_stream_enabled = False
+            self._cleanup_sidecar_staging_dir(staging_dir)
+            with self._telemetry_lock:
+                self._recording_started_monotonic_s = None
+
+        self._record_event(
+            "WARN",
+            "recorder",
+            f"Episode canceled: {run_id or 'unknown'} ({reason or 'canceled'})",
+        )
+        return res
+
+    def attach_sidecar(
+        self,
+        run_id: str,
+        *,
+        episode_uuid: str | None = None,
+        metadata: Mapping[str, Any] | None = None,
+    ) -> JsonlInputSidecar:
+        """Attach a teleop_input.jsonl sidecar to an external supervisor-owned run_id.
+
+        Does NOT call StartAcquisition and does NOT require the 'recording' lease.
+        Call ``push_sidecar()`` (or ``close()``) to stream the completed sidecar to the
+        workcell via ``DataAcquisitionService.StreamSidecar``.
+        """
+        cleaned_run_id = run_id.strip() if isinstance(run_id, str) else ""
+        if not cleaned_run_id:
+            raise ValueError("run_id must be a non-empty string")
+        if self.recording_active:
+            raise RuntimeError(
+                "Cannot attach external sidecar while teleop owns an active recording"
+            )
+        if self._attached_run_id is not None:
+            raise RuntimeError(
+                f"External sidecar already attached to run_id {self._attached_run_id!r}"
+            )
+
+        staging_dir: Path | None = None
+        sidecar_dir = self.config.recording.sidecar_dir
+        if sidecar_dir is not None and not _is_run_dir_sentinel(sidecar_dir):
+            local_path = (Path(sidecar_dir) / f"{cleaned_run_id}.jsonl").resolve()
+        else:
+            staging_dir = Path(tempfile.mkdtemp(prefix="stator_teleop_sidecar_"))
+            local_path = (staging_dir / DEFAULT_RUN_DIR_SIDECAR_FILENAME).resolve()
+
+        input_devices: dict[str, Any] = {
+            "arm": self._arm_input.name if self._arm_input is not None else None,
+            "hand": self._hand_input.name if self._hand_input is not None else None,
+            "triggers": [trigger.name for trigger in self._triggers],
+        }
+        sidecar_metadata: dict[str, Any] = {
+            **self.config.recording.metadata,
+            **(dict(metadata) if metadata is not None else {}),
+            "profile": self.profile.name,
+            "trace_id": self._ensure_trace_id(),
+            "input_devices": input_devices,
+            "hand_retargeters": self._hand_retargeter_metadata(),
+        }
+        try:
+            new_sidecar = JsonlInputSidecar(
+                local_path,
+                run_id=cleaned_run_id,
+                metadata=sidecar_metadata,
+                episode_uuid=episode_uuid,
+            )
+        except Exception:
+            if staging_dir is not None:
+                self._cleanup_sidecar_staging_dir(staging_dir)
+            raise
+
+        self.sidecar = new_sidecar
+        self._attached_run_id = cleaned_run_id
+        self._sidecar_staging_dir = staging_dir
+        self._record_event(
+            "INFO",
+            "sidecar",
+            f"Attached sidecar to external recording run: {cleaned_run_id}",
+        )
+        return new_sidecar
+
+    def push_sidecar(
+        self,
+        *,
+        run_id: str | None = None,
+        stream_name: str = DEFAULT_RUN_DIR_SIDECAR_FILENAME,
+    ) -> dict[str, Any] | None:
+        """Close the attached external sidecar and push it via StreamSidecar (no recording lease)."""
+        target_run_id = run_id or self._attached_run_id
+        sidecar = self.sidecar
+        staging_dir = self._sidecar_staging_dir
+        if sidecar is None or not target_run_id:
+            return None
+
+        self.sidecar = None
+        self._attached_run_id = None
+        try:
+            sidecar.close()
+            payload = sidecar.path.read_bytes()
+            upload_res = self._sink_upload_sidecar(
+                run_id=target_run_id,
+                payload=payload,
+                stream_name=stream_name,
+            )
+        finally:
+            self._cleanup_sidecar_staging_dir(staging_dir)
+
+        self._record_event(
+            "INFO",
+            "sidecar",
+            f"Pushed sidecar for {target_run_id} ({upload_res.get('bytes_written', 0)} bytes)",
+        )
+        return upload_res
 
     def _finalize_exit_telemetry(self) -> None:
         try:
@@ -3090,6 +3393,17 @@ class TeleopSession:
                 self.recording_active = False
                 self.active_run_id = None
                 self.active_episode_uuid = None
+        elif self._attached_run_id is not None and self.sidecar is not None:
+            if (
+                self._connection_state == "connected"
+                and self._sink_supports_upload_sidecar()
+            ):
+                try:
+                    self.push_sidecar()
+                except Exception as exc:
+                    logger.warning("Failed to push attached sidecar on close: %s", exc)
+            else:
+                self._attached_run_id = None
 
         self._stop_marker_worker(timeout_s=0.5)
         self._interrupted_run_id = None
@@ -3100,6 +3414,7 @@ class TeleopSession:
             except Exception:
                 pass
             self.sidecar = None
+        self._cleanup_sidecar_staging_dir()
 
         self._clutch_all_locally()
         self._close_local_adapters()

@@ -9,6 +9,7 @@ from typing import Any
 import numpy as np
 import pytest
 
+from stator.core.acquisition import AcquisitionServiceInfo
 from stator.core.control import (
     JointVector,
     LeaseInfo,
@@ -17,10 +18,14 @@ from stator.core.control import (
     ToolSpec,
 )
 from stator.core.embodiment import (
+    PROTOCOL_REVISION,
     CommandCapability,
     EmbodimentSpec,
     JointSpec,
     MotionGroupSpec,
+    RobotModel,
+    SoftwareProvenance,
+    StationIdentity,
 )
 from stator.core.geometry import Stamp
 from stator.core.state import JointGroupSample, StateSnapshot
@@ -92,7 +97,17 @@ class _FakeToolClient:
         **kwargs: Any,
     ) -> ToolCallResult:
         return ToolCallResult(
-            ok=True, result={"tool": name, **dict(arguments or {}), **kwargs}
+            operation_id="op-tool",
+            status="succeeded",
+            result={"tool": name, **dict(arguments or {}), **kwargs},
+        )
+
+
+class _FakeAcquisitionClient:
+    def get_service_info(self) -> AcquisitionServiceInfo:
+        return AcquisitionServiceInfo(
+            collection_modes=("teleop",),
+            embodiment_ready=True,
         )
 
 
@@ -121,6 +136,7 @@ class _FakeRobotClient:
     ) -> None:
         self.spec = spec
         self.tools = _FakeToolClient(tools)
+        self.acquisition = _FakeAcquisitionClient()
         self._snapshot = snapshot
         self.servo_sessions: list[_FakeServo] = []
         self.lease: LeaseInfo | None = None
@@ -151,7 +167,8 @@ class _FakeRobotClient:
         self.servo_sessions.append(sess)
         return sess
 
-    def release_lease(self) -> None:
+    def release_lease(self, *, resource: str = "body") -> None:
+        del resource
         self.lease = None
 
     def close(self) -> None:
@@ -585,55 +602,63 @@ def _make_joint_arm_spec(
         return tuple(JointSpec(name=f"{prefix}{n}", unit="rad") for n in names)
 
     return EmbodimentSpec(
-        robot_type="franka_wuji",
-        robot_id="franka-01",
-        spec_version="1.0",
-        use_sim_time=False,
-        groups=(
-            MotionGroupSpec(
-                name="left_arm",
-                joints=_j("left_fr3v2_joint", tuple(str(i) for i in range(1, 8))),
-                allowed_modes=("servo_joint",),
-                base_frame="robot_root",
-                tip_frame="left_fr3v2_link8",
-                supported_spaces=("joint",),
-                capabilities=arm_caps,
-            ),
-            MotionGroupSpec(
-                name="right_arm",
-                joints=_j("right_fr3v2_joint", tuple(str(i) for i in range(1, 8))),
-                allowed_modes=("servo_joint",),
-                base_frame="robot_root",
-                tip_frame="right_fr3v2_link8",
-                supported_spaces=("joint",),
-                capabilities=arm_caps,
-            ),
-            MotionGroupSpec(
-                name="left_hand",
-                joints=_j("l_", WUJI_UNPREFIXED_JOINTS),
-                allowed_modes=("servo_joint",),
-                supported_spaces=("joint",),
-                capabilities=("servo_joint",),
-            ),
-            MotionGroupSpec(
-                name="right_hand",
-                joints=_j("r_", WUJI_UNPREFIXED_JOINTS),
-                allowed_modes=("servo_joint",),
-                supported_spaces=("joint",),
-                capabilities=("servo_joint",),
-            ),
+        station=StationIdentity(
+            robot_type="franka_wuji",
+            robot_id="franka-01",
         ),
-        sensors=(),
+        provenance=SoftwareProvenance(spec_version="3.0", use_sim_time=False),
+        model=RobotModel(
+            groups=(
+                MotionGroupSpec(
+                    name="left_arm",
+                    joints=_j("left_fr3v2_joint", tuple(str(i) for i in range(1, 8))),
+                    allowed_modes=("servo_joint",),
+                    base_frame="robot_root",
+                    tip_frame="left_fr3v2_link8",
+                    supported_spaces=("joint",),
+                    capabilities=arm_caps,
+                ),
+                MotionGroupSpec(
+                    name="right_arm",
+                    joints=_j("right_fr3v2_joint", tuple(str(i) for i in range(1, 8))),
+                    allowed_modes=("servo_joint",),
+                    base_frame="robot_root",
+                    tip_frame="right_fr3v2_link8",
+                    supported_spaces=("joint",),
+                    capabilities=arm_caps,
+                ),
+                MotionGroupSpec(
+                    name="left_hand",
+                    joints=_j("l_", WUJI_UNPREFIXED_JOINTS),
+                    allowed_modes=("servo_joint",),
+                    supported_spaces=("joint",),
+                    capabilities=("servo_joint",),
+                ),
+                MotionGroupSpec(
+                    name="right_hand",
+                    joints=_j("r_", WUJI_UNPREFIXED_JOINTS),
+                    allowed_modes=("servo_joint",),
+                    supported_spaces=("joint",),
+                    capabilities=("servo_joint",),
+                ),
+            ),
+            sensors=(),
+        ),
+        protocol_revision=PROTOCOL_REVISION,
     )
 
 
 def test_stator_control_sink_dual_space_capabilities_observe_and_send_servo() -> None:
-    stamp = Stamp(source_ns=2_000_000, clock_domain="monotonic")
+    stamp = Stamp(
+        source_ns=2_000_000,
+        clock_domain="monotonic",
+        server_monotonic_ns=42_500_000_000,
+    )
     left_arm_names = FRANKA_WUJI_PROFILE.arms["left"].joint_names
     left_arm_q = {n: 0.1 * i for i, n in enumerate(left_arm_names)}
     snap = StateSnapshot(
         session_id="sess-joint",
-        server_monotonic_s=42.5,
+        server_monotonic_ns=42_500_000_000,
         groups={
             "left_arm": JointGroupSample(
                 group="left_arm",

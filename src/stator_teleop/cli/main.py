@@ -22,6 +22,7 @@ from stator_teleop.core import (
     OneEuroConfig,
     RecordingConfig,
     SessionConfig,
+    TlsSettings,
     get_profile,
 )
 from stator_teleop.inputs import (
@@ -209,15 +210,61 @@ def _cmd_list_profiles(_args: argparse.Namespace) -> int:
     return 0
 
 
+def _build_tls_settings(args: argparse.Namespace) -> TlsSettings | None:
+    ca_cert = getattr(args, "tls_ca_cert", None)
+    cert = getattr(args, "tls_cert", None)
+    key = getattr(args, "tls_key", None)
+    server_name = getattr(args, "tls_server_name", None)
+    if ca_cert is None and cert is None and key is None and server_name is None:
+        return None
+    return TlsSettings(
+        ca_cert_path=ca_cert,
+        cert_path=cert,
+        key_path=key,
+        server_name_override=server_name,
+    )
+
+
+def _add_tls_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--tls-ca-cert",
+        type=Path,
+        default=None,
+        help="Path to CA certificate PEM (e.g. step-ca root CA) to enable TLS.",
+    )
+    parser.add_argument(
+        "--tls-cert",
+        type=Path,
+        default=None,
+        help="Path to client certificate PEM for mTLS (requires --tls-key).",
+    )
+    parser.add_argument(
+        "--tls-key",
+        type=Path,
+        default=None,
+        help="Path to client private key PEM for mTLS (requires --tls-cert).",
+    )
+    parser.add_argument(
+        "--tls-server-name",
+        default=None,
+        help="Optional TLS server name (SNI / authority) override.",
+    )
+
+
 def _cmd_check_station(args: argparse.Namespace) -> int:
     profile = get_profile(args.profile)
     arm_spaces = {arm.group: arm.control_space for arm in profile.arms.values()}
     action_sources: Any = None
-    with StatorControlSink(
-        target=args.target,
-        client_id=args.client_id,
-        rpc_timeout_s=args.rpc_timeout_s,
-    ) as sink:
+    inspect_report: dict[str, Any] | None = None
+    tls = _build_tls_settings(args)
+    sink_kwargs: dict[str, Any] = {
+        "target": args.target,
+        "client_id": args.client_id,
+        "rpc_timeout_s": args.rpc_timeout_s,
+    }
+    if tls is not None:
+        sink_kwargs["tls"] = tls
+    with StatorControlSink(**sink_kwargs) as sink:
         report = dict(
             sink.check_capabilities(
                 profile.arm_groups(),
@@ -225,6 +272,14 @@ def _cmd_check_station(args: argparse.Namespace) -> int:
                 arm_spaces=arm_spaces,
             )
         )
+        inspect_fn = getattr(sink, "inspect", None)
+        if callable(inspect_fn):
+            try:
+                raw_inspect = inspect_fn()
+            except Exception:
+                raw_inspect = None
+            if isinstance(raw_inspect, Mapping) and raw_inspect:
+                inspect_report = dict(raw_inspect)
         if report.get("recorder_available"):
             status_fn = getattr(sink, "status_recording", None)
             if callable(status_fn):
@@ -248,6 +303,11 @@ def _cmd_check_station(args: argparse.Namespace) -> int:
     report["action_source_ok"] = not warnings
     if action_sources is not None:
         report["action_sources"] = action_sources
+    if inspect_report is not None:
+        if "active_leases" in inspect_report:
+            report["active_leases"] = inspect_report["active_leases"]
+        if "phase" in inspect_report:
+            report["session_phase"] = inspect_report["phase"]
     print(json.dumps(report, indent=2))
     return 0 if report.get("ok") else 1
 
@@ -438,6 +498,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
                     max_target_velocities_rad_s=side_max_vel_vec,
                 )
 
+    tls = _build_tls_settings(args)
     config = SessionConfig(
         target=args.target,
         client_id=args.client_id,
@@ -459,6 +520,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
         hand_retargeter_config=retargeter_config,
         hand_retargeter_side_configs=retargeter_side_configs,
         control_socket=getattr(args, "control_socket", None),
+        tls=tls,
         recording=RecordingConfig(
             enabled=args.record,
             run_id=args.run_id,
@@ -468,6 +530,8 @@ def _cmd_run(args: argparse.Namespace) -> int:
             operator_id=getattr(args, "operator_id", None),
             sidecar_dir=args.sidecar_dir,
             sidecar_in_run_dir=getattr(args, "sidecar_in_run_dir", True),
+            stream_sidecar=getattr(args, "stream_sidecar", True),
+            attach_run_id=getattr(args, "attach_run_id", None),
             episode_kind=getattr(args, "episode_kind", None),
             contains_recovery=getattr(args, "contains_recovery", None),
             failure_mode=getattr(args, "failure_mode", None),
@@ -478,11 +542,14 @@ def _cmd_run(args: argparse.Namespace) -> int:
     )
 
     _configure_run_logging()
-    sink = StatorControlSink(
-        target=config.target,
-        client_id=config.client_id,
-        lease_s=config.lease_s,
-    )
+    sink_kwargs: dict[str, Any] = {
+        "target": config.target,
+        "client_id": config.client_id,
+        "lease_s": config.lease_s,
+    }
+    if config.tls is not None:
+        sink_kwargs["tls"] = config.tls
+    sink = StatorControlSink(**sink_kwargs)
     session = TeleopSession(
         profile,
         config,
@@ -846,6 +913,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=True,
         help="Whether co-located run_dir sidecar recording is enabled during action-source preflight (default: enabled).",
     )
+    _add_tls_arguments(check_parser)
     check_parser.set_defaults(handler=_cmd_check_station)
 
     run_parser = subparsers.add_parser(
@@ -1002,17 +1070,17 @@ def build_parser() -> argparse.ArgumentParser:
     run_parser.add_argument(
         "--task",
         default=None,
-        help="Optional human-readable task name or instruction forwarded to recorder.start.",
+        help="Optional human-readable task name or instruction forwarded to DataAcquisitionService.StartAcquisition.",
     )
     run_parser.add_argument(
         "--task-id",
         default=None,
-        help="Optional stable task identifier forwarded to recorder.start.",
+        help="Optional stable task identifier forwarded to DataAcquisitionService.StartAcquisition.",
     )
     run_parser.add_argument(
         "--operator-id",
         default=None,
-        help="Optional operator identifier forwarded to recorder.start.",
+        help="Optional operator identifier forwarded to DataAcquisitionService.StartAcquisition.",
     )
     run_parser.add_argument(
         "--sidecar-dir",
@@ -1027,10 +1095,21 @@ def build_parser() -> argparse.ArgumentParser:
         help="Write teleop_input.jsonl inside workcell run_dir when locally writable and --sidecar-dir is unset (default: enabled).",
     )
     run_parser.add_argument(
+        "--stream-sidecar",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Stream teleop_input.jsonl to the workcell via DataAcquisitionService.StreamSidecar (default: enabled).",
+    )
+    run_parser.add_argument(
+        "--attach-run-id",
+        default=None,
+        help="Optional supervisor-owned run_id to attach teleop_input.jsonl and push via StreamSidecar without acquiring 'recording' lease.",
+    )
+    run_parser.add_argument(
         "--episode-kind",
         choices=("nominal", "recovery", "intervention", "calibration"),
         default=None,
-        help="Optional episode kind classification forwarded to recorder.start.",
+        help="Optional episode kind classification forwarded to DataAcquisitionService.StartAcquisition.",
     )
     run_parser.add_argument(
         "--contains-recovery",
@@ -1041,23 +1120,23 @@ def build_parser() -> argparse.ArgumentParser:
     run_parser.add_argument(
         "--failure-mode",
         default=None,
-        help="Optional failure mode tag forwarded to recorder.start.",
+        help="Optional failure mode tag forwarded to DataAcquisitionService.",
     )
     run_parser.add_argument(
         "--retention-policy",
         choices=("standard", "retain_recovery", "quarantine"),
         default=None,
-        help="Optional retention policy forwarded to recorder.start.",
+        help="Optional retention policy forwarded to DataAcquisitionService.StartAcquisition.",
     )
     run_parser.add_argument(
         "--assignment-id",
         default=None,
-        help="Optional fleet assignment identifier forwarded to recorder.start.",
+        help="Optional fleet assignment identifier forwarded to DataAcquisitionService.StartAcquisition.",
     )
     run_parser.add_argument(
         "--scene-id",
         default=None,
-        help="Optional environment/scene identifier forwarded to recorder.start.",
+        help="Optional environment/scene identifier forwarded to DataAcquisitionService.StartAcquisition.",
     )
     run_parser.add_argument(
         "--acquire-mode",
@@ -1132,6 +1211,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Enable or disable live Rich TUI dashboard (default: auto when stderr is a TTY).",
     )
+    _add_tls_arguments(run_parser)
     run_parser.set_defaults(handler=_cmd_run)
 
     cal_parser = subparsers.add_parser(

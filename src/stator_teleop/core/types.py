@@ -222,6 +222,9 @@ class RobotStateSnapshot:
     hand_positions: Mapping[str, tuple[float, ...]] = field(default_factory=dict)
     stamp_s: float = 0.0
     arm_joints: Mapping[str, tuple[float, ...]] = field(default_factory=dict)
+    server_monotonic_ns: int = 0
+    active_faults: tuple[str, ...] = ()
+    active_run_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

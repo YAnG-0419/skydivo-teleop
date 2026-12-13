@@ -9,7 +9,7 @@ Zero-ROS human teleoperation, input retargeting, and operator interaction layer 
 ### In Scope
 - **Read-only human input adapters (`inputs/`)**: Pico VR (`xrobotoolkit_sdk`), AvatarEXO wireless Sharpa glove (`zenoh`), synthetic operator, and unified discrete triggers (USB foot pedal, keyboard, scripted triggers).
 - **Pure retargeting and incremental pose math (`mapping/`)**: OpenXR-to-`torso` basis transform, grip hysteresis, SE(3) One-Euro filter, anchor-based incremental Cartesian mapping, and 22-DOF Sharpa hand joint normalization.
-- **Session state machine & gRPC control sink (`session/`, `sink/`)**: `Lease` / `Takeover` management, clutch anchoring via `observe()`, `ServoSession` streaming, Bronze Medallion episode recording via `recorder.{start,mark,stop}` `ToolService`, and optional raw-input sidecar logging.
+- **Session state machine & gRPC control sink (`session/`, `sink/`)**: Multi-resource `Lease` (`"body"`, `"recording"`) / `Takeover` management, clutch anchoring via `observe()`, `ServoSession` streaming, Bronze Medallion episode recording via typed `DataAcquisitionService`, and raw-input `teleop_input.jsonl` sidecar streaming via `StreamSidecar`.
 
 ### Explicitly Out of Scope (Enforced by `plumb.toml`)
 - **Zero ROS 2**: Never import `rclpy`, `ros2_control`, `sensor_msgs`, or `geometry_msgs` (`TELEOP001`). Hardware bridges, controllers, collision avoidance, and watchdog stops live in `stator-workcell`.

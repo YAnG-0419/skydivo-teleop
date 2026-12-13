@@ -13,9 +13,25 @@ from typing import Any
 import numpy as np
 import pytest
 
-from stator.core.control import ToolCallResult, ToolSpec
-from stator.core.embodiment import EmbodimentSpec, JointSpec, MotionGroupSpec
+from stator.core.acquisition import (
+    AcquisitionServiceInfo,
+    AcquisitionStatus,
+    ActiveAcquisitionSummary,
+    MarkEventResult,
+    SidecarResult,
+)
+from stator.core.control import LeaseInfo
+from stator.core.embodiment import (
+    PROTOCOL_REVISION,
+    EmbodimentSpec,
+    JointSpec,
+    MotionGroupSpec,
+    RobotModel,
+    SoftwareProvenance,
+    StationIdentity,
+)
 from stator.core.errors import StatorTransportError
+from stator.core.geometry import Stamp
 from stator_teleop.cli.main import main as cli_main
 from stator_teleop.core import (
     MANUS_25_KEYPOINT_NAMES,
@@ -177,68 +193,144 @@ def _validate_schema(
     return errors
 
 
-class _FakeToolClient:
-    def __init__(
-        self,
-        tools: Sequence[ToolSpec] = (),
-        *,
-        call_responses: Mapping[str, ToolCallResult] | None = None,
-    ) -> None:
-        self._tools = tuple(tools)
-        self._call_responses = dict(call_responses or {})
+class _FakeAcquisitionClient:
+    def __init__(self) -> None:
         self.calls: list[tuple[str, dict[str, Any]]] = []
+        self._active_run_id: str | None = None
 
-    def list(self) -> tuple[ToolSpec, ...]:
-        return self._tools
+    def get_service_info(self) -> AcquisitionServiceInfo:
+        return AcquisitionServiceInfo(
+            collection_modes=("teleop", "autonomous"),
+            embodiment_ready=True,
+        )
 
-    def call(
+    def start(self, **kwargs: Any) -> AcquisitionStatus:
+        self.calls.append(("start", dict(kwargs)))
+        run_id = kwargs.get("run_id") or "r1"
+        self._active_run_id = run_id
+        return AcquisitionStatus(
+            summary=ActiveAcquisitionSummary(
+                run_id=run_id, episode_uuid="ep-uuid-1", state="recording"
+            ),
+        )
+
+    def mark_event(
         self,
-        name: str,
-        arguments: Mapping[str, Any] | None = None,
-        **kwargs: Any,
-    ) -> ToolCallResult:
-        merged = dict(arguments or {})
-        merged.update(kwargs)
-        self.calls.append((name, merged))
-        if name in self._call_responses:
-            return self._call_responses[name]
-        return ToolCallResult(ok=True, result={"tool": name, **merged})
+        kind: str,
+        *,
+        payload: Mapping[str, Any] | None = None,
+        expected_run_id: str = "",
+    ) -> MarkEventResult:
+        self.calls.append(
+            (
+                "mark_event",
+                {
+                    "kind": kind,
+                    "payload": dict(payload or {}),
+                    "expected_run_id": expected_run_id,
+                },
+            )
+        )
+        return MarkEventResult(
+            run_id=expected_run_id or self._active_run_id or "r1",
+            kind=kind,
+            stamp=Stamp(
+                source_ns=None, clock_domain="monotonic", server_monotonic_ns=1234
+            ),
+        )
+
+    def stop(self, **kwargs: Any) -> AcquisitionStatus:
+        self.calls.append(("stop", dict(kwargs)))
+        run_id = kwargs.get("expected_run_id") or self._active_run_id or "r1"
+        self._active_run_id = None
+        return AcquisitionStatus(
+            summary=ActiveAcquisitionSummary(
+                run_id=run_id, episode_uuid="ep-uuid-1", state="complete"
+            ),
+            outcome=kwargs.get("outcome", "success"),
+        )
+
+    def cancel(
+        self, *, expected_run_id: str = "", reason: str = ""
+    ) -> AcquisitionStatus:
+        self.calls.append(
+            ("cancel", {"expected_run_id": expected_run_id, "reason": reason})
+        )
+        run_id = expected_run_id or self._active_run_id or "r1"
+        self._active_run_id = None
+        return AcquisitionStatus(
+            summary=ActiveAcquisitionSummary(run_id=run_id, state="canceled"),
+            outcome="aborted",
+            op_status="canceled",
+        )
+
+    def get_status(self, *, run_id: str = "") -> AcquisitionStatus:
+        self.calls.append(("get_status", {"run_id": run_id}))
+        return AcquisitionStatus(
+            summary=ActiveAcquisitionSummary(
+                run_id=run_id or self._active_run_id or "r1",
+                state="recording",
+            ),
+        )
+
+    def upload_sidecar(
+        self,
+        *,
+        run_id: str,
+        producer_id: str,
+        stream_name: str,
+        payload: bytes,
+        media_type: str = "application/jsonl",
+        chunk_size: int = 64 * 1024,
+    ) -> SidecarResult:
+        self.calls.append(
+            (
+                "upload_sidecar",
+                {
+                    "run_id": run_id,
+                    "producer_id": producer_id,
+                    "stream_name": stream_name,
+                    "payload": payload,
+                    "media_type": media_type,
+                    "chunk_size": chunk_size,
+                },
+            )
+        )
+        return SidecarResult(
+            run_id=run_id,
+            relative_path=f"sidecars/{producer_id}/{stream_name}",
+            bytes_written=len(payload),
+            sha256_hex="abc123",
+        )
 
 
 class _FakeRobotClient:
-    def __init__(
-        self,
-        *,
-        tool_responses: Mapping[str, ToolCallResult] | None = None,
-    ) -> None:
+    def __init__(self) -> None:
         self._spec = EmbodimentSpec(
-            robot_type="tianji_sharpa",
-            robot_id="tianji-01",
-            spec_version="1.0",
-            use_sim_time=False,
-            groups=(
-                MotionGroupSpec(
-                    name="left_arm",
-                    joints=(JointSpec(name="left_j1", unit="rad"),),
-                    allowed_modes=("servo_pose",),
-                    base_frame="torso",
-                    tip_frame="TCP_Link_L",
-                    supported_spaces=("cartesian",),
-                    capabilities=("servo_pose",),
-                ),
+            station=StationIdentity(
+                robot_type="tianji_sharpa",
+                robot_id="tianji-01",
             ),
-            sensors=(),
+            provenance=SoftwareProvenance(spec_version="3.0", use_sim_time=False),
+            model=RobotModel(
+                groups=(
+                    MotionGroupSpec(
+                        name="left_arm",
+                        joints=(JointSpec(name="left_j1", unit="rad"),),
+                        allowed_modes=("servo_pose",),
+                        base_frame="torso",
+                        tip_frame="TCP_Link_L",
+                        supported_spaces=("cartesian",),
+                        capabilities=("servo_pose",),
+                    ),
+                ),
+                sensors=(),
+            ),
+            protocol_revision=PROTOCOL_REVISION,
         )
-        tools = tuple(
-            ToolSpec(name=n, description=n, input_schema={}, output_schema={})
-            for n in (
-                "recorder.start",
-                "recorder.mark",
-                "recorder.stop",
-                "recorder.status",
-            )
-        )
-        self.tools = _FakeToolClient(tools, call_responses=tool_responses)
+        self.acquisition = _FakeAcquisitionClient()
+        self.leases: dict[str, LeaseInfo] = {}
+        self._epoch = 0
 
     def __call__(self, **_kwargs: Any) -> _FakeRobotClient:
         return self
@@ -249,6 +341,35 @@ class _FakeRobotClient:
 
     def describe(self) -> EmbodimentSpec:
         return self._spec
+
+    def lease_for(self, resource: str = "body") -> LeaseInfo | None:
+        return self.leases.get(resource)
+
+    def acquire_lease(
+        self,
+        *,
+        resource: str = "body",
+        mode: str = "exclusive",
+        stop_on_takeover: bool = False,
+        auto_renew: bool = True,
+    ) -> LeaseInfo:
+        del mode, stop_on_takeover, auto_renew
+        self._epoch += 1
+        info = LeaseInfo(
+            lease_id=f"lease-{self._epoch}",
+            client_id="stator_teleop",
+            lease_epoch=self._epoch,
+            session_id="sess-1",
+            acquired_monotonic_s=0.0,
+            expires_monotonic_s=15.0,
+            duration_s=15.0,
+            resource=resource,
+        )
+        self.leases[resource] = info
+        return info
+
+    def release_lease(self, *, resource: str = "body") -> None:
+        self.leases.pop(resource, None)
 
     def close(self) -> None:
         return None
@@ -708,21 +829,7 @@ def test_sidecar_safe_creation_and_fsync_only_on_close(
 
 
 def test_sink_recording_v1_fields_diagnose_expected_run_id_and_status() -> None:
-    fake = _FakeRobotClient(
-        tool_responses={
-            "recorder.start": ToolCallResult(
-                ok=True, result={"run_id": "r1", "status": "recording"}
-            ),
-            "recorder.mark": ToolCallResult(ok=True, result={"ok": True}),
-            "recorder.stop": ToolCallResult(
-                ok=True, result={"run_id": "r1", "status": "complete"}
-            ),
-            "recorder.status": ToolCallResult(
-                ok=True,
-                result={"ok": True, "recording": True, "active_run_id": "r1"},
-            ),
-        },
-    )
+    fake = _FakeRobotClient()
     sink = StatorControlSink(target="localhost:50051", client_factory=fake)
     sink.connect()
 
@@ -735,29 +842,35 @@ def test_sink_recording_v1_fields_diagnose_expected_run_id_and_status() -> None:
         assignment_id="assign-42",
         scene_id="kitchen_counter_03",
     )
-    assert fake.tools.calls[-1] == (
-        "recorder.start",
-        {
-            "collection_mode": "teleop",
-            "run_id": "r1",
-            "episode_kind": "recovery",
-            "contains_recovery": True,
-            "failure_mode": "slip_drop",
-            "retention_policy": "retain_recovery",
-            "assignment_id": "assign-42",
-            "scene_id": "kitchen_counter_03",
-        },
-    )
+    assert "recording" in fake.leases
+    method, start_args = fake.acquisition.calls[-1]
+    assert method == "start"
+    assert start_args["run_id"] == "r1"
+    assert start_args["collection_mode"] == "teleop"
+    assert start_args["episode_kind"] == "recovery"
+    assert start_args["retention_policy"] == "retain_recovery"
+    assert start_args["assignment_id"] == "assign-42"
+    assert start_args["scene_id"] == "kitchen_counter_03"
+    assert start_args["metadata"]["contains_recovery"] is True
+    assert start_args["metadata"]["failure_mode"] == "slip_drop"
 
-    sink.mark_recording("clutch_paused", {"side": "left"}, expected_run_id="r1")
-    assert fake.tools.calls[-1] == (
-        "recorder.mark",
+    mark = sink.mark_recording("clutch_paused", {"side": "left"}, expected_run_id="r1")
+    assert mark["ok"] is True
+    assert mark["server_monotonic_ns"] == 1234
+    assert fake.acquisition.calls[-1] == (
+        "mark_event",
         {
             "kind": "clutch_paused",
             "payload": {"side": "left"},
             "expected_run_id": "r1",
         },
     )
+
+    status = sink.status_recording()
+    assert status["ok"] is True
+    assert status["recording"] is True
+    assert status["active_run_id"] == "r1"
+    assert fake.acquisition.calls[-1] == ("get_status", {"run_id": ""})
 
     sink.stop_recording(
         outcome="success",
@@ -768,26 +881,21 @@ def test_sink_recording_v1_fields_diagnose_expected_run_id_and_status() -> None:
         retention_policy="retain_recovery",
         assignment_id="assign-42",
     )
-    assert fake.tools.calls[-1] == (
-        "recorder.stop",
-        {
-            "diagnose": False,
-            "outcome": "success",
-            "expected_run_id": "r1",
-            "episode_kind": "recovery",
-            "contains_recovery": True,
-            "failure_mode": "slip_drop",
-            "retention_policy": "retain_recovery",
-            "assignment_id": "assign-42",
-        },
-    )
+    assert "recording" not in fake.leases
+    method, stop_args = fake.acquisition.calls[-1]
+    assert method == "stop"
+    assert stop_args["outcome"] == "success"
+    assert stop_args["expected_run_id"] == "r1"
+    assert stop_args["episode_kind"] == "recovery"
+    assert stop_args["contains_recovery"] is True
+    assert stop_args["failure_mode"] == "slip_drop"
+    assert stop_args["retention_policy"] == "retain_recovery"
+    assert stop_args["metadata_update"]["assignment_id"] == "assign-42"
 
     sink.stop_recording(diagnose=True)
-    assert fake.tools.calls[-1] == ("recorder.stop", {"diagnose": True})
-
-    status = sink.status_recording()
-    assert status == {"ok": True, "recording": True, "active_run_id": "r1"}
-    assert fake.tools.calls[-1] == ("recorder.status", {})
+    method, diag_args = fake.acquisition.calls[-1]
+    assert method == "stop"
+    assert diag_args["metadata_update"]["diagnose"] is True
 
 
 def test_session_colocated_run_dir_sidecar_relative_path_and_episode_uuid(
@@ -1159,21 +1267,24 @@ def test_cli_and_session_forward_recovery_tags_and_scene_id(
         session2.close()
 
 
-def test_sink_stop_recording_validates_against_recorder_control_v1_schema() -> None:
-    fake = _FakeRobotClient(
-        tool_responses={
-            "recorder.stop": ToolCallResult(
-                ok=True, result={"run_id": "ep_01", "status": "complete"}
-            ),
-        },
-    )
+def test_sink_stop_recording_typed_acquisition_fields_and_sidecar_upload() -> None:
+    fake = _FakeRobotClient()
     sink = StatorControlSink(target="localhost:50051", client_factory=fake)
     sink.connect()
+
+    upload_res = sink.upload_sidecar(
+        run_id="ep_01",
+        payload=b'{"kind":"header","run_id":"ep_01"}\n',
+    )
+    assert upload_res["relative_path"] == "sidecars/stator_teleop/teleop_input.jsonl"
+    # StreamSidecar does NOT acquire or require 'recording' lease.
+    assert "recording" not in fake.leases
+
     sink.stop_recording(
         outcome="success",
         outcome_reason="clean_grasp",
         tags_update={"reviewer": "op_1"},
-        metadata_update={"teleop_sidecar_path": "teleop_input.jsonl"},
+        metadata_update={"teleop_sidecar_path": upload_res["relative_path"]},
         diagnose=False,
         expected_run_id="ep_01",
         episode_kind="recovery",
@@ -1181,28 +1292,23 @@ def test_sink_stop_recording_validates_against_recorder_control_v1_schema() -> N
         failure_mode="grasp_slip",
         retention_policy="retain_recovery",
         assignment_id="assign-42",
+        sidecar_drain_timeout_s=2.0,
     )
-    tool_name, stop_payload = fake.tools.calls[-1]
-    assert tool_name == "recorder.stop"
-    assert stop_payload["assignment_id"] == "assign-42"
-
-    workcell_schema_path = (
-        Path(__file__).resolve().parents[2]
-        / "stator-workcell"
-        / "workcell"
-        / "src"
-        / "base"
-        / "robot_recording"
-        / "src"
-        / "robot_recording"
-        / "schemas"
-        / "recorder_control_v1.schema.json"
-    )
-    if workcell_schema_path.is_file():
-        root_schema = json.loads(workcell_schema_path.read_text(encoding="utf-8"))
-        stop_schema = root_schema["$defs"]["stop_input"]
-        errs = _validate_schema(root_schema, stop_schema, stop_payload)
-        assert errs == [], f"recorder.stop payload violates recorder_control_v1: {errs}"
+    method, stop_args = fake.acquisition.calls[-1]
+    assert method == "stop"
+    assert stop_args["expected_run_id"] == "ep_01"
+    assert stop_args["outcome"] == "success"
+    assert stop_args["outcome_reason"] == "clean_grasp"
+    assert stop_args["episode_kind"] == "recovery"
+    assert stop_args["contains_recovery"] is True
+    assert stop_args["failure_mode"] == "grasp_slip"
+    assert stop_args["retention_policy"] == "retain_recovery"
+    assert stop_args["tags_update"] == {"reviewer": "op_1"}
+    assert stop_args["sidecar_drain_timeout_s"] == pytest.approx(2.0)
+    assert stop_args["metadata_update"] == {
+        "teleop_sidecar_path": "sidecars/stator_teleop/teleop_input.jsonl",
+        "assignment_id": "assign-42",
+    }
 
 
 @pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGINT])

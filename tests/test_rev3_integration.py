@@ -1,0 +1,852 @@
+"""End-to-end integration tests for stator-teleop against a real rev 3 StatorServer."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from pathlib import Path
+import shutil
+import subprocess
+import threading
+from typing import Any
+
+import pytest
+
+stator_server = pytest.importorskip("stator.server")
+
+from stator.client import Fault, FaultId, RobotClient, StatorLeaseError  # noqa: E402
+from stator.core.embodiment import (  # noqa: E402
+    PROTOCOL_REVISION,
+    EmbodimentSpec,
+    JointSpec,
+    MotionGroupSpec,
+    RobotModel,
+    SoftwareProvenance,
+    StationIdentity,
+)
+from stator.core.geometry import Pose3D  # noqa: E402
+from stator.core.tls import TlsConfig  # noqa: E402
+from stator.server import (  # noqa: E402
+    BackendGroupState,
+    BackendObservation,
+    ExecutionOutcome,
+    PlannedMove,
+    PlannedServo,
+    StatorServer,
+    StopOutcome,
+)
+from stator_teleop.cli import main as cli_main  # noqa: E402
+from stator_teleop.core import (  # noqa: E402
+    SHARPA_UNPREFIXED_JOINTS,
+    TIANJI_SHARPA_PROFILE,
+    ArmInputSample,
+    ArmSide,
+    HandInputSample,
+    Pose,
+    RecordingConfig,
+    SessionConfig,
+    TriggerEvent,
+)
+from stator_teleop.session import TeleopSession  # noqa: E402
+from stator_teleop.sink import (  # noqa: E402
+    DEFAULT_RUN_DIR_SIDECAR_FILENAME,
+    SIDECAR_SCHEMA_VERSION,
+    StatorControlSink,
+)
+
+
+class _TianjiSharpaTestBackend:
+    """In-memory rev 3 RobotBackend matching TIANJI_SHARPA_PROFILE."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self.servo_commands: list[PlannedServo] = []
+        self.stops: list[tuple[str, tuple[str, ...] | None]] = []
+        self._left_pose = Pose3D("torso", 0.35, 0.25, 0.45, 0.0, 0.0, 0.0, 1.0)
+        self._right_pose = Pose3D("torso", 0.35, -0.25, 0.45, 0.0, 0.0, 0.0, 1.0)
+        self._left_arm_q = {f"left_j{i}": 0.0 for i in range(1, 8)}
+        self._right_arm_q = {f"right_j{i}": 0.0 for i in range(1, 8)}
+        self._left_hand_q = {f"left_{j}": 0.0 for j in SHARPA_UNPREFIXED_JOINTS}
+        self._right_hand_q = {f"right_{j}": 0.0 for j in SHARPA_UNPREFIXED_JOINTS}
+
+    def describe(self) -> EmbodimentSpec:
+        return EmbodimentSpec(
+            protocol_revision=PROTOCOL_REVISION,
+            station=StationIdentity(
+                robot_type="tianji_sharpa",
+                robot_id="tianji-sim-01",
+                site="hq",
+                area="teleop_lab",
+                cell="cell_01",
+                station_id="st_01",
+                node_id="node_01",
+            ),
+            provenance=SoftwareProvenance(
+                spec_version="v3.0.0",
+                release_id="rel-rev3",
+                calibration_status="valid",
+                use_sim_time=True,
+            ),
+            model=RobotModel(
+                groups=(
+                    MotionGroupSpec(
+                        name="left_arm",
+                        joints=tuple(
+                            JointSpec(f"left_j{i}", "rad") for i in range(1, 8)
+                        ),
+                        allowed_modes=("servo_pose", "joint_trajectory"),
+                        base_frame="torso",
+                        tip_frame="TCP_Link_L",
+                        supported_spaces=("joint", "cartesian"),
+                        capabilities=("servo_pose", "move_ptp"),
+                    ),
+                    MotionGroupSpec(
+                        name="right_arm",
+                        joints=tuple(
+                            JointSpec(f"right_j{i}", "rad") for i in range(1, 8)
+                        ),
+                        allowed_modes=("servo_pose", "joint_trajectory"),
+                        base_frame="torso",
+                        tip_frame="TCP_Link_R",
+                        supported_spaces=("joint", "cartesian"),
+                        capabilities=("servo_pose", "move_ptp"),
+                    ),
+                    MotionGroupSpec(
+                        name="left_hand",
+                        joints=tuple(
+                            JointSpec(f"left_{j}", "rad")
+                            for j in SHARPA_UNPREFIXED_JOINTS
+                        ),
+                        allowed_modes=("servo_joint",),
+                        supported_spaces=("joint",),
+                        capabilities=("servo_joint",),
+                    ),
+                    MotionGroupSpec(
+                        name="right_hand",
+                        joints=tuple(
+                            JointSpec(f"right_{j}", "rad")
+                            for j in SHARPA_UNPREFIXED_JOINTS
+                        ),
+                        allowed_modes=("servo_joint",),
+                        supported_spaces=("joint",),
+                        capabilities=("servo_joint",),
+                    ),
+                ),
+                sensors=(),
+            ),
+        )
+
+    def observe(self) -> BackendObservation:
+        with self._lock:
+            return BackendObservation(
+                groups={
+                    "left_arm": BackendGroupState(
+                        positions=dict(self._left_arm_q),
+                        control_mode="servo_pose",
+                        tcp_pose=self._left_pose,
+                    ),
+                    "right_arm": BackendGroupState(
+                        positions=dict(self._right_arm_q),
+                        control_mode="servo_pose",
+                        tcp_pose=self._right_pose,
+                    ),
+                    "left_hand": BackendGroupState(
+                        positions=dict(self._left_hand_q),
+                        control_mode="servo_joint",
+                    ),
+                    "right_hand": BackendGroupState(
+                        positions=dict(self._right_hand_q),
+                        control_mode="servo_joint",
+                    ),
+                }
+            )
+
+    def get_image(self, sensor: str) -> Any:
+        del sensor
+        return None
+
+    def execute_move(
+        self,
+        planned: PlannedMove,
+        *,
+        wait: bool = True,
+        timeout_s: float | None = None,
+    ) -> ExecutionOutcome:
+        del planned, wait, timeout_s
+        return ExecutionOutcome("succeeded")
+
+    def execute_servo(self, planned: PlannedServo) -> ExecutionOutcome:
+        with self._lock:
+            self.servo_commands.append(planned)
+        return ExecutionOutcome("succeeded")
+
+    def set_control_mode(
+        self,
+        group: str,
+        mode: str,
+        *,
+        verify_feedback: bool = True,
+        timeout_s: float | None = None,
+    ) -> ExecutionOutcome:
+        del group, mode, verify_feedback, timeout_s
+        return ExecutionOutcome("succeeded")
+
+    def stop(self, level: str, groups: tuple[str, ...] | None = None) -> StopOutcome:
+        with self._lock:
+            self.stops.append((level, groups))
+        return StopOutcome("true", "succeeded")
+
+
+class _ScriptedArmInput:
+    def __init__(self) -> None:
+        self.samples: dict[ArmSide, ArmInputSample] = {}
+
+    @property
+    def name(self) -> str:
+        return "scripted_arm"
+
+    def start(self) -> None:
+        return None
+
+    def poll(self, now_s: float) -> dict[ArmSide, ArmInputSample]:
+        return {
+            side: ArmInputSample(
+                side=s.side,
+                pose=s.pose,
+                gripped=s.gripped,
+                stamp_s=now_s,
+                raw_grip=s.raw_grip,
+            )
+            for side, s in self.samples.items()
+        }
+
+    def close(self) -> None:
+        return None
+
+
+class _ScriptedHandInput:
+    def __init__(self) -> None:
+        self.samples: dict[ArmSide, HandInputSample] = {}
+
+    @property
+    def name(self) -> str:
+        return "scripted_hand"
+
+    def start(self) -> None:
+        return None
+
+    def poll(self, now_s: float) -> dict[ArmSide, HandInputSample]:
+        return {
+            side: HandInputSample(
+                side=s.side,
+                joint_names=s.joint_names,
+                positions=s.positions,
+                stamp_s=now_s,
+            )
+            for side, s in self.samples.items()
+        }
+
+    def close(self) -> None:
+        return None
+
+
+class _ScriptedTriggers:
+    def __init__(self) -> None:
+        self._queue: list[TriggerEvent] = []
+
+    @property
+    def name(self) -> str:
+        return "scripted_trigger"
+
+    def emit(self, ev: TriggerEvent) -> None:
+        self._queue.append(ev)
+
+    def start(self) -> None:
+        return None
+
+    def poll(self, now_s: float) -> list[TriggerEvent]:
+        del now_s
+        out = list(self._queue)
+        self._queue.clear()
+        return out
+
+    def close(self) -> None:
+        return None
+
+
+def _hand_sample(side: ArmSide, base: float = 0.05) -> HandInputSample:
+    names = tuple(f"{side}_{j}" for j in SHARPA_UNPREFIXED_JOINTS)
+    positions = tuple(round(base + 0.005 * i, 4) for i in range(len(names)))
+    return HandInputSample(
+        side=side, joint_names=names, positions=positions, stamp_s=0.0
+    )
+
+
+def test_rev3_full_teleop_session_acquisition_and_stream_sidecar_sha256(
+    tmp_path: Path,
+) -> None:
+    """Full teleop session + DataAcquisitionService start/mark/stop + StreamSidecar SHA-256."""
+    acq_root = tmp_path / "workcell_runs"
+    backend = _TianjiSharpaTestBackend()
+    server = StatorServer(backend, acquisition_dir=acq_root)
+
+    with server.serve_in_background("127.0.0.1:0") as host:
+        sink = StatorControlSink(
+            target=host,
+            client_id="teleop_e2e",
+            lease_s=15.0,
+        )
+        arm_in = _ScriptedArmInput()
+        hand_in = _ScriptedHandInput()
+        trig = _ScriptedTriggers()
+
+        session = TeleopSession(
+            TIANJI_SHARPA_PROFILE,
+            SessionConfig(
+                target=host,
+                client_id="teleop_e2e",
+                rate_hz=50.0,
+                require_grip=True,
+                recording=RecordingConfig(
+                    enabled=True,
+                    run_id="teleop_e2e_01",
+                    collection_mode="teleop",
+                    task="fold towel",
+                    task_id="fold_01",
+                    operator_id="op_alice",
+                    scene_id="table_01",
+                    episode_kind="nominal",
+                    retention_policy="standard",
+                    stream_sidecar=True,
+                ),
+            ),
+            sink,
+            arm_input=arm_in,
+            hand_input=hand_in,
+            triggers=(trig,),
+        )
+        session.start()
+        try:
+            assert session.recording_active is True
+            assert session.active_run_id == "teleop_e2e_01"
+
+            # Both 'body' and 'recording' leases are held independently on the server.
+            inspected = sink.inspect()
+            assert set(inspected["active_leases"]) == {"body", "recording"}
+            assert inspected["active_leases"]["body"]["client_id"] == "teleop_e2e"
+            assert inspected["active_leases"]["recording"]["client_id"] == "teleop_e2e"
+            assert inspected["active_acquisition"]["run_id"] == "teleop_e2e_01"
+            assert inspected["active_acquisition"]["state"] == "recording"
+
+            # Engage arms + hands and drive 3 servo ticks + a marker trigger.
+            arm_in.samples = {
+                "left": ArmInputSample(
+                    "left", Pose("torso", 0.0, 0.0, 0.0), gripped=True, stamp_s=0.0
+                ),
+                "right": ArmInputSample(
+                    "right", Pose("torso", 0.0, 0.0, 0.0), gripped=True, stamp_s=0.0
+                ),
+            }
+            hand_in.samples = {
+                "left": _hand_sample("left", base=0.05),
+                "right": _hand_sample("right", base=0.10),
+            }
+            trig.emit(TriggerEvent(kind="mode_next", stamp_s=1.0, source="pedal"))
+
+            cmd1 = session.step(1.0)
+            assert cmd1 is not None
+            arm_in.samples["left"] = ArmInputSample(
+                "left", Pose("torso", 0.02, 0.0, 0.0), gripped=True, stamp_s=0.0
+            )
+            cmd2 = session.step(1.02)
+            assert cmd2 is not None
+            assert len(backend.servo_commands) >= 2
+
+            stop_res = session.stop_episode(
+                outcome="success",
+                outcome_reason="clean_fold",
+                contains_recovery=False,
+            )
+            assert stop_res is not None
+            assert stop_res["state"] == "complete"
+            assert stop_res["outcome"] == "success"
+            assert session.recording_active is False
+
+            # Recording lease released after stop; body lease remains active.
+            post_stop = sink.inspect()
+            assert set(post_stop["active_leases"]) == {"body"}
+
+            # Verify StreamSidecar pushed teleop_input.jsonl with matching SHA-256.
+            assert len(session.stats.recording_runs) == 1
+            run_summary = session.stats.recording_runs[0]
+            upload = run_summary["sidecar_upload"]
+            expected_rel = f"sidecars/teleop_e2e/{DEFAULT_RUN_DIR_SIDECAR_FILENAME}"
+            assert upload["relative_path"] == expected_rel
+
+            committed_file = acq_root / "teleop_e2e_01" / expected_rel
+            assert committed_file.is_file()
+            disk_bytes = committed_file.read_bytes()
+            expected_sha = hashlib.sha256(disk_bytes).hexdigest()
+            assert upload["bytes_written"] == len(disk_bytes)
+            assert upload["sha256_hex"] == expected_sha
+
+            records = [
+                json.loads(line) for line in disk_bytes.decode("utf-8").splitlines()
+            ]
+            kinds = [r["kind"] for r in records]
+            assert records[0]["kind"] == "header"
+            assert records[0]["schema_version"] == SIDECAR_SCHEMA_VERSION
+            assert records[0]["run_id"] == "teleop_e2e_01"
+            assert records[0]["episode_uuid"]
+            assert "arm" in kinds
+            assert "hand" in kinds
+            assert "trigger" in kinds
+            assert "arm_target" in kinds
+            assert "hand_target" in kinds
+        finally:
+            session.close()
+
+        # After session.close(), all leases are cleanly released.
+        with RobotClient(host, client_id="verifier", acquire_lease=False) as check:
+            assert check.inspect().active_leases == {}
+
+
+def test_rev3_supervisor_owned_recording_and_teleop_stream_sidecar_no_lease_conflict(
+    tmp_path: Path,
+) -> None:
+    """Supervisor holds 'recording' lease; teleop holds 'body' lease and pushes sidecar by run_id."""
+    acq_root = tmp_path / "workcell_runs"
+    op_local_cache = tmp_path / "remote_operator_cache"
+    backend = _TianjiSharpaTestBackend()
+    server = StatorServer(backend, acquisition_dir=acq_root)
+
+    with server.serve_in_background("127.0.0.1:0") as host:
+        with RobotClient(
+            host, client_id="litchi_supervisor", acquire_lease=False
+        ) as supervisor:
+            # 1. Supervisor acquires ONLY 'recording' lease and starts acquisition.
+            sup_lease = supervisor.acquire_lease(resource="recording")
+            assert sup_lease.resource == "recording"
+            started = supervisor.acquisition.start(
+                run_id="sup_run_99",
+                collection_mode="teleop",
+                task="supervisor_owned_demo",
+            )
+            assert started.run_id == "sup_run_99"
+            assert started.state == "recording"
+
+            # 2. Remote teleop acquires 'body' lease and attaches sidecar by run_id (no lease conflict!).
+            sink = StatorControlSink(
+                target=host,
+                client_id="remote_operator_pc",
+                lease_s=15.0,
+            )
+            arm_in = _ScriptedArmInput()
+            hand_in = _ScriptedHandInput()
+            session = TeleopSession(
+                TIANJI_SHARPA_PROFILE,
+                SessionConfig(
+                    target=host,
+                    client_id="remote_operator_pc",
+                    require_grip=True,
+                    recording=RecordingConfig(
+                        enabled=False,
+                        attach_run_id="sup_run_99",
+                        sidecar_dir=op_local_cache,
+                    ),
+                ),
+                sink,
+                arm_input=arm_in,
+                hand_input=hand_in,
+            )
+            session.start()
+            try:
+                assert session.recording_active is False
+                assert session.sidecar is not None
+
+                # Both clients hold disjoint leases simultaneously in the ResourceTree antichain.
+                inspected = sink.inspect()
+                assert set(inspected["active_leases"]) == {"body", "recording"}
+                assert (
+                    inspected["active_leases"]["body"]["client_id"]
+                    == "remote_operator_pc"
+                )
+                assert (
+                    inspected["active_leases"]["recording"]["client_id"]
+                    == "litchi_supervisor"
+                )
+
+                # observe() sees server_monotonic_ns and the supervisor's active_run_id.
+                obs = sink.observe(("left_arm",), ("left_hand",))
+                assert obs.server_monotonic_ns > 0
+                assert obs.active_run_id == "sup_run_99"
+
+                # Attempting start_recording from teleop is rejected (recording lease held by supervisor)
+                # without disturbing teleop's 'body' lease.
+                with pytest.raises(StatorLeaseError):
+                    sink.start_recording(run_id="conflict_run")
+                assert (
+                    sink.inspect()["active_leases"]["body"]["client_id"]
+                    == "remote_operator_pc"
+                )
+
+                # Drive teleop motion ticks while recording inputs into attached sidecar.
+                arm_in.samples = {
+                    "left": ArmInputSample(
+                        "left", Pose("torso", 0.0, 0.0, 0.0), gripped=True, stamp_s=0.0
+                    ),
+                }
+                hand_in.samples = {"left": _hand_sample("left")}
+                assert session.step(2.0) is not None
+                arm_in.samples["left"] = ArmInputSample(
+                    "left", Pose("torso", 0.03, 0.0, 0.0), gripped=True, stamp_s=0.0
+                )
+                assert session.step(2.02) is not None
+                assert len(backend.servo_commands) >= 2
+
+                # Push teleop_input.jsonl via StreamSidecar WITHOUT holding 'recording' lease!
+                upload = session.push_sidecar()
+                assert upload is not None
+                expected_rel = (
+                    f"sidecars/remote_operator_pc/{DEFAULT_RUN_DIR_SIDECAR_FILENAME}"
+                )
+                assert upload["run_id"] == "sup_run_99"
+                assert upload["relative_path"] == expected_rel
+
+                local_copy = op_local_cache / "sup_run_99.jsonl"
+                committed_file = acq_root / "sup_run_99" / expected_rel
+                assert local_copy.is_file()
+                assert committed_file.is_file()
+                disk_bytes = committed_file.read_bytes()
+                assert disk_bytes == local_copy.read_bytes()
+                assert upload["bytes_written"] == len(disk_bytes)
+                assert upload["sha256_hex"] == hashlib.sha256(disk_bytes).hexdigest()
+            finally:
+                session.close()
+
+            # 3. Supervisor stops acquisition cleanly and releases 'recording' lease.
+            stopped = supervisor.acquisition.stop(
+                expected_run_id="sup_run_99",
+                outcome="success",
+            )
+            assert stopped.state == "complete"
+            assert stopped.outcome == "success"
+            supervisor.release_lease(resource="recording")
+
+
+def test_rev3_cancel_faults_check_station_and_cli_tls_flags(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Verify CancelAcquisition, StateSnapshot.active_faults, check-station CLI, and TLS CLI flags."""
+    acq_root = tmp_path / "workcell_runs"
+    backend = _TianjiSharpaTestBackend()
+    server = StatorServer(backend, acquisition_dir=acq_root)
+
+    with server.serve_in_background("127.0.0.1:0") as host:
+        # 1. check-station CLI against real rev 3 server.
+        rc = cli_main(
+            [
+                "check-station",
+                "--target",
+                host,
+                "--profile",
+                "tianji-sharpa",
+            ]
+        )
+        assert rc == 0
+        report = json.loads(capsys.readouterr().out)
+        assert report["ok"] is True
+        assert report["protocol_revision"] == PROTOCOL_REVISION
+        assert report["recorder_available"] is True
+        assert "recording" in report["lease_resources"]
+        assert "body" in report["lease_resources"]
+        assert report["active_leases"] == {}
+        assert report["station"]["station_id"] == "st_01"
+        assert report["provenance"]["spec_version"] == "v3.0.0"
+
+        # 2. FaultService -> StateSnapshot.active_faults visible via sink.observe().
+        with RobotClient(host, client_id="fault_injector", acquire_lease=False) as cli:
+            fault = Fault(
+                fault_id=FaultId(source="arm_left", code="OVERHEAT"),
+                origin="service",
+                severity="error",
+                title="Left arm joint overheat",
+            )
+            cli.faults.trigger(fault)
+
+            with StatorControlSink(target=host, client_id="teleop_fault_test") as sink:
+                obs = sink.observe(("left_arm",), ("left_hand",))
+                assert obs.server_monotonic_ns > 0
+                assert "error:arm_left:OVERHEAT" in obs.active_faults
+
+                cli.faults.clear(fault.fault_id)
+                obs2 = sink.observe(("left_arm",), ("left_hand",))
+                assert obs2.active_faults == ()
+
+        # 3. CancelAcquisition via TeleopSession.cancel_episode().
+        sink = StatorControlSink(target=host, client_id="teleop_cancel_test")
+        session = TeleopSession(
+            TIANJI_SHARPA_PROFILE,
+            SessionConfig(target=host, client_id="teleop_cancel_test"),
+            sink,
+        )
+        session.start()
+        try:
+            session.start_episode(run_id="cancel_me_01")
+            assert session.recording_active is True
+            canceled = session.cancel_episode(reason="operator_abort")
+            assert canceled is not None
+            assert canceled["state"] == "canceled"
+            assert session.recording_active is False
+            assert sink.status_recording(run_id="cancel_me_01")["state"] == "canceled"
+            assert set(sink.inspect()["active_leases"]) == {"body"}
+        finally:
+            session.close()
+
+    # 4. CLI --tls-* flags wire TlsSettings -> StatorControlSink -> TlsConfig cleanly.
+    captured_kwargs: dict[str, Any] = {}
+
+    class _CapturingSink:
+        def __init__(self, **kwargs: Any) -> None:
+            captured_kwargs.update(kwargs)
+
+        def __enter__(self) -> _CapturingSink:
+            return self
+
+        def __exit__(self, *_: Any) -> None:
+            return None
+
+        def check_capabilities(self, *_: Any, **__: Any) -> dict[str, Any]:
+            return {"ok": True, "recorder_available": False, "issues": []}
+
+    import importlib
+
+    cli_main_mod = importlib.import_module("stator_teleop.cli.main")
+    monkeypatch.setattr(cli_main_mod, "StatorControlSink", _CapturingSink)
+
+    ca = tmp_path / "root_ca.pem"
+    cert = tmp_path / "op.pem"
+    key = tmp_path / "op.key"
+    rc_tls = cli_main(
+        [
+            "check-station",
+            "--target",
+            "cell-01.litchi.internal:50051",
+            "--tls-ca-cert",
+            str(ca),
+            "--tls-cert",
+            str(cert),
+            "--tls-key",
+            str(key),
+            "--tls-server-name",
+            "cell-01.litchi.internal",
+        ]
+    )
+    assert rc_tls == 0
+    _ = capsys.readouterr()
+    tls_settings = captured_kwargs["tls"]
+    assert tls_settings.ca_cert_path == ca
+    assert tls_settings.cert_path == cert
+    assert tls_settings.key_path == key
+    assert tls_settings.server_name_override == "cell-01.litchi.internal"
+
+    # Verify conversion to stator.core.tls.TlsConfig inside StatorControlSink.
+    from stator_teleop.sink.stator_sink import _resolve_tls_config
+
+    assert _resolve_tls_config(tls_settings) == TlsConfig(
+        ca_cert_path=str(ca),
+        cert_path=str(cert),
+        key_path=str(key),
+        server_name_override="cell-01.litchi.internal",
+    )
+
+    # Reject half-configured mTLS (cert without key).
+    with pytest.raises(ValueError, match="cert_path and key_path"):
+        cli_main(
+            [
+                "check-station",
+                "--target",
+                "cell-01.litchi.internal:50051",
+                "--tls-cert",
+                str(cert),
+            ]
+        )
+
+
+def _generate_ephemeral_mtls_certs(cert_dir: Path) -> dict[str, Path]:
+    """Generate a self-contained CA, server cert (SAN=localhost/127.0.0.1), and client cert."""
+    cert_dir.mkdir(parents=True, exist_ok=True)
+    ca_key = cert_dir / "ca.key"
+    ca_crt = cert_dir / "ca.crt"
+    srv_key = cert_dir / "server.key"
+    srv_csr = cert_dir / "server.csr"
+    srv_crt = cert_dir / "server.crt"
+    srv_ext = cert_dir / "server.ext"
+    cli_key = cert_dir / "client.key"
+    cli_csr = cert_dir / "client.csr"
+    cli_crt = cert_dir / "client.crt"
+
+    srv_ext.write_text(
+        "subjectAltName=DNS:localhost,IP:127.0.0.1\nextendedKeyUsage=serverAuth\n",
+        encoding="utf-8",
+    )
+    cmds = [
+        [
+            "openssl",
+            "req",
+            "-x509",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-keyout",
+            str(ca_key),
+            "-out",
+            str(ca_crt),
+            "-days",
+            "1",
+            "-subj",
+            "/CN=stator-test-ca",
+        ],
+        [
+            "openssl",
+            "req",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-keyout",
+            str(srv_key),
+            "-out",
+            str(srv_csr),
+            "-subj",
+            "/CN=localhost",
+        ],
+        [
+            "openssl",
+            "x509",
+            "-req",
+            "-in",
+            str(srv_csr),
+            "-CA",
+            str(ca_crt),
+            "-CAkey",
+            str(ca_key),
+            "-CAcreateserial",
+            "-out",
+            str(srv_crt),
+            "-days",
+            "1",
+            "-extfile",
+            str(srv_ext),
+        ],
+        [
+            "openssl",
+            "req",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-keyout",
+            str(cli_key),
+            "-out",
+            str(cli_csr),
+            "-subj",
+            "/CN=teleop-client",
+        ],
+        [
+            "openssl",
+            "x509",
+            "-req",
+            "-in",
+            str(cli_csr),
+            "-CA",
+            str(ca_crt),
+            "-CAkey",
+            str(ca_key),
+            "-CAcreateserial",
+            "-out",
+            str(cli_crt),
+            "-days",
+            "1",
+        ],
+    ]
+    for cmd in cmds:
+        subprocess.run(cmd, check=True, capture_output=True)
+    return {
+        "ca_crt": ca_crt,
+        "srv_key": srv_key,
+        "srv_crt": srv_crt,
+        "cli_key": cli_key,
+        "cli_crt": cli_crt,
+    }
+
+
+def test_rev3_mtls_handshake_and_auto_push_on_close(tmp_path: Path) -> None:
+    """Real mTLS handshake between StatorControlSink and StatorServer + auto StreamSidecar on close."""
+    if shutil.which("openssl") is None:
+        pytest.skip("openssl binary not available")
+
+    certs = _generate_ephemeral_mtls_certs(tmp_path / "certs")
+    acq_root = tmp_path / "mtls_runs"
+    server_tls = TlsConfig(
+        ca_cert_path=str(certs["ca_crt"]),
+        cert_path=str(certs["srv_crt"]),
+        key_path=str(certs["srv_key"]),
+        require_client_cert=True,
+    )
+    client_tls = TlsConfig(
+        ca_cert_path=str(certs["ca_crt"]),
+        cert_path=str(certs["cli_crt"]),
+        key_path=str(certs["cli_key"]),
+        server_name_override="localhost",
+    )
+
+    backend = _TianjiSharpaTestBackend()
+    server = StatorServer(backend, acquisition_dir=acq_root, tls=server_tls)
+    with server.serve_in_background("127.0.0.1:0") as host:
+        with RobotClient(
+            host, client_id="mtls_supervisor", acquire_lease=False, tls=client_tls
+        ) as supervisor:
+            supervisor.acquire_lease(resource="recording")
+            supervisor.acquisition.start(run_id="mtls_run_01", collection_mode="teleop")
+
+            sink = StatorControlSink(
+                target=host,
+                client_id="mtls_teleop",
+                tls=client_tls,
+            )
+            session = TeleopSession(
+                TIANJI_SHARPA_PROFILE,
+                SessionConfig(
+                    target=host,
+                    client_id="mtls_teleop",
+                    recording=RecordingConfig(
+                        enabled=False,
+                        attach_run_id="mtls_run_01",
+                    ),
+                ),
+                sink,
+            )
+            session.start()
+            caps = sink.check_capabilities(("left_arm",), ("left_hand",))
+            assert caps["ok"] is True
+            assert caps["recorder_available"] is True
+            # Closing session auto-pushes attached sidecar via mTLS StreamSidecar.
+            session.close()
+
+            committed = (
+                acq_root
+                / "mtls_run_01"
+                / "sidecars"
+                / "mtls_teleop"
+                / DEFAULT_RUN_DIR_SIDECAR_FILENAME
+            )
+            assert committed.is_file()
+            header = json.loads(committed.read_text(encoding="utf-8").splitlines()[0])
+            assert header["kind"] == "header"
+            assert header["run_id"] == "mtls_run_01"
+
+            supervisor.acquisition.stop(
+                expected_run_id="mtls_run_01", outcome="success"
+            )
+            supervisor.release_lease(resource="recording")

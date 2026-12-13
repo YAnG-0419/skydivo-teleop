@@ -30,11 +30,12 @@ class ControlSink(Protocol):
     def acquire_lease(
         self,
         *,
+        resource: str = "body",
         mode: AcquireMode = "exclusive",
         stop_on_takeover: bool = True,
     ) -> int: ...
 
-    def release_lease(self) -> None: ...
+    def release_lease(self, *, resource: str = "body") -> None: ...
 
     def observe(
         self, arm_groups: Sequence[str], hand_groups: Sequence[str]
@@ -88,9 +89,33 @@ class ControlSink(Protocol):
         failure_mode: str | None = None,
         retention_policy: RetentionPolicy | None = None,
         assignment_id: str | None = None,
+        sidecar_drain_timeout_s: float | None = None,
     ) -> dict[str, Any]: ...
 
-    def status_recording(self) -> dict[str, Any]:
+    def cancel_recording(
+        self,
+        *,
+        expected_run_id: str | None = None,
+        reason: str | None = None,
+    ) -> dict[str, Any]:
+        return {}
+
+    def status_recording(self, *, run_id: str = "") -> dict[str, Any]:
+        return {}
+
+    def upload_sidecar(
+        self,
+        *,
+        run_id: str,
+        payload: bytes,
+        stream_name: str = "teleop_input.jsonl",
+        producer_id: str | None = None,
+        media_type: str = "application/jsonl",
+        chunk_size: int = 64 * 1024,
+    ) -> dict[str, Any]:
+        return {}
+
+    def inspect(self) -> dict[str, Any]:
         return {}
 
     def list_tools(self) -> tuple[str, ...]:

@@ -10,7 +10,7 @@ Zero-ROS human teleoperation, retargeting, and operator interaction layer over `
 ## Judgment calls & boundaries
 
 - Keep input adapters strictly read-only; never expose torque/haptic write loops here (bilateral 500 Hz–1 kHz force feedback belongs in `stator-workcell` C++ controllers).
-- Keep all robot motion commands flowing through `stator-client` (`Lease`, `ServoSession`, `Stop`, `recorder.*` `ToolService`); never bypass `stator_control_server` with raw ROS topics.
+- Keep all robot motion commands and recording flowing through `stator-client` (`Lease`, `ServoSession`, `Stop`, `DataAcquisitionService`, `StreamSidecar`); never bypass `stator_control_server` with raw ROS topics.
 - Keep `core/` and `mapping/` pure and I/O-free so retargeting and safety math stay unit-testable without hardware or network dependencies.
 
 ## Enforced rules

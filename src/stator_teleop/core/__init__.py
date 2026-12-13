@@ -4,6 +4,7 @@ from .config import (
     OneEuroConfig,
     RecordingConfig,
     SessionConfig,
+    TlsSettings,
 )
 from .profiles import (
     FRANKA_LEFT_PROFILE,
@@ -117,6 +118,7 @@ __all__ = [
     "SessionSnapshot",
     "TIANJI_SHARPA_PROFILE",
     "TeleopCommand",
+    "TlsSettings",
     "TriggerEvent",
     "TriggerKind",
     "UR5E_LEFT_O30I_PROFILE",
