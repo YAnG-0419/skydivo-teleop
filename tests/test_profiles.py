@@ -360,9 +360,11 @@ def test_cli_wires_tron2a_operator_frame_to_pico_and_synthetic_arm_inputs(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
+    from stator_teleop.cli import cmd_run as cli_cmd_run_module
+
     captured: dict[str, Any] = {}
     factory_kwargs: dict[str, dict[str, Any]] = {}
-    real_create_arm_input = cli_main_module.create_arm_input
+    real_create_arm_input = cli_cmd_run_module.create_arm_input
 
     def _recording_create_arm_input(name: str, **kwargs: Any) -> Any:
         factory_kwargs[name] = dict(kwargs)
@@ -387,7 +389,7 @@ def test_cli_wires_tron2a_operator_frame_to_pico_and_synthetic_arm_inputs(
 
     monkeypatch.setattr(cli_main_module, "TeleopSession", _CapturingSession)
     monkeypatch.setattr(
-        cli_main_module, "create_arm_input", _recording_create_arm_input
+        cli_cmd_run_module, "create_arm_input", _recording_create_arm_input
     )
 
     rc_pico = cli_main(
