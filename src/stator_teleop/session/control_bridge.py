@@ -337,16 +337,20 @@ class _SessionControlRequestHandler(http.server.BaseHTTPRequestHandler):
                 )
                 return
 
+            status_code = 503 if res.get("status_code") == 503 else 504
+            default_error = (
+                "failed to confirm session hold"
+                if status_code == 503
+                else "timed out confirming session hold"
+            )
             self._send_json(
-                504,
+                status_code,
                 {
                     "schema_version": SESSION_CONTROL_SCHEMA_VERSION,
                     "ok": False,
                     "held": False,
                     "motion_stopped": False,
-                    "error": str(
-                        res.get("error") or "timed out confirming session hold"
-                    ),
+                    "error": str(res.get("error") or default_error),
                 },
             )
             return

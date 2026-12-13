@@ -4,11 +4,16 @@ from .control_bridge import (
     SessionControlBridge,
     SessionControlTarget,
 )
+from .hold import HoldApplyRequest, HoldController, HoldState, MotionState
 from .session import SessionStats, TeleopSession, check_cartesian_action_sources
 
 __all__ = [
     "DEFAULT_HOLD_TIMEOUT_S",
     "SESSION_CONTROL_SCHEMA_VERSION",
+    "HoldApplyRequest",
+    "HoldController",
+    "HoldState",
+    "MotionState",
     "SessionControlBridge",
     "SessionControlTarget",
     "SessionStats",

@@ -55,8 +55,8 @@ from stator_teleop.mapping import (
 from stator_teleop.session.control_bridge import (
     DEFAULT_HOLD_TIMEOUT_S,
     SessionControlBridge,
-    utc_now_rfc3339,
 )
+from stator_teleop.session.hold import HoldController
 from stator_teleop.sink import (
     DEFAULT_RUN_DIR_SIDECAR_FILENAME,
     ControlSink,
@@ -345,16 +345,7 @@ class TeleopSession:
         self._acq_watch_thread: threading.Thread | None = None
         self._acq_watch_generation: int = 0
 
-        self._hold_lock = threading.Lock()
-        self._hold_confirmed_event = threading.Event()
-        self._hold_requested: bool = False
-        self._held: bool = False
-        self._hold_applied: bool = False
-        self._hold_reason: str | None = None
-        self._hold_request_id: str | None = None
-        self._motion_stopped: bool = True
-        self._hold_updated_at: str = utc_now_rfc3339()
-        self._hold_confirmed_at: str | None = None
+        self._hold = HoldController()
         self._control_bridge: SessionControlBridge | None = None
 
         self._telemetry_lock = threading.Lock()
@@ -605,18 +596,11 @@ class TeleopSession:
 
     @property
     def held(self) -> bool:
-        with self._hold_lock:
-            return self._held
+        return self._hold.held
 
     @property
     def motion_stopped(self) -> bool:
-        with self._hold_lock:
-            if (
-                self.phase in ("idle", "stopped")
-                or self._connection_state != "connected"
-            ):
-                return True
-            return self._motion_stopped
+        return self._hold.motion_stopped
 
     @property
     def control_bridge(self) -> SessionControlBridge | None:
@@ -640,35 +624,35 @@ class TeleopSession:
                 return True, self._attached_run_id, self._attached_episode_uuid
             return False, None, None
 
-    def _set_motion_stopped(self, stopped: bool) -> None:
-        with self._hold_lock:
-            if self._motion_stopped != stopped:
-                self._motion_stopped = stopped
-                self._hold_updated_at = utc_now_rfc3339()
+    def _emit_hold_confirmed_effects(
+        self, reason: str | None, request_id: str | None
+    ) -> None:
+        if self.recording_active:
+            marker_payload: dict[str, Any] = {"reason": reason or ""}
+            if request_id is not None:
+                marker_payload["request_id"] = request_id
+            self._emit_recording_marker("session_held", marker_payload)
+        self._record_event(
+            "WARN",
+            "control",
+            f"Session held ({reason or 'external_request'})",
+        )
+
+    def _emit_resume_effects(self, reason: str | None, request_id: str | None) -> None:
+        if self.recording_active:
+            marker_payload: dict[str, Any] = {"reason": reason or ""}
+            if request_id is not None:
+                marker_payload["request_id"] = request_id
+            self._emit_recording_marker("session_resumed", marker_payload)
+        self._record_event(
+            "INFO",
+            "control",
+            f"Session resumed ({reason or 'external_request'}) — re-engage clutch to move",
+        )
 
     def control_status(self) -> dict[str, Any]:
         """Return thread-safe session control status for litchi.teleop.session_control.v1."""
-        with self._hold_lock:
-            held = self._held
-            motion_stopped = (
-                True
-                if self.phase in ("idle", "stopped")
-                or self._connection_state != "connected"
-                else self._motion_stopped
-            )
-            updated_at = self._hold_updated_at
-        rec_active, active_run_id, active_episode_uuid = (
-            self._effective_recording_status()
-        )
-        return {
-            "ok": True,
-            "held": held,
-            "motion_stopped": motion_stopped,
-            "recording_active": rec_active,
-            "active_run_id": active_run_id,
-            "active_episode_uuid": active_episode_uuid,
-            "updated_at": updated_at,
-        }
+        return self._hold.control_status(self._effective_recording_status())
 
     def request_hold(
         self,
@@ -682,92 +666,27 @@ class TeleopSession:
         Safe to call from background HTTP handler threads; never blocks inside ``step()``.
         Idempotent when already held with motion stopped.
         """
-        with self._hold_lock:
-            if self._held and self._motion_stopped:
-                confirmed_at = self._hold_confirmed_at or self._hold_updated_at
-                eff_rec, eff_run_id, _ = self._effective_recording_status()
-                return {
-                    "ok": True,
-                    "held": True,
-                    "motion_stopped": True,
-                    "confirmed_at": confirmed_at,
-                    "recording_active": eff_rec,
-                    "active_run_id": eff_run_id,
-                }
-
-            was_requested = self._hold_requested
-            self._hold_requested = True
-            self._hold_reason = reason
-            self._hold_request_id = request_id
-            if not was_requested:
-                self._hold_confirmed_event.clear()
-
-            needs_loop_ack = (
+        return self._hold.request_hold(
+            reason=reason,
+            request_id=request_id,
+            timeout_s=timeout_s,
+            is_loop_connected=lambda: (
                 self.phase == "running"
                 and self._connection_state == "connected"
                 and not self._closed
-            )
-            idle_or_stopped = self.phase in ("idle", "stopped") or self._closed
-            if not needs_loop_ack:
-                if idle_or_stopped:
-                    self._clutch_all_locally()
-                now_rfc = utc_now_rfc3339()
-                self._held = True
-                self._hold_applied = True
-                self._motion_stopped = True
-                self._hold_updated_at = now_rfc
-                self._hold_confirmed_at = now_rfc
-                self._hold_confirmed_event.set()
-                rec_owned = self.recording_active
-                eff_rec, eff_run_id, _ = self._effective_recording_status()
-            else:
-                now_rfc = ""
-                rec_owned = False
-                eff_rec = False
-                eff_run_id = None
-
-        if not needs_loop_ack:
-            if rec_owned:
-                marker_payload: dict[str, Any] = {"reason": reason or ""}
-                if request_id is not None:
-                    marker_payload["request_id"] = request_id
-                self._emit_recording_marker("session_held", marker_payload)
-            self._record_event(
-                "WARN",
+            ),
+            is_idle_or_stopped=lambda: (
+                self.phase in ("idle", "stopped") or self._closed
+            ),
+            clutch_all_locally=self._clutch_all_locally,
+            recording_status=self._effective_recording_status,
+            on_offline_confirmed=self._emit_hold_confirmed_effects,
+            on_offline_failed=lambda err: self._record_event(
+                "ERROR",
                 "control",
-                f"Session held ({reason or 'external_request'})",
-            )
-            return {
-                "ok": True,
-                "held": True,
-                "motion_stopped": True,
-                "confirmed_at": now_rfc,
-                "recording_active": eff_rec,
-                "active_run_id": eff_run_id,
-            }
-
-        confirmed = self._hold_confirmed_event.wait(timeout=max(0.0, float(timeout_s)))
-        with self._hold_lock:
-            if confirmed and self._held and self._motion_stopped:
-                confirmed_at = self._hold_confirmed_at or self._hold_updated_at
-                eff_rec, eff_run_id, _ = self._effective_recording_status()
-                return {
-                    "ok": True,
-                    "held": True,
-                    "motion_stopped": True,
-                    "confirmed_at": confirmed_at,
-                    "recording_active": eff_rec,
-                    "active_run_id": eff_run_id,
-                }
-            return {
-                "ok": False,
-                "held": False,
-                "motion_stopped": False,
-                "error": (
-                    f"timed out after {timeout_s:.3g}s waiting for teleop "
-                    "control loop to confirm hold"
-                ),
-            }
+                f"Session hold unconfirmed: {err}",
+            ),
+        )
 
     def request_resume(
         self,
@@ -776,53 +695,21 @@ class TeleopSession:
         request_id: str | None = None,
     ) -> dict[str, Any]:
         """Clear a PackML workflow hold while keeping clutches disengaged until re-engaged."""
-        with self._hold_lock:
-            was_held = self._held or self._hold_requested
-            self._hold_requested = False
-            self._held = False
-            self._hold_applied = False
-            self._hold_reason = None
-            self._hold_request_id = None
-            self._hold_confirmed_event.clear()
-            now_rfc = utc_now_rfc3339()
-            self._hold_updated_at = now_rfc
-            rec_owned = self.recording_active
-            eff_rec, eff_run_id, _ = self._effective_recording_status()
-
-        if was_held:
-            if rec_owned:
-                marker_payload: dict[str, Any] = {"reason": reason or ""}
-                if request_id is not None:
-                    marker_payload["request_id"] = request_id
-                self._emit_recording_marker("session_resumed", marker_payload)
-            self._record_event(
-                "INFO",
-                "control",
-                f"Session resumed ({reason or 'external_request'}) — re-engage clutch to move",
-            )
-
-        return {
-            "ok": True,
-            "held": False,
-            "confirmed_at": now_rfc,
-            "recording_active": eff_rec,
-            "active_run_id": eff_run_id,
-        }
+        return self._hold.request_resume(
+            reason=reason,
+            request_id=request_id,
+            recording_status=self._effective_recording_status,
+            on_resumed=self._emit_resume_effects,
+        )
 
     def _apply_hold_in_step(self, tick_s: float) -> None:
         """Apply a pending hold request on the control-loop thread without blocking."""
-        with self._hold_lock:
-            if self._hold_applied:
-                self._held = True
-                self._motion_stopped = True
-                self._hold_confirmed_event.set()
-                return
-            reason = self._hold_reason
-            request_id = self._hold_request_id
-            was_motion_stopped = self._motion_stopped
+        pending = self._hold.begin_apply()
+        if pending is None:
+            return
 
         was_active = (
-            (not was_motion_stopped)
+            (not pending.was_motion_stopped)
             or self.clutch_engaged
             or any(self._hand_active.values())
         )
@@ -830,34 +717,34 @@ class TeleopSession:
         with self._telemetry_lock:
             self._hand_active = {side: False for side in self.profile.hands}
 
-        if was_active and self._connection_state == "connected":
+        if was_active:
+            if self._connection_state != "connected":
+                err_msg = "transport disconnected without remote stop confirmation"
+                self._hold.fail_hold(pending.generation, error=err_msg)
+                self._record_event(
+                    "ERROR",
+                    "control",
+                    f"Session hold failed: {err_msg}",
+                )
+                return
             stop_groups = self._active_groups()
             try:
                 self.sink.stop("controlled_stop", groups=stop_groups or None)
             except Exception as exc:
+                err_msg = (
+                    f"remote stop confirmation failed ({type(exc).__name__}: {exc})"
+                )
+                self._hold.fail_hold(pending.generation, error=err_msg)
                 self._handle_sink_error(exc, tick_s=tick_s, context="hold_stop")
+                self._record_event(
+                    "ERROR",
+                    "control",
+                    f"Session hold failed: {err_msg}",
+                )
+                return
 
-        if self.recording_active:
-            marker_payload: dict[str, Any] = {"reason": reason or ""}
-            if request_id is not None:
-                marker_payload["request_id"] = request_id
-            self._emit_recording_marker("session_held", marker_payload)
-
-        self._record_event(
-            "WARN",
-            "control",
-            f"Session held ({reason or 'external_request'})",
-        )
-
-        with self._hold_lock:
-            if self._hold_requested:
-                now_rfc = utc_now_rfc3339()
-                self._held = True
-                self._hold_applied = True
-                self._motion_stopped = True
-                self._hold_updated_at = now_rfc
-                self._hold_confirmed_at = now_rfc
-                self._hold_confirmed_event.set()
+        if self._hold.confirm_hold(pending.generation):
+            self._emit_hold_confirmed_effects(pending.reason, pending.request_id)
 
     def _sink_list_tools(self) -> tuple[str, ...]:
         list_fn = getattr(self.sink, "list_tools", None)
@@ -1583,7 +1470,6 @@ class TeleopSession:
             self._next_retry_mono = None
         if self.phase != "stopped":
             self.phase = "connecting"
-            self._set_motion_stopped(True)
         trace_id = self._ensure_trace_id()
         thread = threading.Thread(
             target=self._connect_worker,
@@ -1739,7 +1625,7 @@ class TeleopSession:
                 self._available_tools = result.tools
                 self._free_drive_active = False
             self.phase = "running"
-            if was_reconnect or self.config.start_clutched or self._hold_requested:
+            if was_reconnect or self.config.start_clutched or self._hold.is_inhibited:
                 self._clutch_all_locally()
             verb = "Reconnected" if was_reconnect else "Connected"
             self._record_event(
@@ -1793,7 +1679,6 @@ class TeleopSession:
             self._next_retry_at = tick_s + retry_s
             self._next_retry_mono = time.monotonic() + retry_s
         self.phase = "connecting"
-        self._set_motion_stopped(True)
         self._record_event(
             "WARN",
             "connection",
@@ -1994,6 +1879,11 @@ class TeleopSession:
     ) -> None:
         if self._connection_state == "reconnecting" and self.phase == "connecting":
             return
+        was_active = (
+            (not self._hold.motion_stopped)
+            or self.clutch_engaged
+            or any(self._hand_active.values())
+        )
         self._stop_acquisition_watcher(join_timeout_s=0.0)
         self._clutch_all_locally()
         with self._sidecar_lock:
@@ -2052,7 +1942,7 @@ class TeleopSession:
             self._pending_action = None
             self._hand_active = {side: False for side in self.profile.hands}
         self.phase = "connecting"
-        self._set_motion_stopped(True)
+        self._hold.on_transport_drop(error=err_text, was_active=was_active)
         self._record_event(
             "ERROR",
             "connection",
@@ -2285,7 +2175,6 @@ class TeleopSession:
                 self._free_drive_active = False
                 self._pending_action = None
             self.phase = "connecting"
-            self._set_motion_stopped(True)
             self._record_event(
                 "INFO",
                 "session",
@@ -2451,10 +2340,18 @@ class TeleopSession:
             try:
                 self.sink.stop("controlled_stop", groups=stop_groups or None)
             except Exception as exc:
+                self._hold.mark_motion_unknown()
                 if self._handle_sink_error(
                     exc, tick_s=now_s, context="stop", sides=sides
                 ):
                     return
+            else:
+                if (
+                    self._hold.motion_state == "active"
+                    and not self.clutch_engaged
+                    and (include_hands or not any(self._hand_active.values()))
+                ):
+                    self._hold.mark_motion_stopped()
         if include_hands:
             self._reset_hand_retargeters(None if event.side is None else (event.side,))
 
@@ -2494,7 +2391,10 @@ class TeleopSession:
                         "controlled_stop", groups=self._active_groups() or None
                     )
                 except Exception as exc:
+                    self._hold.mark_motion_unknown()
                     logger.warning("Ignoring stop RPC error during shutdown: %s", exc)
+                else:
+                    self._hold.mark_motion_stopped()
             self.phase = "stopped"
             self._record_event("INFO", source, "Trigger stop: stopping session")
             logger.info(
@@ -2612,7 +2512,7 @@ class TeleopSession:
             )
             return True
 
-        if (self._hold_requested or self._held) and kind in (
+        if self._hold.is_inhibited and kind in (
             "clutch_hold",
             "clutch_toggle",
             "left_clutch_toggle",
@@ -2715,10 +2615,21 @@ class TeleopSession:
                     try:
                         self.sink.stop("controlled_stop", groups=hand_groups)
                     except Exception as exc:
+                        self._hold.mark_motion_unknown()
                         if self._handle_sink_error(
                             exc, tick_s=now_s, context="stop", clutch_arms=False
                         ):
                             return True
+                    else:
+                        with self._telemetry_lock:
+                            self._hand_active = {
+                                side: False for side in self.profile.hands
+                            }
+                        if (
+                            self._hold.motion_state == "active"
+                            and not self.clutch_engaged
+                        ):
+                            self._hold.mark_motion_stopped()
                 self._reset_hand_retargeters()
                 self._emit_recording_marker(
                     "clutch_paused",
@@ -2936,7 +2847,6 @@ class TeleopSession:
                         return None
 
             if self._connection_state != "connected":
-                self._set_motion_stopped(True)
                 if self._arm_input is not None:
                     self._arm_input.poll(tick_s)
                 if self._hand_input is not None:
@@ -2949,8 +2859,9 @@ class TeleopSession:
                     self._launch_connect_worker()
                 return TeleopCommand()
 
-            if self._hold_requested:
-                self._apply_hold_in_step(tick_s)
+            if self._hold.is_inhibited:
+                if self._hold.needs_apply:
+                    self._apply_hold_in_step(tick_s)
                 if self._arm_input is not None:
                     self._arm_input.poll(tick_s)
                 if self._hand_input is not None:
@@ -2960,6 +2871,7 @@ class TeleopSession:
             arm_targets: dict[str, Pose] = {}
             arm_joint_targets: dict[str, tuple[float, ...]] = {}
             hand_targets: dict[str, tuple[float, ...]] = {}
+            stop_confirmed_this_tick = False
             teach_locked = self._free_drive_active or self._pending_action == "TEACH ON"
 
             if self._arm_input is not None:
@@ -3004,6 +2916,7 @@ class TeleopSession:
                     try:
                         self.sink.stop("controlled_stop", groups=groups_to_stop)
                     except Exception as exc:
+                        self._hold.mark_motion_unknown()
                         if self._handle_sink_error(
                             exc,
                             tick_s=tick_s,
@@ -3011,6 +2924,8 @@ class TeleopSession:
                             sides=disengaged_sides,
                         ):
                             return TeleopCommand()
+                    else:
+                        stop_confirmed_this_tick = True
                 if disengaged_sides and not self._hands_independent:
                     self._reset_hand_retargeters(disengaged_sides)
                 for side in disengaged_sides:
@@ -3119,10 +3034,13 @@ class TeleopSession:
                     try:
                         self.sink.stop("controlled_stop", groups=paused_groups)
                     except Exception as exc:
+                        self._hold.mark_motion_unknown()
                         if self._handle_sink_error(
                             exc, tick_s=tick_s, context="stop", sides=paused_sides
                         ):
                             return TeleopCommand()
+                    else:
+                        stop_confirmed_this_tick = True
                 if paused_sides and not self._hands_independent:
                     self._reset_hand_retargeters(paused_sides)
                 for side in engaged_paused_sides:
@@ -3187,6 +3105,7 @@ class TeleopSession:
                 try:
                     self.sink.send_servo(cmd)
                 except Exception as exc:
+                    self._hold.mark_motion_unknown()
                     affected_sides = [
                         side
                         for side, arm_prof in self.profile.arms.items()
@@ -3202,7 +3121,7 @@ class TeleopSession:
                         return TeleopCommand()
                     return None
                 self.stats.commands_sent += 1
-                self._set_motion_stopped(False)
+                self._hold.mark_motion_active()
                 with self._sidecar_lock:
                     if self.sidecar is not None and not self.sidecar.closed:
                         self.sidecar.record_command(tick_s, cmd)
@@ -3210,7 +3129,11 @@ class TeleopSession:
             still_active = any(
                 m.state in ("aligning", "engaged") for m in self._arm_mappers.values()
             ) or any(self._hand_active.values())
-            self._set_motion_stopped(not still_active)
+            if still_active:
+                if self._hold.motion_state == "confirmed_stopped":
+                    self._hold.mark_motion_active()
+            elif stop_confirmed_this_tick and self._hold.motion_state == "active":
+                self._hold.mark_motion_stopped()
             return None
         finally:
             step_ms = (time.perf_counter() - step_t0) * 1000.0
@@ -4290,15 +4213,7 @@ class TeleopSession:
             pass
         finally:
             self.phase = "stopped"
-            with self._hold_lock:
-                self._motion_stopped = True
-                now_rfc = utc_now_rfc3339()
-                self._hold_updated_at = now_rfc
-                if self._hold_requested:
-                    self._held = True
-                    self._hold_applied = True
-                    self._hold_confirmed_at = now_rfc
-                self._hold_confirmed_event.set()
+            self._hold.on_session_closed()
             if self._control_bridge is not None:
                 try:
                     self._control_bridge.close()
