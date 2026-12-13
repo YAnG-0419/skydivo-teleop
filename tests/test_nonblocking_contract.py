@@ -500,3 +500,33 @@ class TrickyInput:
         )
         teleop011_diags = [d for d in result.diagnostics if d.code == "TELEOP011"]
         assert len(teleop011_diags) == 4
+
+    def test_catches_blocking_calls_in_extracted_execute_control_tick_r16(
+        self, tmp_path: Path
+    ) -> None:
+        bad_tick = """
+from __future__ import annotations
+import time
+
+
+def execute_control_tick(session: object, now_s: float | None = None) -> None:
+    time.sleep(0.05)
+    session._worker.join(timeout=1.0)
+    session._sock.recv(512)
+""".lstrip()
+
+        result = _run_teleop011_on_tmp_repo(
+            tmp_path,
+            {"src/stator_teleop/session/tick.py": bad_tick},
+        )
+        teleop011_diags = [d for d in result.diagnostics if d.code == "TELEOP011"]
+        assert len(teleop011_diags) == 3
+        messages = [d.message for d in teleop011_diags]
+        assert any(
+            "time.sleep" in m and "execute_control_tick()" in m for m in messages
+        )
+        assert any(".join()" in m and "execute_control_tick()" in m for m in messages)
+        assert any(
+            "session._sock.recv" in m and "execute_control_tick()" in m
+            for m in messages
+        )

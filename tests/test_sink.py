@@ -20,6 +20,7 @@ from stator.core.control import (
     JointVector,
     LeaseInfo,
     ServoCommand,
+    StopResult,
     ToolCallResult,
     ToolSpec,
 )
@@ -420,6 +421,11 @@ class FakeRobotClient:
         self.acquire_calls: list[dict[str, Any]] = []
         self.release_calls: list[str] = []
         self.observe_calls: list[dict[str, Any]] = []
+        self.stop_result: StopResult | None = StopResult(
+            operation_id="op_stop",
+            stop_confirmed="true",
+            status="succeeded",
+        )
         self.stop_calls: list[dict[str, Any]] = []
         self.servo_sessions: list[FakeServoSession] = []
         self.events: list[str] = []
@@ -536,9 +542,10 @@ class FakeRobotClient:
         level: str = "controlled_stop",
         *,
         groups: Sequence[str] | None = None,
-    ) -> None:
+    ) -> StopResult | None:
         self.stop_calls.append({"level": level, "groups": groups})
         self.events.append(f"client.stop({level})")
+        return self.stop_result
 
     def close(self) -> None:
         self.closed = True
@@ -796,6 +803,91 @@ def test_acquire_release_lease_inspect_and_stop() -> None:
     ]
     assert fake.servo_sessions[0].closed is True
     assert fake.lease is None
+
+
+@pytest.mark.parametrize(
+    ("stop_result", "groups", "match"),
+    [
+        (None, None, "no stop confirmation"),
+        (
+            StopResult(
+                operation_id="op_1",
+                stop_confirmed="unknown",
+                status="succeeded",
+            ),
+            None,
+            "stop_confirmed='unknown'",
+        ),
+        (
+            StopResult(
+                operation_id="op_2",
+                stop_confirmed="unknown",
+                status="accepted",
+            ),
+            None,
+            "stop_confirmed='unknown'",
+        ),
+        (
+            StopResult(
+                operation_id="op_3",
+                stop_confirmed="false",
+                status="succeeded",
+            ),
+            None,
+            "stop_confirmed='false'",
+        ),
+        (
+            StopResult(
+                operation_id="op_4",
+                stop_confirmed="false",
+                status="accepted",
+            ),
+            None,
+            "stop_confirmed='false'",
+        ),
+        (
+            StopResult(
+                operation_id="op_5",
+                stop_confirmed="true",
+                status="succeeded",
+                per_group_confirmed={"left_arm": "true", "right_arm": "unknown"},
+            ),
+            ("left_arm", "right_arm"),
+            "unconfirmed per-group",
+        ),
+        (
+            StopResult(
+                operation_id="op_6",
+                stop_confirmed="true",
+                status="succeeded",
+                per_group_confirmed={"left_arm": "true", "right_arm": "false"},
+            ),
+            ("left_arm", "right_arm"),
+            "unconfirmed per-group",
+        ),
+        (
+            StopResult(
+                operation_id="op_7",
+                stop_confirmed="true",
+                status="succeeded",
+                per_group_confirmed={"left_arm": "true"},
+            ),
+            ("left_arm", "right_arm"),
+            "omitted requested groups",
+        ),
+    ],
+)
+def test_sink_stop_rejects_unconfirmed_or_contradictory_stop_result(
+    stop_result: StopResult | None,
+    groups: Sequence[str] | None,
+    match: str,
+) -> None:
+    fake = FakeRobotClient(spec=_make_spec())
+    fake.stop_result = stop_result
+    sink = StatorControlSink(target="localhost:50051", client_factory=fake)
+    sink.connect()
+    with pytest.raises(RuntimeError, match=match):
+        sink.stop("controlled_stop", groups=groups)
 
 
 def test_observe_handles_valid_and_missing_tcp_pose_faults_and_monotonic_ns() -> None:

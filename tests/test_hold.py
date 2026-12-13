@@ -15,6 +15,7 @@ from stator_teleop.core import (
     TIANJI_SHARPA_PROFILE,
     ArmInputSample,
     ArmSide,
+    HandInputSample,
     Pose,
     RecordingConfig,
     RobotStateSnapshot,
@@ -628,5 +629,377 @@ def test_hold_controller_state_transitions_unit() -> None:
     assert ctrl.motion_state == "unknown"
     assert ctrl.motion_stopped is False
 
-    # Stale generation confirmation cannot transition a newer generation
+    # Stale generation confirmation or failure must leave full snapshot untouched (R22)
+    status_before = ctrl.control_status((False, None, None))
     assert ctrl.confirm_hold(999) is False
+    assert ctrl.motion_state == "unknown"
+    assert ctrl.motion_stopped is False
+    assert ctrl.state == "running"
+    assert ctrl.control_status((False, None, None)) == status_before
+
+    assert ctrl.fail_hold(999, error="stale") is False
+    assert ctrl.motion_state == "unknown"
+    assert ctrl.motion_stopped is False
+    assert ctrl.state == "running"
+    assert ctrl.control_status((False, None, None)) == status_before
+
+
+def test_arm_only_stop_never_clears_coupled_hand_motion_certainty_r04(
+    tmp_path: Path,
+) -> None:
+    """R04: Releasing grip or pausing arm stops only arm_group; hand_group stays unstopped until confirmed."""
+
+    class _ConstantHandInput:
+        name = "test_hand"
+
+        def start(self) -> None:
+            pass
+
+        def poll(self, now_s: float) -> dict[ArmSide, HandInputSample]:
+            return {
+                "left": HandInputSample(
+                    side="left",
+                    joint_names=TIANJI_SHARPA_PROFILE.hands["left"].canonical_joints,
+                    positions=(0.2,) * 22,
+                    stamp_s=now_s,
+                )
+            }
+
+        def close(self) -> None:
+            pass
+
+    sock_path = tmp_path / "r04-coupled-hand.sock"
+    sink = _FaultyHoldSink()
+    arm_input = _GrippedArmInput(gripped=True)
+    hand_input = _ConstantHandInput()
+    session = TeleopSession(
+        TIANJI_SHARPA_PROFILE,
+        SessionConfig(
+            rate_hz=100.0,
+            require_grip=True,
+            start_clutched=False,
+            control_socket=sock_path,
+        ),
+        sink,
+        arm_input=arm_input,
+        hand_input=hand_input,
+    )
+    session.start()
+    try:
+        # Engage arm and send coupled arm + hand command together
+        session.step(1.00)
+        cmd = session.step(1.02)
+        assert cmd is not None
+        assert "left_arm" in cmd.arm_poses
+        assert "left_hand" in cmd.hand_joints
+        assert session.motion_stopped is False
+        assert {"left_arm", "left_hand"}.issubset(session._hold.unstopped_groups)
+
+        # Release grip -> tick stops ONLY left_arm; left_hand remains unstopped!
+        arm_input.gripped = False
+        session.step(1.04)
+        assert len(sink.stop_calls) == 1
+        assert sink.stop_calls[0]["groups"] == ("left_arm",)
+        assert session.motion_stopped is False
+        assert session._hold.unstopped_groups == frozenset({"left_hand"})
+
+        # Subsequent HOLD MUST NOT skip sink.stop()
+        holder: list[tuple[int, dict[str, Any]]] = []
+
+        def _call_hold() -> None:
+            holder.append(
+                _unix_request(
+                    sock_path,
+                    "POST",
+                    "/v1/session/hold",
+                    {"reason": "packml_hold_after_grip_release", "timeout_s": 2.0},
+                )
+            )
+
+        t = threading.Thread(target=_call_hold, daemon=True)
+        t.start()
+        assert _wait_until(lambda: session._hold.needs_apply)
+        session.step(1.06)
+        t.join(timeout=2.0)
+
+        assert len(holder) == 1
+        code, resp = holder[0]
+        assert code == 200
+        assert resp["ok"] is True
+        assert resp["held"] is True
+        assert resp["motion_stopped"] is True
+        assert len(sink.stop_calls) == 2
+        assert "left_hand" in sink.stop_calls[1]["groups"]
+        assert session._hold.unstopped_groups == frozenset()
+    finally:
+        session.close()
+
+
+def test_paused_arm_stop_never_clears_coupled_hand_motion_certainty_r04() -> None:
+    """R04: Input-timeout paused arm stops only arm_group, leaving hand_group unstopped."""
+
+    class _DroppingArmInput:
+        name = "dropping_arm"
+
+        def __init__(self) -> None:
+            self.emit = True
+            self._step = 0
+
+        def start(self) -> None:
+            pass
+
+        def poll(self, now_s: float) -> dict[ArmSide, ArmInputSample]:
+            if not self.emit:
+                return {}
+            self._step += 1
+            return {
+                "left": ArmInputSample(
+                    side="left",
+                    pose=Pose("torso", 0.3 + 0.002 * self._step, 0.2, 0.4),
+                    gripped=True,
+                    stamp_s=now_s,
+                )
+            }
+
+        def close(self) -> None:
+            pass
+
+    class _ConstantHandInput:
+        name = "test_hand"
+
+        def start(self) -> None:
+            pass
+
+        def poll(self, now_s: float) -> dict[ArmSide, HandInputSample]:
+            return {
+                "left": HandInputSample(
+                    side="left",
+                    joint_names=TIANJI_SHARPA_PROFILE.hands["left"].canonical_joints,
+                    positions=(0.15,) * 22,
+                    stamp_s=now_s,
+                )
+            }
+
+        def close(self) -> None:
+            pass
+
+    sink = _FaultyHoldSink()
+    arm_input = _DroppingArmInput()
+    hand_input = _ConstantHandInput()
+    session = TeleopSession(
+        TIANJI_SHARPA_PROFILE,
+        SessionConfig(require_grip=True, start_clutched=False),
+        sink,
+        arm_input=arm_input,
+        hand_input=hand_input,
+    )
+    session.start()
+    try:
+        session.step(1.00)
+        cmd = session.step(1.02)
+        assert cmd is not None
+        assert "left_arm" in cmd.arm_poses and "left_hand" in cmd.hand_joints
+
+        # Stop providing arm samples past stale timeout -> arm pauses and stops left_arm only
+        arm_input.emit = False
+        session.step(2.00)
+        assert len(sink.stop_calls) == 1
+        assert sink.stop_calls[0]["groups"] == ("left_arm",)
+        assert session.motion_stopped is False
+        assert session._hold.unstopped_groups == frozenset({"left_hand"})
+    finally:
+        session.close()
+
+
+def test_real_grpc_unconfirmed_stop_rejects_hold_with_503_r03(
+    tmp_path: Path,
+) -> None:
+    """R03: Over real Python gRPC, StopOutcome(unknown/false) with succeeded/accepted NEVER confirms HOLD."""
+    from stator.core.embodiment import (
+        PROTOCOL_REVISION,
+        EmbodimentSpec,
+        JointSpec,
+        MotionGroupSpec,
+        RobotModel,
+        SoftwareProvenance,
+        StationIdentity,
+    )
+    from stator.core.geometry import Pose3D
+    from stator.server import StatorServer
+    from stator.server.runtime.backend import (
+        BackendGroupState,
+        BackendObservation,
+        ExecutionOutcome,
+        StopOutcome,
+    )
+    from stator_teleop.sink import StatorControlSink
+
+    spec = EmbodimentSpec(
+        station=StationIdentity(
+            robot_type="tianji_sharpa",
+            robot_id="tianji-r03",
+            site="lab",
+            station_id="st-r03",
+        ),
+        provenance=SoftwareProvenance(
+            spec_version="3.0",
+            release_id="rel-3",
+            use_sim_time=False,
+        ),
+        model=RobotModel(
+            groups=(
+                MotionGroupSpec(
+                    name="left_arm",
+                    joints=tuple(JointSpec(name=f"j{i}", unit="rad") for i in range(7)),
+                    capabilities=("servo_pose", "move_ptp"),
+                    allowed_modes=("servo_pose",),
+                    supported_spaces=("joint", "cartesian"),
+                    base_frame="torso",
+                    tip_frame="left_tcp",
+                ),
+            ),
+            sensors=(),
+        ),
+        protocol_revision=PROTOCOL_REVISION,
+    )
+
+    class _ConfigurableStopBackend:
+        def __init__(self) -> None:
+            self.next_outcome = StopOutcome(
+                stop_confirmed="unknown", status="succeeded"
+            )
+            self.stop_count = 0
+
+        def describe(self) -> EmbodimentSpec:
+            return spec
+
+        def observe(self) -> BackendObservation:
+            return BackendObservation(
+                groups={
+                    "left_arm": BackendGroupState(
+                        positions={f"j{i}": 0.0 for i in range(7)},
+                        control_mode="servo_pose",
+                        tcp_pose=Pose3D(
+                            frame_id="torso",
+                            x=0.3,
+                            y=0.0,
+                            z=0.2,
+                            qx=0.0,
+                            qy=0.0,
+                            qz=0.0,
+                            qw=1.0,
+                        ),
+                    )
+                }
+            )
+
+        def get_image(self, sensor: str) -> Any:
+            del sensor
+            return None
+
+        def execute_move(self, *args: Any, **kwargs: Any) -> ExecutionOutcome:
+            del args, kwargs
+            return ExecutionOutcome("succeeded")
+
+        def execute_servo(self, *args: Any, **kwargs: Any) -> ExecutionOutcome:
+            del args, kwargs
+            return ExecutionOutcome("succeeded")
+
+        def execute_trajectory(self, *args: Any, **kwargs: Any) -> ExecutionOutcome:
+            del args, kwargs
+            return ExecutionOutcome("succeeded")
+
+        def set_control_mode(self, *args: Any, **kwargs: Any) -> ExecutionOutcome:
+            del args, kwargs
+            return ExecutionOutcome("succeeded")
+
+        def stop(
+            self, level: str, groups: tuple[str, ...] | None = None
+        ) -> StopOutcome:
+            del level, groups
+            self.stop_count += 1
+            return self.next_outcome
+
+    backend = _ConfigurableStopBackend()
+    server = StatorServer(backend)
+    sock_path = tmp_path / "r03-grpc.sock"
+    with server.serve_in_background("127.0.0.1:0") as host:
+        sink = StatorControlSink(
+            target=host,
+            client_id="r03-op",
+            time_sync_enabled=False,
+        )
+        arm_input = _GrippedArmInput(gripped=True)
+        session = TeleopSession(
+            None,
+            SessionConfig(
+                rate_hz=100.0,
+                require_grip=True,
+                start_clutched=False,
+                control_socket=sock_path,
+            ),
+            sink,
+            arm_input=arm_input,
+        )
+        stop_loop = threading.Event()
+
+        def _run_loop() -> None:
+            while not stop_loop.is_set() and session.phase in ("running", "connecting"):
+                session.step()
+                time.sleep(0.005)
+
+        session.start()
+        loop_thread = threading.Thread(target=_run_loop, daemon=True)
+        loop_thread.start()
+        try:
+            assert _wait_until(lambda: session.stats.commands_sent >= 2)
+            assert session.motion_stopped is False
+
+            for bad_outcome in (
+                StopOutcome(stop_confirmed="unknown", status="succeeded"),
+                StopOutcome(stop_confirmed="unknown", status="accepted"),
+                StopOutcome(stop_confirmed="false", status="succeeded"),
+                StopOutcome(stop_confirmed="false", status="accepted"),
+                StopOutcome(
+                    stop_confirmed="true",
+                    status="succeeded",
+                    per_group_confirmed={"left_arm": "unknown"},
+                ),
+            ):
+                backend.next_outcome = bad_outcome
+                code, resp = _unix_request(
+                    sock_path,
+                    "POST",
+                    "/v1/session/hold",
+                    {"reason": "r03_check", "timeout_s": 3.0},
+                )
+                assert code == 503, (
+                    f"Expected 503 for {bad_outcome}, got {code}: {resp}"
+                )
+                assert resp["ok"] is False
+                assert resp["held"] is False
+                assert resp["motion_stopped"] is False
+                assert session.motion_stopped is False
+
+            # Now confirm stop -> HTTP 200 with held=True and motion_stopped=True
+            backend.next_outcome = StopOutcome(
+                stop_confirmed="true",
+                status="succeeded",
+                per_group_confirmed={"left_arm": "true"},
+            )
+            code, ok_resp = _unix_request(
+                sock_path,
+                "POST",
+                "/v1/session/hold",
+                {"reason": "r03_confirmed", "timeout_s": 3.0},
+            )
+            assert code == 200
+            assert ok_resp["ok"] is True
+            assert ok_resp["held"] is True
+            assert ok_resp["motion_stopped"] is True
+            assert session.held is True
+            assert session.motion_stopped is True
+        finally:
+            stop_loop.set()
+            loop_thread.join(timeout=2.0)
+            session.close()

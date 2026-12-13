@@ -16,6 +16,7 @@ from stator_teleop.core import (
     TeleopCommand,
 )
 
+from ..base import verify_stop_confirmed
 from .transport import StatorTransport, format_fault
 
 
@@ -31,6 +32,7 @@ class StatorServo:
         self._transport = transport
         self._servo_reply_timeout_s = servo_reply_timeout_s
         self._servo: Any | None = None
+        self._servo_lock = threading.Lock()
         self._stats_lock = threading.Lock()
         self._send_flag_lock = threading.Lock()
         self._send_in_flight: bool = False
@@ -57,11 +59,20 @@ class StatorServo:
             except Exception:
                 pass
 
-    def close_servo(
-        self, *, suppress_errors: bool = False, cancel: bool = False
+    def detach_servo(self) -> Any | None:
+        """Atomically detach and return the current servo session without blocking."""
+        with self._servo_lock:
+            servo = self._servo
+            self._servo = None
+            return servo
+
+    @staticmethod
+    def close_detached_servo(
+        servo: Any | None,
+        *,
+        suppress_errors: bool = False,
+        cancel: bool = False,
     ) -> None:
-        servo = self._servo
-        self._servo = None
         if servo is None:
             return
         try:
@@ -81,6 +92,12 @@ class StatorServo:
         except Exception:
             if not suppress_errors:
                 raise
+
+    def close_servo(
+        self, *, suppress_errors: bool = False, cancel: bool = False
+    ) -> None:
+        servo = self.detach_servo()
+        self.close_detached_servo(servo, suppress_errors=suppress_errors, cancel=cancel)
 
     def observe(
         self, arm_groups: Sequence[str], hand_groups: Sequence[str]
@@ -213,7 +230,8 @@ class StatorServo:
         )
         if hasattr(session, "__enter__"):
             session = session.__enter__()
-        self._servo = session
+        with self._servo_lock:
+            self._servo = session
 
     def send_servo(self, command: TeleopCommand) -> None:
         if command.is_empty():
@@ -312,7 +330,14 @@ class StatorServo:
         self, level: str = "controlled_stop", groups: Sequence[str] | None = None
     ) -> None:
         client = self._transport.require_client()
-        client.stop(
+        requested_groups = list(groups) if groups is not None else None
+        result = client.stop(
             level,
-            groups=list(groups) if groups is not None else None,
+            groups=requested_groups,
+        )
+        verify_stop_confirmed(
+            result,
+            level=level,
+            requested_groups=requested_groups,
+            allow_none=False,
         )

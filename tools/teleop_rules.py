@@ -19,7 +19,9 @@ DEFAULT_FIX_HINT: Final[str] = (
     "poller.snapshot() inside poll()."
 )
 
-_CONTROL_LOOP_FUNCS: Final[frozenset[str]] = frozenset({"poll", "step"})
+_CONTROL_LOOP_FUNCS: Final[frozenset[str]] = frozenset(
+    {"poll", "step", "execute_control_tick"}
+)
 
 _SUBPROCESS_BLOCKING_CALLS: Final[frozenset[str]] = frozenset(
     {
@@ -276,7 +278,7 @@ def inspect_source_for_blocking_calls(
     code: str = "TELEOP011",
     fix_hint: str = DEFAULT_FIX_HINT,
 ) -> list[Diagnostic]:
-    """Inspect Python source text for blocking calls inside poll() and step()."""
+    """Inspect Python source text for blocking calls inside poll(), step(), and execute_control_tick()."""
     try:
         tree = ast.parse(source, filename=rel_path)
     except SyntaxError:

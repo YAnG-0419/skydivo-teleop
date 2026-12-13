@@ -78,10 +78,22 @@ class StatorControlSink:
             self.disconnect()
         self._transport.connect()
 
+    def detach_connection(self) -> Callable[[], None]:
+        """Atomically detach current servo and client into an instance-bound teardown closure."""
+        servo = self._servo_ctl.detach_servo()
+        client = self._transport.detach_client()
+
+        def _teardown() -> None:
+            self._servo_ctl.close_detached_servo(
+                servo, suppress_errors=True, cancel=True
+            )
+            self._transport.close_detached_client(client)
+
+        return _teardown
+
     def disconnect(self) -> None:
         """Tear down servo, time sync, and client safely so connect() can be retried cleanly."""
-        self._servo_ctl.close_servo(suppress_errors=True, cancel=True)
-        self._transport.disconnect_client()
+        self.detach_connection()()
 
     def describe_spec(self) -> Any:
         return self._transport.describe_spec()

@@ -16,6 +16,59 @@ from stator_teleop.core import (
 )
 
 
+def verify_stop_confirmed(
+    result: Any,
+    *,
+    level: str = "controlled_stop",
+    requested_groups: Sequence[str] | None = None,
+    allow_none: bool = False,
+) -> None:
+    """Verify that a Stop RPC result explicitly confirmed motion stopped.
+
+    Requires aggregate ``stop_confirmed == "true"``, an ok status
+    (``"succeeded"`` or ``"accepted"``), and no contradictory or missing
+    ``per_group_confirmed`` entries when per-group confirmations are returned.
+    """
+    if result is None:
+        if allow_none:
+            return
+        raise RuntimeError(f"Stop ({level}) returned no stop confirmation result")
+    if not hasattr(result, "stop_confirmed"):
+        if allow_none:
+            return
+        raise RuntimeError(
+            f"Stop ({level}) returned result without stop_confirmed attribute: {type(result).__name__}"
+        )
+    status = getattr(result, "status", None)
+    if status not in ("succeeded", "accepted"):
+        detail = getattr(result, "error", "") or ""
+        raise RuntimeError(
+            f"Stop ({level}) did not succeed (status={status!r}, error={detail!r})"
+        )
+    stop_confirmed = getattr(result, "stop_confirmed", None)
+    if stop_confirmed != "true":
+        detail = getattr(result, "error", "") or ""
+        raise RuntimeError(
+            f"Stop ({level}) was not confirmed stopped "
+            f"(stop_confirmed={stop_confirmed!r}, status={status!r}, error={detail!r})"
+        )
+    per_group = getattr(result, "per_group_confirmed", None)
+    if isinstance(per_group, Mapping) and per_group:
+        unconfirmed = {
+            str(group): val for group, val in per_group.items() if val != "true"
+        }
+        if unconfirmed:
+            raise RuntimeError(
+                f"Stop ({level}) had unconfirmed per-group results: {unconfirmed}"
+            )
+        if requested_groups:
+            missing = [g for g in requested_groups if g not in per_group]
+            if missing:
+                raise RuntimeError(
+                    f"Stop ({level}) per_group_confirmed omitted requested groups: {missing}"
+                )
+
+
 class ControlSink(Protocol):
     """Robot control & Bronze recording transport boundary (implemented over stator-client)."""
 

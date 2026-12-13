@@ -198,6 +198,7 @@ class StatorTransport:
         self._time_sync_enabled = bool(time_sync_enabled)
         self._time_sync_interval_s = float(time_sync_interval_s)
         self._time_sync_initial_samples = int(time_sync_initial_samples)
+        self._client_lock = threading.Lock()
         self.client: Any | None = None
         self.spec: Any | None = None
         self.lease_epochs: dict[str, int] = {}
@@ -287,22 +288,33 @@ class StatorTransport:
             except Exception:
                 pass
             raise
-        self.client = client
-        self.spec = spec
+        with self._client_lock:
+            self.client = client
+            self.spec = spec
         self._start_time_sync(client)
 
-    def disconnect_client(self) -> None:
-        client = self.client
-        self.client = None
-        self.spec = None
-        self.lease_epochs.clear()
-        self.auto_recording_lease = False
+    def detach_client(self) -> Any | None:
+        """Atomically detach the current client without touching any future replacement."""
+        with self._client_lock:
+            client = self.client
+            self.client = None
+            self.spec = None
+            self.lease_epochs.clear()
+            self.auto_recording_lease = False
+            return client
+
+    @classmethod
+    def close_detached_client(cls, client: Any | None) -> None:
         if client is not None:
-            self._stop_time_sync(client)
+            cls._stop_time_sync(client)
             try:
                 client.close()
             except Exception:
                 pass
+
+    def disconnect_client(self) -> None:
+        client = self.detach_client()
+        self.close_detached_client(client)
 
     def describe_spec(self) -> Any:
         client = self.require_client()

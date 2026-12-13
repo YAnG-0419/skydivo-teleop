@@ -61,6 +61,7 @@ from stator_teleop.sink import (
     LiveSidecarStream,
     is_transport_error,
 )
+from stator_teleop.sink.base import verify_stop_confirmed
 
 logger = logging.getLogger(__name__)
 
@@ -423,9 +424,17 @@ class TeleopSession:
                     "ERROR", "control", f"Session hold failed: {err_msg}"
                 )
                 return
-            stop_groups = self._active_groups()
+            stop_groups = tuple(
+                dict.fromkeys((*self._active_groups(), *self._hold.unstopped_groups))
+            )
             try:
-                self.sink.stop("controlled_stop", groups=stop_groups or None)
+                stop_res = self.sink.stop("controlled_stop", groups=stop_groups or None)
+                verify_stop_confirmed(
+                    stop_res,
+                    level="controlled_stop",
+                    requested_groups=stop_groups or None,
+                    allow_none=True,
+                )
             except Exception as exc:
                 err_msg = (
                     f"remote stop confirmation failed ({type(exc).__name__}: {exc})"
@@ -908,6 +917,9 @@ class TeleopSession:
             return
 
         connect_result: ConnectResult | None = None
+        was_profile_auto = self._profile_auto
+        prev_profile = self.profile
+        prev_config = self.config
         try:
             connect_result = self._connection.connect_blocking(
                 trace_id=trace_id,
@@ -930,7 +942,34 @@ class TeleopSession:
             epoch = connect_result.lease_epoch
             self.stats.lease_epoch = epoch
             tools = connect_result.tools
+
+            self._has_connected_once = True
+            with self._telemetry_lock:
+                self._connection_state = "connected"
+                self._connection_error = None
+                self._next_retry_at = None
+                self._next_retry_mono = None
+                self._available_tools = tools
+                self._free_drive_active = False
+                self._pending_action = None
+            self.phase = "running"
+
+            if self.config.recording.enabled:
+                self.start_episode(run_id=self.config.recording.run_id)
+            elif self.config.recording.attach_run_id:
+                self.attach_sidecar(self.config.recording.attach_run_id)
+            self._recording.start_acquisition_watcher()
         except Exception:
+            self._recording.stop_acquisition_watcher(join_timeout_s=0.5)
+            if self.recording_active:
+                try:
+                    self.stop_episode(
+                        outcome="aborted", outcome_reason="startup_failed"
+                    )
+                except Exception:
+                    pass
+            elif self.attached_run_id is not None:
+                self._recording.on_transport_drop()
             if connect_result is not None:
                 if (
                     connect_result.created_arm_input is not None
@@ -946,18 +985,26 @@ class TeleopSession:
                 self._control_bridge.close()
                 self._control_bridge = None
             self._close_local_adapters()
+            if (
+                connect_result is not None
+                and connect_result.created_arm_input is not None
+                and self._arm_input is connect_result.created_arm_input
+            ):
+                self._arm_input = None
+            if was_profile_auto:
+                with self._telemetry_lock:
+                    self.profile = prev_profile
+                    self.config = prev_config
+                    self._profile_auto = True
+            self._has_connected_once = False
+            with self._telemetry_lock:
+                self._connection_state = "disconnected"
+                self._available_tools = ()
+                self._free_drive_active = False
+                self._pending_action = None
+            self.phase = "idle"
             raise
 
-        self._has_connected_once = True
-        with self._telemetry_lock:
-            self._connection_state = "connected"
-            self._connection_error = None
-            self._next_retry_at = None
-            self._next_retry_mono = None
-            self._available_tools = tools
-            self._free_drive_active = False
-            self._pending_action = None
-        self.phase = "running"
         self._record_event(
             "INFO",
             "session",
@@ -972,12 +1019,6 @@ class TeleopSession:
             self._hands_clutched,
             [t.name for t in self._triggers],
         )
-
-        if self.config.recording.enabled:
-            self.start_episode(run_id=self.config.recording.run_id)
-        elif self.config.recording.attach_run_id:
-            self.attach_sidecar(self.config.recording.attach_run_id)
-        self._recording.start_acquisition_watcher()
 
     def step(self, now_s: float | None = None) -> TeleopCommand | None:
         return execute_control_tick(self, now_s=now_s)

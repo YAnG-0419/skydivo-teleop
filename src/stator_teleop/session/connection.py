@@ -49,6 +49,7 @@ class ConnectionSupervisor:
         self._worker_lock = threading.Lock()
         self._sink_lifecycle_lock = threading.Lock()
         self._generation: int = 0
+        self._connected_generation: int | None = None
         self._in_flight: bool = False
         self._closed: bool = False
         self._connect_thread: threading.Thread | None = None
@@ -144,12 +145,15 @@ class ConnectionSupervisor:
         has_arm_input: bool,
         has_hand_input: bool,
         arm_input_factory: Callable[[EmbodimentProfile], ArmInputAdapter | None] | None,
+        publish_pending: bool = False,
     ) -> ConnectResult | None:
         """Execute the 5-step connect sequence with guaranteed rollback on error/stale generation."""
         with _trace_scope_cm(trace_id):
             with self._sink_lifecycle_lock:
                 with self._worker_lock:
                     if self._closed or generation != self._generation:
+                        if publish_pending:
+                            self._in_flight = False
                         return None
 
                 created_arm_input: ArmInputAdapter | None = None
@@ -191,16 +195,7 @@ class ConnectionSupervisor:
                     if active_groups:
                         self._sink.start_servo(active_groups, ttl_s=config.servo_ttl_s)
 
-                    with self._worker_lock:
-                        stale = self._closed or generation != self._generation
-                    if stale:
-                        self._rollback(
-                            created_arm_input=created_arm_input,
-                            release_lease=lease_acquired,
-                        )
-                        return None
-
-                    return ConnectResult(
+                    outcome = ConnectResult(
                         ok=True,
                         generation=generation,
                         lease_epoch=epoch,
@@ -210,17 +205,45 @@ class ConnectionSupervisor:
                         resolved_profile=resolved_profile,
                         created_arm_input=created_arm_input,
                     )
+                    with self._worker_lock:
+                        stale = self._closed or generation != self._generation
+                        if not stale:
+                            self._connected_generation = generation
+                            if publish_pending:
+                                self._pending_result = outcome
+                                self._in_flight = False
+                    if stale:
+                        self._rollback(
+                            created_arm_input=created_arm_input,
+                            release_lease=lease_acquired,
+                        )
+                        with self._worker_lock:
+                            if self._connected_generation == generation:
+                                self._connected_generation = None
+                            if publish_pending:
+                                self._in_flight = False
+                        return None
+
+                    return outcome
                 except Exception as exc:
                     self._rollback(
                         created_arm_input=created_arm_input,
                         release_lease=lease_acquired,
                     )
-                    return ConnectResult(
+                    failed = ConnectResult(
                         ok=False,
                         generation=generation,
                         error=f"{type(exc).__name__}: {exc}",
                         exception=exc,
                     )
+                    with self._worker_lock:
+                        if self._connected_generation == generation:
+                            self._connected_generation = None
+                        if publish_pending:
+                            if generation == self._generation and not self._closed:
+                                self._pending_result = failed
+                            self._in_flight = False
+                    return failed
 
     def connect_blocking(
         self,
@@ -275,34 +298,22 @@ class ConnectionSupervisor:
             generation = self._generation
 
         def _worker() -> None:
-            result = self.connect_once(
-                generation=generation,
-                trace_id=trace_id,
-                config=config,
-                profile=profile,
-                profile_auto=profile_auto,
-                has_arm_input=has_arm_input,
-                has_hand_input=has_hand_input,
-                arm_input_factory=arm_input_factory,
-            )
-            stale_rollback = False
-            with self._worker_lock:
-                self._in_flight = False
-                if result is None:
-                    return
-                if generation == self._generation and not self._closed:
-                    self._pending_result = result
-                else:
-                    stale_rollback = True
-            if stale_rollback:
-                if result.ok:
-                    with self._sink_lifecycle_lock:
-                        self._rollback(
-                            created_arm_input=result.created_arm_input,
-                            release_lease=True,
-                        )
-                else:
-                    self._close_arm_input(result.created_arm_input)
+            try:
+                self.connect_once(
+                    generation=generation,
+                    trace_id=trace_id,
+                    config=config,
+                    profile=profile,
+                    profile_auto=profile_auto,
+                    has_arm_input=has_arm_input,
+                    has_hand_input=has_hand_input,
+                    arm_input_factory=arm_input_factory,
+                    publish_pending=True,
+                )
+            finally:
+                with self._worker_lock:
+                    if self._in_flight and generation == self._generation:
+                        self._in_flight = False
 
         thread = threading.Thread(
             target=_worker,
@@ -328,17 +339,63 @@ class ConnectionSupervisor:
         return result
 
     def invalidate_and_disconnect_async(self) -> None:
-        """Advance generation, discard stale results, and disconnect sink off-tick."""
+        """Advance generation, discard stale results, and disconnect only the retired client off-tick."""
         with self._worker_lock:
+            retired_gen = self._generation
             self._generation += 1
+            in_flight = self._in_flight
             pending = self._pending_result
             self._pending_result = None
         if pending is not None:
             self._close_arm_input(pending.created_arm_input)
 
+        # If a connect worker is currently in flight for retired_gen, advancing
+        # _generation causes it to roll back its own newly-created connection
+        # before releasing _sink_lifecycle_lock.
+        if in_flight:
+            return
+
+        detach_fn = getattr(self._sink, "detach_connection", None)
+        if callable(detach_fn):
+            detached_teardown = detach_fn()
+            with self._worker_lock:
+                if (
+                    self._connected_generation is not None
+                    and self._connected_generation <= retired_gen
+                ):
+                    self._connected_generation = None
+
+            def _run_detached() -> None:
+                try:
+                    detached_teardown()
+                except Exception:
+                    pass
+
+            thread = threading.Thread(
+                target=_run_detached,
+                name="teleop-sink-disconnect",
+                daemon=True,
+            )
+            with self._worker_lock:
+                self._disconnect_thread = thread
+            thread.start()
+            return
+
         def _run_disconnect() -> None:
             with self._sink_lifecycle_lock:
+                with self._worker_lock:
+                    if (
+                        self._connected_generation is not None
+                        and self._connected_generation > retired_gen
+                    ):
+                        return
                 self.disconnect_sink()
+                with self._worker_lock:
+                    if (
+                        self._connected_generation is not None
+                        and self._connected_generation <= retired_gen
+                    ):
+                        self._connected_generation = None
 
         thread = threading.Thread(
             target=_run_disconnect,

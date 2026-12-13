@@ -27,6 +27,7 @@ from stator_teleop.mapping import (
     JointArmMapper,
     resolve_hand_retargeter,
 )
+from stator_teleop.sink.base import verify_stop_confirmed
 
 logger = logging.getLogger(__name__)
 
@@ -322,7 +323,6 @@ def execute_control_tick(
         arm_targets: dict[str, Pose] = {}
         arm_joint_targets: dict[str, tuple[float, ...]] = {}
         hand_targets: dict[str, tuple[float, ...]] = {}
-        stop_confirmed_this_tick = False
         teach_locked = (
             session._free_drive_active or session._pending_action == "TEACH ON"
         )
@@ -362,9 +362,17 @@ def execute_control_tick(
 
             if groups_to_stop:
                 try:
-                    session.sink.stop("controlled_stop", groups=groups_to_stop)
+                    stop_res = session.sink.stop(
+                        "controlled_stop", groups=groups_to_stop
+                    )
+                    verify_stop_confirmed(
+                        stop_res,
+                        level="controlled_stop",
+                        requested_groups=groups_to_stop,
+                        allow_none=True,
+                    )
                 except Exception as exc:
-                    session._hold.mark_motion_unknown()
+                    session._hold.mark_motion_unknown(groups_to_stop)
                     if session._handle_sink_error(
                         exc,
                         tick_s=tick_s,
@@ -373,7 +381,7 @@ def execute_control_tick(
                     ):
                         return TeleopCommand()
                 else:
-                    stop_confirmed_this_tick = True
+                    session._hold.mark_motion_stopped(groups_to_stop)
             if disengaged_sides and not session._hands_independent:
                 session._reset_hand_retargeters(disengaged_sides)
             for side in disengaged_sides:
@@ -471,15 +479,23 @@ def execute_control_tick(
 
             if paused_groups:
                 try:
-                    session.sink.stop("controlled_stop", groups=paused_groups)
+                    stop_res = session.sink.stop(
+                        "controlled_stop", groups=paused_groups
+                    )
+                    verify_stop_confirmed(
+                        stop_res,
+                        level="controlled_stop",
+                        requested_groups=paused_groups,
+                        allow_none=True,
+                    )
                 except Exception as exc:
-                    session._hold.mark_motion_unknown()
+                    session._hold.mark_motion_unknown(paused_groups)
                     if session._handle_sink_error(
                         exc, tick_s=tick_s, context="stop", sides=paused_sides
                     ):
                         return TeleopCommand()
                 else:
-                    stop_confirmed_this_tick = True
+                    session._hold.mark_motion_stopped(paused_groups)
             if paused_sides and not session._hands_independent:
                 session._reset_hand_retargeters(paused_sides)
             for side in engaged_paused_sides:
@@ -539,10 +555,15 @@ def execute_control_tick(
             max_joint_step_rad=session.config.max_joint_step_rad,
         )
         if not cmd.is_empty():
+            commanded_groups = (
+                *cmd.arm_poses.keys(),
+                *cmd.arm_joints.keys(),
+                *cmd.hand_joints.keys(),
+            )
             try:
                 session.sink.send_servo(cmd)
             except Exception as exc:
-                session._hold.mark_motion_unknown()
+                session._hold.mark_motion_unknown(commanded_groups)
                 affected_sides = [
                     side
                     for side, arm_prof in session.profile.arms.items()
@@ -558,18 +579,10 @@ def execute_control_tick(
                     return TeleopCommand()
                 return None
             session.stats.commands_sent += 1
-            session._hold.mark_motion_active()
+            session._hold.mark_motion_active(commanded_groups)
             session._record_sidecar_command(tick_s, cmd)
             return cmd
 
-        still_active = any(
-            m.state in ("aligning", "engaged") for m in session._arm_mappers.values()
-        ) or any(session._hand_active.values())
-        if still_active:
-            if session._hold.motion_state == "confirmed_stopped":
-                session._hold.mark_motion_active()
-        elif stop_confirmed_this_tick and session._hold.motion_state == "active":
-            session._hold.mark_motion_stopped()
         return None
     finally:
         step_ms = (time.perf_counter() - step_t0) * 1000.0

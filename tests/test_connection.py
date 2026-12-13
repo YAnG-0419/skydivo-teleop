@@ -14,6 +14,7 @@ from stator_teleop.core import (
     ArmInputSample,
     ArmSide,
     EmbodimentProfile,
+    RecordingConfig,
     RobotStateSnapshot,
     SessionConfig,
     TeleopCommand,
@@ -369,3 +370,241 @@ def test_connection_supervisor_rolls_back_stale_generation_mid_connect() -> None
     assert "release_lease:body" in sink.events
     assert "disconnect" in sink.events
     supervisor.close()
+
+
+def test_late_disconnect_never_closes_replacement_client_r15() -> None:
+    """R15: Instance-bound detach ensures slow teardown of client c0 never touches replacement c1."""
+    from stator.core.control import LeaseInfo
+    from stator.core.embodiment import (
+        PROTOCOL_REVISION,
+        EmbodimentSpec,
+        JointSpec,
+        MotionGroupSpec,
+        RobotModel,
+        SoftwareProvenance,
+        StationIdentity,
+    )
+    from stator_teleop.sink import StatorControlSink
+
+    spec = EmbodimentSpec(
+        station=StationIdentity(
+            robot_type="tianji_sharpa",
+            robot_id="tianji-r15",
+            site="lab",
+            station_id="st-r15",
+        ),
+        provenance=SoftwareProvenance(
+            spec_version="3.0",
+            release_id="rel-3",
+            use_sim_time=False,
+        ),
+        model=RobotModel(
+            groups=(
+                MotionGroupSpec(
+                    name="left_arm",
+                    joints=tuple(JointSpec(name=f"j{i}", unit="rad") for i in range(7)),
+                    capabilities=("servo_pose",),
+                    allowed_modes=("servo_pose",),
+                    supported_spaces=("joint", "cartesian"),
+                    base_frame="torso",
+                    tip_frame="left_tcp",
+                ),
+            ),
+            sensors=(),
+        ),
+        protocol_revision=PROTOCOL_REVISION,
+    )
+
+    c0_close_entered = threading.Event()
+    c0_close_gate = threading.Event()
+    created_clients: list[Any] = []
+
+    class _FakeTools:
+        def list(self) -> list[Any]:
+            return []
+
+    class _FakeServo:
+        def __init__(self, idx: int) -> None:
+            self.idx = idx
+            self.closed = False
+
+        def close(self, *, cancel: bool = False) -> None:
+            del cancel
+            self.closed = True
+
+    class _FakeClient:
+        def __init__(self, idx: int) -> None:
+            self.idx = idx
+            self.closed = False
+            self.tools = _FakeTools()
+            self.servos: list[_FakeServo] = []
+
+        def describe(self) -> EmbodimentSpec:
+            return spec
+
+        def acquire_lease(self, **_kwargs: Any) -> LeaseInfo:
+            return LeaseInfo(
+                lease_id=f"lease-{self.idx}",
+                session_id=f"sess-{self.idx}",
+                client_id="op",
+                lease_epoch=self.idx + 1,
+                resource="body",
+                duration_s=15.0,
+                acquired_monotonic_s=1.0,
+                expires_monotonic_s=16.0,
+            )
+
+        def release_lease(self, **_kwargs: Any) -> None:
+            pass
+
+        def servo_session(self, **_kwargs: Any) -> _FakeServo:
+            s = _FakeServo(self.idx)
+            self.servos.append(s)
+            return s
+
+        def close(self) -> None:
+            if self.idx == 0:
+                c0_close_entered.set()
+                c0_close_gate.wait(timeout=2.0)
+            self.closed = True
+
+    def _factory(**_kwargs: Any) -> _FakeClient:
+        client = _FakeClient(len(created_clients))
+        created_clients.append(client)
+        return client
+
+    sink = StatorControlSink(
+        target="localhost:50051",
+        client_factory=_factory,
+        time_sync_enabled=False,
+    )
+    supervisor = ConnectionSupervisor(sink)
+    try:
+        res0 = supervisor.connect_blocking(
+            trace_id="t0",
+            config=SessionConfig(),
+            profile=TIANJI_SHARPA_PROFILE,
+            profile_auto=False,
+            has_arm_input=True,
+            has_hand_input=False,
+            arm_input_factory=None,
+        )
+        assert res0.ok is True
+        assert len(created_clients) == 1
+        c0 = created_clients[0]
+
+        # Drop transport -> c0 teardown starts off-tick and blocks on c0_close_gate
+        supervisor.invalidate_and_disconnect_async()
+        assert c0_close_entered.wait(timeout=2.0)
+
+        # Immediately reconnect -> creates replacement c1 while c0.close() is still blocked
+        launched = supervisor.launch_connect(
+            trace_id="t1",
+            config=SessionConfig(),
+            profile=TIANJI_SHARPA_PROFILE,
+            profile_auto=False,
+            has_arm_input=True,
+            has_hand_input=False,
+            arm_input_factory=None,
+        )
+        assert launched is True
+        assert _wait_until(lambda: not supervisor.in_flight)
+        res1 = supervisor.drain_result()
+        assert res1 is not None and res1.ok is True
+        assert len(created_clients) == 2
+        c1 = created_clients[1]
+        assert sink._transport.client is c1
+
+        # Now let c0's slow close complete -> MUST close c0 only, NEVER c1!
+        c0_close_gate.set()
+        assert _wait_until(lambda: c0.closed)
+        assert c0.closed is True
+        assert c0.servos[0].closed is True
+        assert c1.closed is False
+        assert c1.servos[0].closed is False
+        assert sink._transport.client is c1
+    finally:
+        c0_close_gate.set()
+        supervisor.close()
+
+
+def test_blocking_start_rolls_back_connection_and_lease_on_startup_recording_failure_r23(
+    tmp_path: Path,
+) -> None:
+    """R23: Direct blocking start() rolls back lease, sink, bridge, and adapters when start_episode fails."""
+
+    class _FailingRecordingSink(_LifecycleTrackingSink):
+        def start_recording(self, **kwargs: Any) -> dict[str, Any]:
+            del kwargs
+            raise RuntimeError("recording backend rejected start")
+
+    sock_path = tmp_path / "r23-rec-fail.sock"
+    sink = _FailingRecordingSink()
+    arm_input = _TrackingArmInput()
+    trigger = _TrackingTrigger()
+
+    session = TeleopSession(
+        TIANJI_SHARPA_PROFILE,
+        SessionConfig(
+            control_socket=sock_path,
+            recording=RecordingConfig(enabled=True, run_id="ep_fail_start"),
+        ),
+        sink,
+        arm_input=arm_input,
+        triggers=(trigger,),
+    )
+
+    with pytest.raises(RuntimeError, match="recording backend rejected start"):
+        session.start()
+
+    assert sink.body_lease_held is False
+    assert sink.connected is False
+    assert "release_lease:body" in sink.events
+    assert "disconnect" in sink.events
+    assert sink.events.index("release_lease:body") < sink.events.index("disconnect")
+    assert arm_input.closed is True
+    assert trigger.closed is True
+    assert session.control_bridge is None
+    assert not sock_path.exists()
+    assert session.phase == "idle"
+    assert session.connection_state == "disconnected"
+    assert session.recording_active is False
+
+
+def test_blocking_start_rolls_back_connection_and_lease_on_startup_attach_failure_r23(
+    tmp_path: Path,
+) -> None:
+    """R23: Direct blocking start() rolls back lease and sink when attach_sidecar fails."""
+    sock_path = tmp_path / "r23-attach-fail.sock"
+    sink = _LifecycleTrackingSink()
+    arm_input = _TrackingArmInput()
+    # Point sidecar_dir to a regular file so JsonlInputSidecar creation fails
+    bad_sidecar_dir = tmp_path / "not_a_dir"
+    bad_sidecar_dir.write_text("file", encoding="utf-8")
+
+    session = TeleopSession(
+        TIANJI_SHARPA_PROFILE,
+        SessionConfig(
+            control_socket=sock_path,
+            recording=RecordingConfig(
+                enabled=False,
+                attach_run_id="ext_run_r23",
+                sidecar_dir=bad_sidecar_dir,
+            ),
+        ),
+        sink,
+        arm_input=arm_input,
+    )
+
+    with pytest.raises(OSError):
+        session.start()
+
+    assert sink.body_lease_held is False
+    assert sink.connected is False
+    assert "release_lease:body" in sink.events
+    assert "disconnect" in sink.events
+    assert arm_input.closed is True
+    assert session.control_bridge is None
+    assert session.phase == "idle"
+    assert session.connection_state == "disconnected"
+    assert session.attached_run_id is None

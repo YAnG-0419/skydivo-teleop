@@ -11,6 +11,7 @@ from typing import Any
 from stator_teleop.core import ArmSide, TriggerEvent
 from stator_teleop.session.telemetry import trace_scope_cm
 from stator_teleop.sink import is_transport_error
+from stator_teleop.sink.base import verify_stop_confirmed
 
 logger = logging.getLogger(__name__)
 
@@ -264,21 +265,23 @@ def release_clutch(
         include_hands=include_hands,
     )
     if stop_groups or include_hands:
+        requested = stop_groups or None
         try:
-            session.sink.stop("controlled_stop", groups=stop_groups or None)
+            stop_res = session.sink.stop("controlled_stop", groups=requested)
+            verify_stop_confirmed(
+                stop_res,
+                level="controlled_stop",
+                requested_groups=requested,
+                allow_none=True,
+            )
         except Exception as exc:
-            session._hold.mark_motion_unknown()
+            session._hold.mark_motion_unknown(requested)
             if session._handle_sink_error(
                 exc, tick_s=now_s, context="stop", sides=sides
             ):
                 return
         else:
-            if (
-                session._hold.motion_state == "active"
-                and not session.clutch_engaged
-                and (include_hands or not any(session._hand_active.values()))
-            ):
-                session._hold.mark_motion_stopped()
+            session._hold.mark_motion_stopped(requested)
     if include_hands:
         session._reset_hand_retargeters(None if event.side is None else (event.side,))
 
@@ -318,15 +321,26 @@ def handle_trigger(
         session._clutch_all_locally()
         session._cancel_servo(only_if_in_flight=True)
         if session._connection_state == "connected":
+            stop_groups = tuple(
+                dict.fromkeys(
+                    (*session._active_groups(), *session._hold.unstopped_groups)
+                )
+            )
             try:
-                session.sink.stop(
-                    "controlled_stop", groups=session._active_groups() or None
+                stop_res = session.sink.stop(
+                    "controlled_stop", groups=stop_groups or None
+                )
+                verify_stop_confirmed(
+                    stop_res,
+                    level="controlled_stop",
+                    requested_groups=stop_groups or None,
+                    allow_none=True,
                 )
             except Exception as exc:
-                session._hold.mark_motion_unknown()
+                session._hold.mark_motion_unknown(stop_groups or None)
                 logger.warning("Ignoring stop RPC error during shutdown: %s", exc)
             else:
-                session._hold.mark_motion_stopped()
+                session._hold.mark_motion_stopped(None)
         session.phase = "stopped"
         session._record_event("INFO", source, "Trigger stop: stopping session")
         logger.info("Trigger %s (source=%s): stopping session", kind, event.source)
@@ -539,9 +553,15 @@ def handle_trigger(
             hand_groups = session._active_hand_groups()
             if hand_groups:
                 try:
-                    session.sink.stop("controlled_stop", groups=hand_groups)
+                    stop_res = session.sink.stop("controlled_stop", groups=hand_groups)
+                    verify_stop_confirmed(
+                        stop_res,
+                        level="controlled_stop",
+                        requested_groups=hand_groups,
+                        allow_none=True,
+                    )
                 except Exception as exc:
-                    session._hold.mark_motion_unknown()
+                    session._hold.mark_motion_unknown(hand_groups)
                     if session._handle_sink_error(
                         exc, tick_s=now_s, context="stop", clutch_arms=False
                     ):
@@ -551,11 +571,7 @@ def handle_trigger(
                         session._hand_active = {
                             side: False for side in session.profile.hands
                         }
-                    if (
-                        session._hold.motion_state == "active"
-                        and not session.clutch_engaged
-                    ):
-                        session._hold.mark_motion_stopped()
+                    session._hold.mark_motion_stopped(hand_groups)
             session._reset_hand_retargeters()
             session._emit_recording_marker(
                 "clutch_paused",
