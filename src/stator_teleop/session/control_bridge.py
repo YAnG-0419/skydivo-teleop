@@ -21,6 +21,8 @@ import threading
 from typing import Any, Protocol
 from urllib.parse import urlsplit
 
+from stator_teleop.core import DEFAULT_CONTROL_SOCKET_MODE
+
 logger = logging.getLogger(__name__)
 
 SESSION_CONTROL_SCHEMA_VERSION = "litchi.teleop.session_control.v1"
@@ -395,11 +397,17 @@ class SessionControlBridge:
         *,
         socket_path: Path | str | None = None,
         tcp_address: tuple[str, int] | None = None,
-        socket_mode: int = 0o600,
+        socket_mode: int = DEFAULT_CONTROL_SOCKET_MODE,
         default_hold_timeout_s: float = DEFAULT_HOLD_TIMEOUT_S,
     ) -> None:
         if (socket_path is None) == (tcp_address is None):
             raise ValueError("Provide exactly one of socket_path or tcp_address")
+        if (
+            isinstance(socket_mode, bool)
+            or not isinstance(socket_mode, int)
+            or not (0 <= socket_mode <= 0o777)
+        ):
+            raise ValueError("socket_mode must be an octal mode in 0o000..0o777")
         if not math.isfinite(default_hold_timeout_s) or default_hold_timeout_s <= 0.0:
             raise ValueError("default_hold_timeout_s must be finite and > 0")
         self._target = target

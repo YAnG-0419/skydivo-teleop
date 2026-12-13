@@ -418,11 +418,11 @@ def test_unix_socket_hold_resume_roundtrip_with_live_stepping_loop(
     loop_thread = threading.Thread(target=_run_step_loop, daemon=True)
     loop_thread.start()
     try:
-        # Socket created with 0o600 permissions
+        # Socket created with 0o660 permissions (matching /run/litchi root:litchi)
         assert sock_path.exists()
         st = os.lstat(sock_path)
         assert stat.S_ISSOCK(st.st_mode)
-        assert stat.S_IMODE(st.st_mode) == 0o600
+        assert stat.S_IMODE(st.st_mode) == 0o660
 
         # Wait until commands are actively flowing
         assert _wait_until(lambda: session.stats.commands_sent >= 3)
@@ -738,10 +738,17 @@ def test_cli_run_control_socket_flag_wiring(
     parser = build_parser()
     args_default = parser.parse_args(["run"])
     assert args_default.control_socket is None
+    assert args_default.control_socket_mode == 0o660
 
     sock_path = tmp_path / "cli.sock"
-    args_with_sock = parser.parse_args(["run", "--control-socket", str(sock_path)])
+    args_with_sock = parser.parse_args(
+        ["run", "--control-socket", str(sock_path), "--control-socket-mode", "0600"]
+    )
     assert args_with_sock.control_socket == sock_path
+    assert args_with_sock.control_socket_mode == 0o600
+
+    with pytest.raises(SystemExit):
+        parser.parse_args(["run", "--control-socket-mode", "0999"])
 
     cli_main_module = importlib.import_module("stator_teleop.cli.main")
     sink = _BridgeTestSink()
@@ -768,11 +775,50 @@ def test_cli_run_control_socket_flag_wiring(
             "2",
             "--control-socket",
             str(sock_path),
+            "--control-socket-mode",
+            "0600",
         ]
     )
     assert rc == 0
     assert len(captured_configs) == 1
     assert captured_configs[0].control_socket == sock_path
+    assert captured_configs[0].control_socket_mode == 0o600
+    assert not sock_path.exists()
+
+
+def test_control_socket_custom_mode_and_external_attached_run_id_status(
+    tmp_path: Path,
+) -> None:
+    sock_path = tmp_path / "custom" / "teleop-control.sock"
+    sink = _BridgeTestSink()
+    session = TeleopSession(
+        TIANJI_SHARPA_PROFILE,
+        SessionConfig(
+            control_socket=sock_path,
+            control_socket_mode=0o600,
+            recording=RecordingConfig(enabled=False, stream_sidecar=False),
+        ),
+        sink,
+    )
+    session.start()
+    try:
+        st = os.lstat(sock_path)
+        assert stat.S_ISSOCK(st.st_mode)
+        assert stat.S_IMODE(st.st_mode) == 0o600
+
+        code0, st0 = _unix_request(sock_path, "GET", "/v1/session/status")
+        assert code0 == 200
+        assert st0["recording_active"] is False
+        assert st0["active_run_id"] is None
+
+        session.attach_sidecar("ext_run_42", episode_uuid="ep-uuid-42")
+        code1, st1 = _unix_request(sock_path, "GET", "/v1/session/status")
+        assert code1 == 200
+        assert st1["recording_active"] is True
+        assert st1["active_run_id"] == "ext_run_42"
+        assert st1["active_episode_uuid"] == "ep-uuid-42"
+    finally:
+        session.close()
     assert not sock_path.exists()
 
 

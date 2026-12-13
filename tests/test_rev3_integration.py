@@ -6,8 +6,10 @@ import hashlib
 import json
 from pathlib import Path
 import shutil
+import socket
 import subprocess
 import threading
+import time
 from typing import Any
 
 import pytest
@@ -1105,3 +1107,696 @@ def test_rev3_dynamic_describe_profile_auto_check_and_run_for_unknown_robot(
         run_stats = json.loads(capsys.readouterr().out)
         assert run_stats["ticks"] >= 1
         assert len(backend.servo_commands) >= 1
+
+
+def _wait_until(
+    predicate: Any, *, timeout_s: float = 3.0, step_s: float = 0.01
+) -> bool:
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        time.sleep(step_s)
+    return bool(predicate())
+
+
+def test_rev3_multi_episode_operation_app_auto_follow_live_stream_sidecar(
+    tmp_path: Path,
+) -> None:
+    """Single stator-teleop process auto-follows Operation App episodes via live StreamSidecar."""
+    acq_root = tmp_path / "workcell_runs"
+    backend = _TianjiSharpaTestBackend()
+    server = StatorServer(backend, acquisition_dir=acq_root)
+
+    with server.serve_in_background("127.0.0.1:0") as host:
+        sink = StatorControlSink(
+            target=host,
+            client_id="teleop_daemon",
+            lease_s=15.0,
+        )
+        arm_in = _ScriptedArmInput()
+        hand_in = _ScriptedHandInput()
+        session = TeleopSession(
+            TIANJI_SHARPA_PROFILE,
+            SessionConfig(
+                target=host,
+                client_id="teleop_daemon",
+                rate_hz=50.0,
+                require_grip=True,
+                recording=RecordingConfig(
+                    enabled=False,
+                    attach_run_id=None,
+                    stream_sidecar=True,
+                ),
+            ),
+            sink,
+            arm_input=arm_in,
+            hand_input=hand_in,
+        )
+        session.start()
+        try:
+            assert session.recording_active is False
+            assert session.attached_run_id is None
+            assert session.control_status()["recording_active"] is False
+            assert session.control_status()["active_run_id"] is None
+
+            arm_in.samples = {
+                "left": ArmInputSample(
+                    "left", Pose("torso", 0.0, 0.0, 0.0), gripped=True, stamp_s=0.0
+                ),
+                "right": ArmInputSample(
+                    "right", Pose("torso", 0.0, 0.0, 0.0), gripped=True, stamp_s=0.0
+                ),
+            }
+            hand_in.samples = {
+                "left": _hand_sample("left", base=0.05),
+                "right": _hand_sample("right", base=0.10),
+            }
+
+            with RobotClient(
+                host, client_id="operation_app", acquire_lease=False
+            ) as op_app:
+                # Operation App acquires 'recording' lease ONCE for the entire multi-episode shift.
+                op_app.acquire_lease(resource="recording")
+
+                # --- Episode 1 ---
+                st1 = op_app.acquisition.start(
+                    run_id="ep_001",
+                    collection_mode="teleop",
+                    task="pick_cube_1",
+                )
+                assert st1.state == "recording"
+                assert _wait_until(lambda: session.attached_run_id == "ep_001")
+                assert session._live_sidecar is not None
+                assert session._live_sidecar.wait_first_chunk(timeout_s=2.0)
+                assert session.recording_active is False
+                ctrl1 = session.control_status()
+                assert ctrl1["recording_active"] is True
+                assert ctrl1["active_run_id"] == "ep_001"
+
+                assert session.step(1.0) is not None
+                arm_in.samples["left"] = ArmInputSample(
+                    "left", Pose("torso", 0.02, 0.0, 0.0), gripped=True, stamp_s=0.0
+                )
+                assert session.step(1.02) is not None
+
+                stop1 = op_app.acquisition.stop(
+                    expected_run_id="ep_001",
+                    outcome="success",
+                )
+                assert stop1.state == "complete"
+                assert _wait_until(lambda: session.attached_run_id is None)
+                assert session.control_status()["recording_active"] is False
+
+                # --- Episode 2 (ZERO teleop restart!) ---
+                st2 = op_app.acquisition.start(
+                    run_id="ep_002",
+                    collection_mode="teleop",
+                    task="pick_cube_2",
+                )
+                assert st2.state == "recording"
+                assert _wait_until(lambda: session.attached_run_id == "ep_002")
+                assert session._live_sidecar is not None
+                assert session._live_sidecar.wait_first_chunk(timeout_s=2.0)
+                assert session.control_status()["active_run_id"] == "ep_002"
+
+                arm_in.samples["left"] = ArmInputSample(
+                    "left", Pose("torso", 0.04, 0.01, 0.0), gripped=True, stamp_s=0.0
+                )
+                assert session.step(2.0) is not None
+                arm_in.samples["left"] = ArmInputSample(
+                    "left", Pose("torso", 0.06, 0.01, 0.0), gripped=True, stamp_s=0.0
+                )
+                assert session.step(2.02) is not None
+
+                stop2 = op_app.acquisition.stop(
+                    expected_run_id="ep_002",
+                    outcome="success",
+                )
+                assert stop2.state == "complete"
+                assert _wait_until(lambda: session.attached_run_id is None)
+
+                # --- Episode 3 canceled -> Episode 4 still auto-follows cleanly ---
+                st3 = op_app.acquisition.start(
+                    run_id="ep_003_cancel",
+                    collection_mode="teleop",
+                )
+                assert st3.state == "recording"
+                assert _wait_until(lambda: session.attached_run_id == "ep_003_cancel")
+                assert session._live_sidecar is not None
+                assert session._live_sidecar.wait_first_chunk(timeout_s=2.0)
+                assert session.step(3.0) is not None
+                can3 = op_app.acquisition.cancel(
+                    expected_run_id="ep_003_cancel", reason="operator_abort"
+                )
+                assert can3.state == "canceled"
+                assert _wait_until(lambda: session.attached_run_id is None)
+
+                st4 = op_app.acquisition.start(
+                    run_id="ep_004",
+                    collection_mode="teleop",
+                    task="pick_cube_4",
+                )
+                assert st4.state == "recording"
+                assert _wait_until(lambda: session.attached_run_id == "ep_004")
+                assert session._live_sidecar is not None
+                assert session._live_sidecar.wait_first_chunk(timeout_s=2.0)
+                assert session.step(4.0) is not None
+                stop4 = op_app.acquisition.stop(
+                    expected_run_id="ep_004",
+                    outcome="success",
+                )
+                assert stop4.state == "complete"
+                assert _wait_until(lambda: session.attached_run_id is None)
+                op_app.release_lease(resource="recording")
+
+            # Verify committed sidecars and SHA-256 digests for ep_001, ep_002, ep_004
+            expected_rel = f"sidecars/teleop_daemon/{DEFAULT_RUN_DIR_SIDECAR_FILENAME}"
+            uploads_by_run = {u["run_id"]: u for u in session.sidecar_uploads}
+            assert set(uploads_by_run) == {"ep_001", "ep_002", "ep_004"}
+
+            for run_id in ("ep_001", "ep_002", "ep_004"):
+                committed_file = acq_root / run_id / expected_rel
+                assert committed_file.is_file(), f"Missing sidecar for {run_id}"
+                disk_bytes = committed_file.read_bytes()
+                expected_sha = hashlib.sha256(disk_bytes).hexdigest()
+                upload = uploads_by_run[run_id]
+                assert upload["relative_path"] == expected_rel
+                assert upload["bytes_written"] == len(disk_bytes)
+                assert upload["sha256_hex"] == expected_sha
+
+                records = [
+                    json.loads(line) for line in disk_bytes.decode("utf-8").splitlines()
+                ]
+                kinds = [r["kind"] for r in records]
+                assert records[0]["kind"] == "header"
+                assert records[0]["schema_version"] == SIDECAR_SCHEMA_VERSION
+                assert records[0]["run_id"] == run_id
+                assert "arm" in kinds
+                assert "hand" in kinds
+                assert "arm_target" in kinds
+                assert "hand_target" in kinds
+
+            # Canceled episode did not commit a sidecar file
+            assert not (acq_root / "ep_003_cancel" / expected_rel).exists()
+        finally:
+            session.close()
+
+
+def test_auto_follow_polling_fallback_minimal_mock_sink() -> None:
+    """Minimal mock sink without watch_acquisition() falls back to status_recording() polling."""
+    from stator_teleop.core import RobotStateSnapshot
+
+    class _PollingFallbackSink:
+        def __init__(self) -> None:
+            self._lock = threading.Lock()
+            self.remote_state: dict[str, Any] = {"state": "idle", "run_id": None}
+            self.committed: dict[str, tuple[bytes, str]] = {}
+
+        def connect(self) -> None:
+            return None
+
+        def acquire_lease(self, **_: Any) -> int:
+            return 1
+
+        def release_lease(self, **_: Any) -> None:
+            return None
+
+        def observe(self, *_: Any) -> RobotStateSnapshot:
+            return RobotStateSnapshot(
+                arm_poses={"left_arm": Pose("torso", 0.3, 0.2, 0.4)}
+            )
+
+        def start_servo(self, *_: Any, **__: Any) -> None:
+            return None
+
+        def send_servo(self, *_: Any) -> None:
+            return None
+
+        def stop(self, *_: Any, **__: Any) -> None:
+            return None
+
+        def status_recording(self, *, run_id: str = "") -> dict[str, Any]:
+            del run_id
+            with self._lock:
+                return dict(self.remote_state)
+
+        def stream_sidecar(self, chunks: Any, *, live: bool = False) -> dict[str, Any]:
+            del live
+            buf = bytearray()
+            run_id = ""
+            eof_sha = ""
+            eof_seen = False
+            for chunk in chunks:
+                run_id = chunk.run_id
+                if chunk.data:
+                    buf.extend(chunk.data)
+                if chunk.eof:
+                    eof_seen = True
+                    eof_sha = chunk.sha256_hex
+                    break
+            assert eof_seen is True
+            actual_sha = hashlib.sha256(bytes(buf)).hexdigest()
+            assert eof_sha == actual_sha
+            with self._lock:
+                self.committed[run_id] = (bytes(buf), actual_sha)
+            return {
+                "run_id": run_id,
+                "relative_path": f"sidecars/mock/{DEFAULT_RUN_DIR_SIDECAR_FILENAME}",
+                "bytes_written": len(buf),
+                "sha256_hex": actual_sha,
+            }
+
+        def close(self) -> None:
+            return None
+
+    sink = _PollingFallbackSink()
+    arm_in = _ScriptedArmInput()
+    arm_in.samples = {
+        "left": ArmInputSample(
+            "left", Pose("torso", 0.0, 0.0, 0.0), gripped=True, stamp_s=0.0
+        )
+    }
+    session = TeleopSession(
+        TIANJI_SHARPA_PROFILE,
+        SessionConfig(
+            rate_hz=50.0,
+            require_grip=True,
+            recording=RecordingConfig(enabled=False, stream_sidecar=True),
+        ),
+        sink,  # type: ignore[arg-type]
+        arm_input=arm_in,
+    )
+    session.start()
+    try:
+        for idx, run_id in enumerate(("poll_ep_1", "poll_ep_2"), start=1):
+            with sink._lock:
+                sink.remote_state = {"state": "recording", "run_id": run_id}
+            assert _wait_until(lambda rid=run_id: session.attached_run_id == rid)
+            assert session.step(float(idx)) is not None
+            with sink._lock:
+                sink.remote_state = {"state": "finalizing", "run_id": run_id}
+            assert _wait_until(lambda rid=run_id: rid in sink.committed)
+            with sink._lock:
+                sink.remote_state = {"state": "idle", "run_id": None}
+            assert _wait_until(lambda: session.attached_run_id is None)
+
+        for run_id in ("poll_ep_1", "poll_ep_2"):
+            payload, sha = sink.committed[run_id]
+            assert sha == hashlib.sha256(payload).hexdigest()
+            records = [
+                json.loads(line) for line in payload.decode("utf-8").splitlines()
+            ]
+            assert records[0]["kind"] == "header"
+            assert records[0]["run_id"] == run_id
+            assert any(r["kind"] == "arm" for r in records)
+    finally:
+        session.close()
+
+
+def test_rev3_profile_auto_nonblocking_delayed_server_startup(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """CLI --profile auto waits for server started 300ms later instead of crashing upfront."""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe_sock:
+        probe_sock.bind(("127.0.0.1", 0))
+        port = int(probe_sock.getsockname()[1])
+    host = f"127.0.0.1:{port}"
+
+    backend = _TianjiSharpaTestBackend()
+    server = StatorServer(backend, acquisition_dir=tmp_path / "runs")
+    stop_server = threading.Event()
+    server_ready = threading.Event()
+    server_errors: list[BaseException] = []
+
+    def _delayed_server() -> None:
+        try:
+            time.sleep(0.30)
+            with server.serve_in_background(host):
+                server_ready.set()
+                stop_server.wait(timeout=5.0)
+        except BaseException as exc:  # pragma: no cover
+            server_errors.append(exc)
+
+    srv_thread = threading.Thread(target=_delayed_server, daemon=True)
+    srv_thread.start()
+    try:
+        t0 = time.monotonic()
+        rc = cli_main(
+            [
+                "run",
+                "--target",
+                host,
+                "--profile",
+                "auto",
+                "--arm-input",
+                "synthetic",
+                "--hand-input",
+                "synthetic-skeleton",
+                "--reconnect-interval-s",
+                "0.05",
+                "--no-tui",
+                "--duration-s",
+                "1.1",
+                "--rate-hz",
+                "50",
+            ]
+        )
+        elapsed_s = time.monotonic() - t0
+        assert rc == 0
+        assert not server_errors
+        assert server_ready.is_set()
+        assert elapsed_s >= 0.30
+        stats = json.loads(capsys.readouterr().out)
+        assert stats["ticks"] >= 10
+        assert stats["commands_sent"] >= 2
+        assert len(backend.servo_commands) >= 2
+    finally:
+        stop_server.set()
+        srv_thread.join(timeout=3.0)
+
+
+def test_acquisition_watcher_survives_fast_reconnect_with_slow_exiting_old_watcher() -> (
+    None
+):
+    """[H3-P0-1] Fast reconnect spawns a fresh watcher even while old generation is still exiting."""
+    import queue as queue_mod
+
+    from stator_teleop.core import AcquisitionStateEvent, RobotStateSnapshot
+
+    release_old_watcher = threading.Event()
+    old_close_entered = threading.Event()
+
+    class _StreamHandle:
+        def __init__(self, *, slow_exit: bool) -> None:
+            self._q: queue_mod.Queue[AcquisitionStateEvent | None] = queue_mod.Queue()
+            self._slow_exit = slow_exit
+            self._closed = False
+
+        def push(self, ev: AcquisitionStateEvent | None) -> None:
+            self._q.put(ev)
+
+        def __iter__(self) -> Any:
+            return self
+
+        def __next__(self) -> AcquisitionStateEvent:
+            item = self._q.get()
+            if item is None:
+                if self._slow_exit:
+                    old_close_entered.set()
+                    release_old_watcher.wait(timeout=3.0)
+                raise StopIteration
+            return item
+
+        def close(self) -> None:
+            if not self._closed:
+                self._closed = True
+                self._q.put(None)
+
+    class _FastReconnectSink:
+        def __init__(self) -> None:
+            self._lock = threading.Lock()
+            self.fail_next_send = False
+            self.streams: list[_StreamHandle] = []
+            self.committed: dict[str, tuple[bytes, str]] = {}
+
+        def connect(self) -> None:
+            return None
+
+        def disconnect(self) -> None:
+            return None
+
+        def acquire_lease(self, **_: Any) -> int:
+            return 1
+
+        def release_lease(self, **_: Any) -> None:
+            return None
+
+        def observe(self, *_: Any) -> RobotStateSnapshot:
+            return RobotStateSnapshot(
+                arm_poses={"left_arm": Pose("torso", 0.3, 0.2, 0.4)}
+            )
+
+        def start_servo(self, *_: Any, **__: Any) -> None:
+            return None
+
+        def send_servo(self, *_: Any) -> None:
+            if self.fail_next_send:
+                self.fail_next_send = False
+                raise ConnectionError("simulated_drop")
+
+        def stop(self, *_: Any, **__: Any) -> None:
+            return None
+
+        def watch_acquisition(self, *, rate_hz: float = 10.0) -> _StreamHandle:
+            del rate_hz
+            with self._lock:
+                is_first = len(self.streams) == 0
+                handle = _StreamHandle(slow_exit=is_first)
+                self.streams.append(handle)
+                return handle
+
+        def stream_sidecar(
+            self,
+            chunks: Any,
+            *,
+            live: bool = False,
+            on_cancel_handle: Any = None,
+        ) -> dict[str, Any]:
+            del live, on_cancel_handle
+            buf = bytearray()
+            run_id = ""
+            eof_sha = ""
+            eof_seen = False
+            for chunk in chunks:
+                run_id = chunk.run_id
+                if chunk.data:
+                    buf.extend(chunk.data)
+                if chunk.eof:
+                    eof_seen = True
+                    eof_sha = chunk.sha256_hex
+                    break
+            if not eof_seen:
+                return {}
+            actual_sha = hashlib.sha256(bytes(buf)).hexdigest()
+            assert eof_sha == actual_sha
+            with self._lock:
+                self.committed[run_id] = (bytes(buf), actual_sha)
+            return {
+                "run_id": run_id,
+                "relative_path": f"sidecars/mock/{DEFAULT_RUN_DIR_SIDECAR_FILENAME}",
+                "bytes_written": len(buf),
+                "sha256_hex": actual_sha,
+            }
+
+        def close(self) -> None:
+            return None
+
+    sink = _FastReconnectSink()
+    arm_in = _ScriptedArmInput()
+    arm_in.samples = {
+        "left": ArmInputSample(
+            "left", Pose("torso", 0.0, 0.0, 0.0), gripped=True, stamp_s=0.0
+        )
+    }
+    session = TeleopSession(
+        TIANJI_SHARPA_PROFILE,
+        SessionConfig(
+            rate_hz=50.0,
+            require_grip=True,
+            wait_for_server=True,
+            reconnect_interval_s=0.02,
+            recording=RecordingConfig(enabled=False, stream_sidecar=True),
+        ),
+        sink,  # type: ignore[arg-type]
+        arm_input=arm_in,
+    )
+    session.start()
+    try:
+        t = 1.0
+        assert _wait_until(
+            lambda: (
+                session.step(t)
+                or True
+                and session.connection_state == "connected"
+                and len(sink.streams) == 1
+            )
+        )
+        # Drop transport while old watcher thread is still blocked in teardown!
+        sink.fail_next_send = True
+        t += 0.02
+        session.step(t)
+        assert session.connection_state == "reconnecting"
+        assert old_close_entered.wait(timeout=1.5)
+
+        # Fast reconnect BEFORE old watcher exits!
+        def _step_until_reconnected() -> bool:
+            nonlocal t
+            t += 0.05
+            session.step(t)
+            return session.connection_state == "connected" and len(sink.streams) == 2
+
+        assert _wait_until(_step_until_reconnected, timeout_s=2.0)
+
+        # Now let the old dying watcher finish unwinding.
+        release_old_watcher.set()
+        time.sleep(0.05)
+
+        # New watcher must still be alive and auto-follow subsequent episodes.
+        assert session._acq_watch_thread is not None
+        assert session._acq_watch_thread.is_alive()
+
+        sink.streams[1].push(
+            AcquisitionStateEvent(run_id="ep_after_reconnect", state="recording")
+        )
+        assert _wait_until(lambda: session.attached_run_id == "ep_after_reconnect")
+        t += 0.02
+        session.step(t)
+        sink.streams[1].push(
+            AcquisitionStateEvent(run_id="ep_after_reconnect", state="finalizing")
+        )
+        assert _wait_until(lambda: "ep_after_reconnect" in sink.committed)
+        payload, sha = sink.committed["ep_after_reconnect"]
+        assert sha == hashlib.sha256(payload).hexdigest()
+        records = [json.loads(line) for line in payload.decode("utf-8").splitlines()]
+        assert records[0]["run_id"] == "ep_after_reconnect"
+    finally:
+        release_old_watcher.set()
+        session.close()
+
+
+def test_bind_profile_concurrent_snapshot_no_keyerror_race() -> None:
+    """[H3-P0-2] Concurrent snapshot() never sees KeyError during _bind_profile()."""
+    from stator_teleop.core import EmbodimentProfile, RobotStateSnapshot
+
+    class _NoopSink:
+        def connect(self) -> None:
+            return None
+
+        def acquire_lease(self, **_: Any) -> int:
+            return 1
+
+        def release_lease(self, **_: Any) -> None:
+            return None
+
+        def observe(self, *_: Any) -> RobotStateSnapshot:
+            return RobotStateSnapshot()
+
+        def start_servo(self, *_: Any, **__: Any) -> None:
+            return None
+
+        def send_servo(self, *_: Any) -> None:
+            return None
+
+        def stop(self, *_: Any, **__: Any) -> None:
+            return None
+
+        def close(self) -> None:
+            return None
+
+    session = TeleopSession(
+        None,
+        SessionConfig(wait_for_server=False),
+        _NoopSink(),  # type: ignore[arg-type]
+    )
+    empty_profile = EmbodimentProfile(
+        name="auto",
+        operator_frame="torso",
+        arms={},
+        hands={},
+    )
+    stop_readers = threading.Event()
+    errors: list[BaseException] = []
+
+    def _reader() -> None:
+        while not stop_readers.is_set():
+            try:
+                snap = session.snapshot()
+                if snap.profile == TIANJI_SHARPA_PROFILE.name:
+                    assert set(snap.arms.keys()) == set(
+                        TIANJI_SHARPA_PROFILE.arms.keys()
+                    )
+                elif snap.profile == "auto":
+                    assert snap.arms == {}
+            except BaseException as exc:  # pragma: no cover
+                errors.append(exc)
+                stop_readers.set()
+                return
+
+    readers = [threading.Thread(target=_reader, daemon=True) for _ in range(2)]
+    for r in readers:
+        r.start()
+    try:
+        for _ in range(120):
+            if stop_readers.is_set():
+                break
+            session._bind_profile(TIANJI_SHARPA_PROFILE)
+            session._bind_profile(empty_profile)
+    finally:
+        stop_readers.set()
+        for r in readers:
+            r.join(timeout=2.0)
+
+    assert errors == []
+
+
+def test_live_sidecar_abort_cancels_stalled_grpc_stream_immediately(
+    tmp_path: Path,
+) -> None:
+    """[H3-P1-1] LiveSidecarStream.abort() cancels a hung StreamSidecar gRPC future immediately."""
+    from stator_teleop.sink import LiveSidecarStream
+
+    acq_root = tmp_path / "workcell_runs"
+    backend = _TianjiSharpaTestBackend()
+    server = StatorServer(backend, acquisition_dir=acq_root)
+
+    first_chunk_arrived = threading.Event()
+    release_hung_server = threading.Event()
+    orig_stream_sidecar = server._acquisition.stream_sidecar
+
+    def _hung_stream_sidecar(request_iterator: Any) -> Any:
+        for _req in request_iterator:
+            first_chunk_arrived.set()
+            break
+        # Deliberately stall response even if client half-closes request_iterator
+        release_hung_server.wait(timeout=15.0)
+        return orig_stream_sidecar(iter(()))
+
+    server._acquisition.stream_sidecar = _hung_stream_sidecar  # type: ignore[method-assign]
+
+    with server.serve_in_background("127.0.0.1:0") as host:
+        with StatorControlSink(
+            target=host,
+            client_id="teleop_abort_test",
+            time_sync_enabled=False,
+        ) as sink:
+            live_ref: list[LiveSidecarStream] = []
+
+            def _run_live(chunks: Any) -> dict[str, Any]:
+                return sink.stream_sidecar(
+                    chunks,
+                    live=True,
+                    on_cancel_handle=live_ref[0].set_cancel_callback,
+                )
+
+            live = LiveSidecarStream(
+                stream_fn=_run_live,
+                run_id="hung_ep_01",
+                producer_id="teleop_abort_test",
+            )
+            live_ref.append(live)
+            live.start()
+            live.enqueue(b'{"kind":"header","run_id":"hung_ep_01"}\n')
+            assert first_chunk_arrived.wait(timeout=2.0)
+
+            try:
+                t0 = time.monotonic()
+                live.abort(join_timeout_s=0.5)
+                elapsed_s = time.monotonic() - t0
+                assert elapsed_s < 0.4, f"abort() stalled for {elapsed_s:.3f}s"
+                assert live.done is True
+                assert live._thread is not None
+                assert not live._thread.is_alive()
+            finally:
+                release_hung_server.set()

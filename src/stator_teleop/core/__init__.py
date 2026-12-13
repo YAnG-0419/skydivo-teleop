@@ -1,4 +1,5 @@
 from .config import (
+    DEFAULT_CONTROL_SOCKET_MODE,
     ArmMappingConfig,
     JointArmMappingConfig,
     OneEuroConfig,
@@ -57,6 +58,7 @@ from .tracing import (
 from .types import (
     MANUS_25_KEYPOINT_NAMES,
     AcquireMode,
+    AcquisitionStateEvent,
     ArmControlSpace,
     ArmInputFrame,
     ArmInputSample,
@@ -81,7 +83,9 @@ from .types import (
 )
 
 __all__ = [
+    "DEFAULT_CONTROL_SOCKET_MODE",
     "AcquireMode",
+    "AcquisitionStateEvent",
     "ArmControlSpace",
     "ArmGroupProfile",
     "ArmInputFrame",

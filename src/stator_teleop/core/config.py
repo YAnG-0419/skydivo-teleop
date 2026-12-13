@@ -91,6 +91,9 @@ class RecordingConfig:
             )
 
 
+DEFAULT_CONTROL_SOCKET_MODE: int = 0o660
+
+
 @dataclass(frozen=True, slots=True)
 class SessionConfig:
     target: str = "localhost:50051"
@@ -122,4 +125,15 @@ class SessionConfig:
         default_factory=dict
     )
     control_socket: Path | None = None
+    control_socket_mode: int = DEFAULT_CONTROL_SOCKET_MODE
     tls: TlsSettings | None = None
+
+    def __post_init__(self) -> None:
+        if (
+            isinstance(self.control_socket_mode, bool)
+            or not isinstance(self.control_socket_mode, int)
+            or not (0 <= self.control_socket_mode <= 0o777)
+        ):
+            raise ValueError(
+                "SessionConfig.control_socket_mode must be an octal mode in 0o000..0o777"
+            )

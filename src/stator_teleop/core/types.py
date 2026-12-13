@@ -215,6 +215,15 @@ class TriggerEvent:
 
 
 @dataclass(frozen=True, slots=True)
+class AcquisitionStateEvent:
+    """Observed workcell DataAcquisitionService active_acquisition state."""
+
+    run_id: str | None = None
+    state: str = "idle"
+    episode_uuid: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class RobotStateSnapshot:
     """Minimal read-only robot state needed by TeleopSession for clutch anchoring."""
 

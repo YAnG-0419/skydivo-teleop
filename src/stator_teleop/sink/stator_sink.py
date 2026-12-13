@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextvars import ContextVar
 import logging
 from pathlib import Path
@@ -26,6 +26,7 @@ from stator.core.geometry import Pose3D as StatorPose3D
 from stator.core.tls import TlsConfig
 from stator_teleop.core import (
     AcquireMode,
+    AcquisitionStateEvent,
     ArmControlSpace,
     ArmSide,
     EmbodimentProfile,
@@ -179,6 +180,67 @@ def _format_fault(fault: Any) -> str:
         severity = getattr(fault, "severity", "")
         return f"{severity}:{alarm_id}" if severity else alarm_id
     return str(fault)
+
+
+def _acquisition_event_from_snapshot(snap: Any) -> AcquisitionStateEvent:
+    active_acq = getattr(snap, "active_acquisition", None)
+    if active_acq is None:
+        return AcquisitionStateEvent(run_id=None, state="idle", episode_uuid=None)
+    raw_run_id = getattr(active_acq, "run_id", "")
+    run_id = str(raw_run_id).strip() or None
+    raw_state = getattr(active_acq, "state", "idle")
+    state = str(raw_state).strip().lower() if raw_state else "idle"
+    raw_uuid = getattr(active_acq, "episode_uuid", "")
+    episode_uuid = str(raw_uuid).strip() or None
+    return AcquisitionStateEvent(
+        run_id=run_id,
+        state=state,
+        episode_uuid=episode_uuid,
+    )
+
+
+class _AcquisitionWatchStream:
+    """Thread-safe closeable iterator yielding AcquisitionStateEvent from StreamState."""
+
+    def __init__(self, inner: Any) -> None:
+        self._inner = inner
+        self._lock = threading.Lock()
+        self._closed = False
+
+    def __iter__(self) -> Iterator[AcquisitionStateEvent]:
+        return self
+
+    def __next__(self) -> AcquisitionStateEvent:
+        if self._closed:
+            raise StopIteration
+        snap = next(self._inner)
+        if self._closed:
+            raise StopIteration
+        return _acquisition_event_from_snapshot(snap)
+
+    def close(self) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            inner = self._inner
+        close_fn = getattr(inner, "close", None)
+        if callable(close_fn):
+            try:
+                close_fn()
+            except ValueError:
+                # CloseableStream.close() cancels the underlying gRPC call before
+                # closing its generator; if the reader thread is mid-next(),
+                # generator.close() raises ValueError after cancel() already fired.
+                pass
+            except Exception:
+                pass
+
+    def __enter__(self) -> _AcquisitionWatchStream:
+        return self
+
+    def __exit__(self, *_: Any) -> None:
+        self.close()
 
 
 def is_transport_error(exc: BaseException) -> bool:
@@ -1114,11 +1176,128 @@ class StatorControlSink:
             chunk_size=chunk_size,
         )
 
-    def stream_sidecar(self, chunks: Iterable[SidecarChunk]) -> dict[str, Any]:
-        """Stream pre-chunked SidecarChunk records via DataAcquisitionService.StreamSidecar."""
+    @property
+    def sidecar_producer_id(self) -> str:
+        return _sanitize_producer_id(self._client_id)
+
+    @property
+    def supports_live_sidecar(self) -> bool:
+        """Return True when the connected client supports streaming StreamSidecar chunks."""
+        client = self._client
+        if client is None:
+            return False
+        acq = getattr(client, "acquisition", None)
+        if acq is None:
+            return False
+        stub = getattr(acq, "stub", None) or getattr(acq, "_stub", None)
+        if stub is not None and callable(getattr(stub, "StreamSidecar", None)):
+            return True
+        return callable(getattr(acq, "stream_sidecar", None))
+
+    def watch_acquisition(
+        self,
+        *,
+        rate_hz: float = 10.0,
+    ) -> _AcquisitionWatchStream | None:
+        """Subscribe to StreamState and yield AcquisitionStateEvent updates.
+
+        Uses ``rate_hz > 0`` by default (with ``include_image_manifest=False``) so
+        transitions on ``active_acquisition`` are delivered reliably on both
+        stator-server 0.8.0 and newer change-driven servers.
+        Returns None when the underlying client does not implement ``stream_state``.
+        """
+        client = self._client
+        if client is None:
+            return None
+        stream_fn = getattr(client, "stream_state", None)
+        if not callable(stream_fn):
+            return None
+        raw_stream = stream_fn(
+            groups=(),
+            sensors=(),
+            rate_hz=float(rate_hz),
+            include_image_manifest=False,
+        )
+        return _AcquisitionWatchStream(raw_stream)
+
+    def stream_sidecar(
+        self,
+        chunks: Iterable[SidecarChunk],
+        *,
+        live: bool = False,
+        on_cancel_handle: Callable[[Callable[[], None] | None], None] | None = None,
+    ) -> dict[str, Any]:
+        """Stream pre-chunked SidecarChunk records via DataAcquisitionService.StreamSidecar.
+
+        When ``live=True``, opens a cancellable client-streaming RPC without the short
+        unary ``rpc_timeout_s`` deadline so multi-minute episodes can stream continuously.
+        """
         client = self._require_client()
+        acq = getattr(client, "acquisition", None)
+        if live and acq is not None:
+            stub = getattr(acq, "stub", None) or getattr(acq, "_stub", None)
+            if stub is not None and callable(getattr(stub, "StreamSidecar", None)):
+                res = self._stream_sidecar_live_stub(
+                    stub,
+                    chunks,
+                    on_cancel_handle=on_cancel_handle,
+                )
+                return _sidecar_result_to_dict(res)
         res = client.acquisition.stream_sidecar(chunks)
         return _sidecar_result_to_dict(res)
+
+    def _stream_sidecar_live_stub(
+        self,
+        stub: Any,
+        chunks: Iterable[SidecarChunk],
+        *,
+        on_cancel_handle: Callable[[Callable[[], None] | None], None] | None = None,
+    ) -> SidecarResult:
+        import grpc
+
+        from stator.api.v1 import data_acquisition_pb2 as acq_pb
+        from stator.client.acquisition import (
+            check_response_header,
+            make_request_header,
+            raise_for_rpc_error,
+            sidecar_chunk_to_pb,
+            sidecar_result_from_pb,
+        )
+
+        client_id = self._client_id
+
+        def _reqs() -> Iterator[Any]:
+            for chunk in chunks:
+                yield acq_pb.StreamSidecarRequest(
+                    header=make_request_header(
+                        client_id=client_id,
+                        include_timestamp=False,
+                    ),
+                    chunk=sidecar_chunk_to_pb(chunk),
+                )
+
+        future_fn = getattr(stub.StreamSidecar, "future", None)
+        if callable(future_fn):
+            call = future_fn(_reqs(), timeout=None)
+            cancel_fn = getattr(call, "cancel", None)
+            if on_cancel_handle is not None and callable(cancel_fn):
+                on_cancel_handle(cancel_fn)
+            try:
+                resp = call.result()
+            except grpc.FutureCancelledError as exc:
+                raise StatorTransportError("StreamSidecar cancelled") from exc
+            except grpc.RpcError as exc:
+                raise_for_rpc_error(exc, "StreamSidecar")
+            finally:
+                if on_cancel_handle is not None:
+                    on_cancel_handle(None)
+        else:
+            try:
+                resp = stub.StreamSidecar(_reqs(), timeout=None)
+            except grpc.RpcError as exc:
+                raise_for_rpc_error(exc, "StreamSidecar")
+        check_response_header(resp.header, "StreamSidecar")
+        return sidecar_result_from_pb(resp)
 
     def close(self) -> None:
         try:

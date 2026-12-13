@@ -14,6 +14,7 @@ import yaml
 
 from stator_teleop.cli.tui import TeleopTui, format_controls_legend
 from stator_teleop.core import (
+    DEFAULT_CONTROL_SOCKET_MODE,
     PROFILES,
     ArmMappingConfig,
     ArmSide,
@@ -461,22 +462,23 @@ def _parse_max_target_velocity(
     return val, None
 
 
+def _parse_octal_mode(raw: str) -> int:
+    text = str(raw).strip()
+    if text.lower().startswith("0o"):
+        text = text[2:]
+    if not text or not all(ch in "01234567" for ch in text):
+        raise argparse.ArgumentTypeError(
+            f"invalid octal mode {raw!r}; expected e.g. 0660 or 0600"
+        )
+    value = int(text, 8)
+    if not (0 <= value <= 0o777):
+        raise argparse.ArgumentTypeError(f"octal mode {raw!r} out of range 0000..0777")
+    return value
+
+
 def _cmd_run(args: argparse.Namespace) -> int:
     tls = _build_tls_settings(args)
     preset_profile = _try_get_preset_profile(args.profile)
-    if preset_profile is None:
-        probe_kwargs: dict[str, Any] = {
-            "target": args.target,
-            "client_id": args.client_id,
-            "lease_s": args.lease_s,
-            "time_sync_enabled": False,
-        }
-        if tls is not None:
-            probe_kwargs["tls"] = tls
-        with StatorControlSink(**probe_kwargs) as probe:
-            profile = probe.describe_profile()
-    else:
-        profile = preset_profile
     retargeter_overrides: dict[ArmSide, str] = {}
     if getattr(args, "left_retargeter", None) is not None:
         retargeter_overrides["left"] = args.left_retargeter
@@ -499,14 +501,45 @@ def _cmd_run(args: argparse.Namespace) -> int:
         if raw_arm_timeout is not None
         else (0.35 if args.arm_input == "pico" else 0.2)
     )
-    arm_input = _build_arm_input(
-        args.arm_input,
-        gello_config=getattr(args, "gello_config", None),
-        profile=profile,
-        start_clutched=start_clutched,
-        pico_calibrate_heading=pico_calibrate_heading,
-        arm_input_timeout_s=arm_input_timeout_s,
+    gello_config = getattr(args, "gello_config", None)
+    arm_input: ArmInputAdapter | None = None
+    arm_input_factory: Callable[[EmbodimentProfile], ArmInputAdapter | None] | None = (
+        None
     )
+    if preset_profile is not None:
+        arm_input = _build_arm_input(
+            args.arm_input,
+            gello_config=gello_config,
+            profile=preset_profile,
+            start_clutched=start_clutched,
+            pico_calibrate_heading=pico_calibrate_heading,
+            arm_input_timeout_s=arm_input_timeout_s,
+        )
+    else:
+        if gello_config is not None and args.arm_input not in (
+            "gello",
+            "gello-franka",
+            "gello-ur",
+        ):
+            raise ValueError(
+                f"--gello-config requires a GELLO arm input, got --arm-input {args.arm_input!r}"
+            )
+        if args.arm_input != "none":
+            arm_input_kind = args.arm_input
+
+            def _make_deferred_arm_input(
+                resolved_profile: EmbodimentProfile,
+            ) -> ArmInputAdapter | None:
+                return _build_arm_input(
+                    arm_input_kind,
+                    gello_config=gello_config,
+                    profile=resolved_profile,
+                    start_clutched=start_clutched,
+                    pico_calibrate_heading=pico_calibrate_heading,
+                    arm_input_timeout_s=arm_input_timeout_s,
+                )
+
+            arm_input_factory = _make_deferred_arm_input
     hand_input = _build_hand_input(
         args.hand_input,
         manus_transport=getattr(args, "manus_transport", "zmq"),
@@ -582,6 +615,10 @@ def _cmd_run(args: argparse.Namespace) -> int:
         getattr(args, "arm_filter_beta", None),
         arm_input_kind=args.arm_input,
     )
+    operator_frame = (
+        preset_profile.operator_frame if preset_profile is not None else "torso"
+    )
+    profile_label = preset_profile.name if preset_profile is not None else args.profile
     config = SessionConfig(
         target=args.target,
         client_id=args.client_id,
@@ -592,8 +629,9 @@ def _cmd_run(args: argparse.Namespace) -> int:
         require_grip=args.require_grip,
         start_clutched=start_clutched,
         wait_for_server=True,
+        reconnect_interval_s=float(getattr(args, "reconnect_interval_s", 2.0)),
         arm_mapping=ArmMappingConfig(
-            operator_frame=profile.operator_frame,
+            operator_frame=operator_frame,
             position_scale=args.position_scale,
             input_timeout_s=arm_input_timeout_s,
             one_euro=arm_one_euro,
@@ -605,6 +643,9 @@ def _cmd_run(args: argparse.Namespace) -> int:
         hand_retargeter_config=retargeter_config,
         hand_retargeter_side_configs=retargeter_side_configs,
         control_socket=getattr(args, "control_socket", None),
+        control_socket_mode=getattr(
+            args, "control_socket_mode", DEFAULT_CONTROL_SOCKET_MODE
+        ),
         tls=tls,
         recording=RecordingConfig(
             enabled=args.record,
@@ -636,13 +677,18 @@ def _cmd_run(args: argparse.Namespace) -> int:
     if config.tls is not None:
         sink_kwargs["tls"] = config.tls
     sink = StatorControlSink(**sink_kwargs)
+    session_kwargs: dict[str, Any] = {
+        "arm_input": arm_input,
+        "hand_input": hand_input,
+        "triggers": triggers,
+    }
+    if arm_input_factory is not None:
+        session_kwargs["arm_input_factory"] = arm_input_factory
     session = TeleopSession(
-        profile,
+        preset_profile,
         config,
         sink,
-        arm_input=arm_input,
-        hand_input=hand_input,
-        triggers=triggers,
+        **session_kwargs,
     )
     trigger_names = [t.name for t in triggers]
     pico_heading_active = args.arm_input == "pico" and pico_calibrate_heading
@@ -670,7 +716,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
         if trigger_names:
             logging.getLogger("stator_teleop.cli").info(
                 "Starting teleop (profile=%s target=%s start_clutched=%s) | %s",
-                profile.name,
+                profile_label,
                 config.target,
                 start_clutched,
                 controls_legend,
@@ -1165,6 +1211,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Control lease duration in seconds (default: 15.0).",
     )
     run_parser.add_argument(
+        "--reconnect-interval-s",
+        type=float,
+        default=2.0,
+        help="Seconds between workcell connect/reconnect retries (default: 2.0).",
+    )
+    run_parser.add_argument(
         "--duration-s",
         type=float,
         default=None,
@@ -1336,6 +1388,12 @@ def build_parser() -> argparse.ArgumentParser:
         type=Path,
         default=None,
         help="Optional local Unix Domain Socket path for litchi-supervisor PackML hold/resume bridge (disabled when unset).",
+    )
+    run_parser.add_argument(
+        "--control-socket-mode",
+        type=_parse_octal_mode,
+        default=DEFAULT_CONTROL_SOCKET_MODE,
+        help="Octal file permissions for --control-socket UDS (default: 0660).",
     )
     run_parser.add_argument(
         "--tui",

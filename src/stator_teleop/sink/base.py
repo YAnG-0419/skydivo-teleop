@@ -118,6 +118,20 @@ class ControlSink(Protocol):
     ) -> dict[str, Any]:
         return {}
 
+    def stream_sidecar(
+        self,
+        chunks: Any,
+        *,
+        live: bool = False,
+        on_cancel_handle: Any = None,
+    ) -> dict[str, Any]:
+        del chunks, live, on_cancel_handle
+        return {}
+
+    def watch_acquisition(self, *, rate_hz: float = 10.0) -> Any:
+        del rate_hz
+        return None
+
     def inspect(self) -> dict[str, Any]:
         return {}
 
