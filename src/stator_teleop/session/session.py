@@ -69,100 +69,6 @@ from stator_teleop.sink import (
 logger = logging.getLogger(__name__)
 
 
-def _normalize_action_sources(
-    action_sources: Any,
-) -> dict[str, Mapping[str, Any]] | None:
-    if isinstance(action_sources, Mapping):
-        normalized: dict[str, Mapping[str, Any]] = {}
-        for key, value in action_sources.items():
-            if isinstance(value, Mapping):
-                normalized[str(key)] = value
-        return normalized
-    if isinstance(action_sources, Sequence) and not isinstance(
-        action_sources, (str, bytes)
-    ):
-        normalized = {}
-        for item in action_sources:
-            if not isinstance(item, Mapping):
-                continue
-            name = item.get("group") or item.get("name")
-            if isinstance(name, str) and name.strip():
-                normalized[name.strip()] = item
-        return normalized
-    return None
-
-
-def _entry_has_ros_action_topic(entry: Mapping[str, Any]) -> bool:
-    if entry.get("needs_sidecar") is True:
-        return False
-    if entry.get("has_ros_action_topic") is True:
-        return True
-    for key in (
-        "target_pose_topic",
-        "command_topic",
-        "action_topic",
-        "joint_trajectory_topic",
-    ):
-        val = entry.get(key)
-        if isinstance(val, str) and val.strip():
-            return True
-    topics = entry.get("action_topics")
-    if isinstance(topics, Sequence) and not isinstance(topics, (str, bytes)):
-        if any(isinstance(t, str) and t.strip() for t in topics):
-            return True
-    return False
-
-
-def check_cartesian_action_sources(
-    profile: EmbodimentProfile,
-    *,
-    sidecar_enabled: bool,
-    action_sources: Any = None,
-) -> list[str]:
-    """Return preflight warnings when Cartesian arms risk unrecorded actions.
-
-    When an arm group uses ``control_space == "cartesian"`` and teleop sidecar
-    recording is disabled (or unavailable), verifies whether workcell
-    ``action_sources`` declares a ROS action topic (``target_pose_topic`` or
-    ``command_topic``). Returns human-readable warnings for each uncovered
-    Cartesian arm group.
-    """
-    cartesian_groups = [
-        arm.group for arm in profile.arms.values() if arm.control_space == "cartesian"
-    ]
-    if not cartesian_groups or sidecar_enabled:
-        return []
-
-    by_group = _normalize_action_sources(action_sources)
-    warnings: list[str] = []
-    for group in cartesian_groups:
-        if by_group is None:
-            warnings.append(
-                f"Cartesian arm group {group!r} has sidecar recording disabled "
-                "and workcell action_sources did not confirm a ROS "
-                "target_pose_topic/command_topic; enable --sidecar-in-run-dir "
-                "or --sidecar-dir to avoid missing Cartesian actions in Bronze."
-            )
-            continue
-        entry = by_group.get(group)
-        if entry is None:
-            warnings.append(
-                f"Cartesian arm group {group!r} has sidecar recording disabled "
-                "and is missing from workcell action_sources; enable "
-                "--sidecar-in-run-dir or --sidecar-dir or configure a ROS "
-                "target_pose_topic/command_topic."
-            )
-            continue
-        if not _entry_has_ros_action_topic(entry):
-            warnings.append(
-                f"Cartesian arm group {group!r} has sidecar recording disabled "
-                "and workcell declares no ROS target_pose_topic/command_topic "
-                "(Cartesian actions will not be captured in Bronze); enable "
-                "--sidecar-in-run-dir or --sidecar-dir."
-            )
-    return warnings
-
-
 def _trace_scope_cm(trace_id: str) -> AbstractContextManager[str]:
     try:
         from stator.core.tracing import trace_scope
@@ -1238,6 +1144,7 @@ class TeleopSession:
         end_state: str = "finalizing",
     ) -> dict[str, Any] | None:
         upload_res: dict[str, Any] | None = None
+        sidecar_stats: dict[str, Any] | None = None
         try:
             if sidecar is not None:
                 try:
@@ -1253,10 +1160,53 @@ class TeleopSession:
                         f"Closed live sidecar for {run_id} (remote state={end_state})",
                     )
                 else:
+                    sidecar_stats = live_stream.stats()
+                    dropped = int(sidecar_stats.get("dropped_chunks", 0))
+                    local_fallback = (
+                        sidecar.path
+                        if sidecar is not None
+                        and sidecar.path is not None
+                        and sidecar.path.is_file()
+                        else None
+                    )
                     try:
-                        upload_res = live_stream.finish(timeout_s=10.0)
+                        if dropped > 0 and local_fallback is not None:
+                            live_stream.abort(join_timeout_s=1.0)
+                            upload_res = self._sink_upload_sidecar(
+                                run_id=run_id,
+                                payload=local_fallback.read_bytes(),
+                                stream_name=DEFAULT_RUN_DIR_SIDECAR_FILENAME,
+                            )
+                            sidecar_stats["fallback_uploaded"] = True
+                            sidecar_stats["complete"] = True
+                            self._record_event(
+                                "WARN",
+                                "sidecar",
+                                f"Live sidecar dropped {dropped} lines for {run_id}; "
+                                "uploaded complete local fallback file",
+                            )
+                        else:
+                            upload_res = live_stream.finish(timeout_s=10.0)
+                            sidecar_stats = live_stream.stats()
+                            if int(sidecar_stats.get("dropped_chunks", 0)) > 0:
+                                self._record_event(
+                                    "WARN",
+                                    "sidecar",
+                                    f"Live sidecar for {run_id} dropped "
+                                    f"{sidecar_stats['dropped_chunks']} lines "
+                                    "(no local fallback file)",
+                                )
+                        upload_record = dict(upload_res)
+                        upload_record["sidecar_stats"] = dict(sidecar_stats)
+                        upload_record["dropped_chunks"] = int(
+                            sidecar_stats.get("dropped_chunks", 0)
+                        )
+                        upload_record["complete"] = bool(
+                            sidecar_stats.get("complete", True)
+                        )
+                        upload_res = upload_record
                         with self._sidecar_lock:
-                            self._sidecar_uploads.append(dict(upload_res))
+                            self._sidecar_uploads.append(dict(upload_record))
                         self._record_event(
                             "INFO",
                             "sidecar",
@@ -1264,10 +1214,11 @@ class TeleopSession:
                             f"({upload_res.get('bytes_written', 0)} bytes)",
                         )
                         logger.info(
-                            "Finalized live sidecar for %s (%d bytes, sha256=%s)",
+                            "Finalized live sidecar for %s (%d bytes, sha256=%s, dropped=%d)",
                             run_id,
                             int(upload_res.get("bytes_written", 0)),
                             upload_res.get("sha256_hex", ""),
+                            int(sidecar_stats.get("dropped_chunks", 0)),
                         )
                     except Exception as exc:
                         logger.warning(
@@ -3306,6 +3257,12 @@ class TeleopSession:
                     or self.config.recording.sidecar_in_run_dir
                 )
             )
+            sidecar_expected = bool(
+                use_stream_sidecar
+                or self.config.recording.sidecar_dir is not None
+                or self.config.recording.sidecar_in_run_dir
+            )
+            metadata["teleop_sidecar_expected"] = sidecar_expected
             sent_start_sidecar_path = False
             if (
                 not use_stream_sidecar
@@ -3326,6 +3283,9 @@ class TeleopSession:
                 "tags": tags,
                 "metadata": metadata,
                 "traceparent": episode_traceparent,
+                "require_action_source": bool(
+                    self.config.recording.require_action_source
+                ),
             }
             if self.config.recording.task is not None:
                 start_kwargs["task"] = self.config.recording.task
@@ -3504,15 +3464,6 @@ class TeleopSession:
         self.stats.episodes_started += 1
         self._record_event("INFO", "recorder", f"Episode started: {effective_run_id}")
 
-        preflight_warnings = check_cartesian_action_sources(
-            self.profile,
-            sidecar_enabled=new_sidecar is not None,
-            action_sources=None,
-        )
-        for warning in preflight_warnings:
-            logger.warning("Action-source preflight: %s", warning)
-            self._record_event("WARN", "preflight", warning)
-
         try:
             self._sink_mark_recording(
                 "episode_start",
@@ -3570,6 +3521,7 @@ class TeleopSession:
 
         res: dict[str, Any]
         upload_res: dict[str, Any] | None = None
+        sidecar_stats: dict[str, Any] | None = None
         try:
             self._flush_markers(timeout_s=1.0)
             try:
@@ -3596,22 +3548,79 @@ class TeleopSession:
                     sidecar.close()
 
             if live_stream is not None and run_id is not None:
-                try:
-                    upload_res = live_stream.finish(timeout_s=10.0)
-                    manifest_sidecar_path = str(upload_res.get("relative_path") or "")
-                    if not manifest_sidecar_path:
-                        manifest_sidecar_path = None
-                except Exception as exc:
-                    logger.warning(
-                        "Live StreamSidecar finish failed for %s: %s", run_id, exc
-                    )
-                    self._record_event(
-                        "WARN",
-                        "recorder",
-                        f"StreamSidecar upload failed for {run_id}: {exc}",
-                    )
-                    if staging_dir is None:
-                        sidecar_origin = "remote_host"
+                sidecar_stats = live_stream.stats()
+                dropped = int(sidecar_stats.get("dropped_chunks", 0))
+                local_fallback = (
+                    sidecar.path
+                    if sidecar is not None
+                    and sidecar.path is not None
+                    and sidecar.path.is_file()
+                    else None
+                )
+                if dropped > 0 and local_fallback is not None:
+                    live_stream.abort(join_timeout_s=1.0)
+                    try:
+                        upload_res = self._sink_upload_sidecar(
+                            run_id=run_id,
+                            payload=local_fallback.read_bytes(),
+                            stream_name=DEFAULT_RUN_DIR_SIDECAR_FILENAME,
+                        )
+                        sidecar_stats["fallback_uploaded"] = True
+                        sidecar_stats["complete"] = True
+                        manifest_sidecar_path = str(
+                            upload_res.get("relative_path") or ""
+                        )
+                        if not manifest_sidecar_path:
+                            manifest_sidecar_path = None
+                        self._record_event(
+                            "WARN",
+                            "recorder",
+                            f"Live sidecar dropped {dropped} lines for {run_id}; "
+                            "uploaded complete local fallback file",
+                        )
+                    except Exception as exc:
+                        sidecar_stats["fallback_uploaded"] = False
+                        logger.warning(
+                            "Fallback local sidecar upload failed for %s: %s",
+                            run_id,
+                            exc,
+                        )
+                        self._record_event(
+                            "WARN",
+                            "recorder",
+                            f"Fallback sidecar upload failed for {run_id}: {exc}",
+                        )
+                        if staging_dir is None:
+                            sidecar_origin = "remote_host"
+                else:
+                    try:
+                        upload_res = live_stream.finish(timeout_s=10.0)
+                        sidecar_stats = live_stream.stats()
+                        if int(sidecar_stats.get("dropped_chunks", 0)) > 0:
+                            self._record_event(
+                                "WARN",
+                                "recorder",
+                                f"Live sidecar dropped {sidecar_stats['dropped_chunks']} "
+                                f"lines for {run_id} (no local fallback file)",
+                            )
+                        manifest_sidecar_path = str(
+                            upload_res.get("relative_path") or ""
+                        )
+                        if not manifest_sidecar_path:
+                            manifest_sidecar_path = None
+                    except Exception as exc:
+                        sidecar_stats = live_stream.stats()
+                        sidecar_stats["complete"] = False
+                        logger.warning(
+                            "Live StreamSidecar finish failed for %s: %s", run_id, exc
+                        )
+                        self._record_event(
+                            "WARN",
+                            "recorder",
+                            f"StreamSidecar upload failed for {run_id}: {exc}",
+                        )
+                        if staging_dir is None:
+                            sidecar_origin = "remote_host"
             elif (
                 use_stream_sidecar
                 and sidecar is not None
@@ -3663,6 +3672,14 @@ class TeleopSession:
                     metadata_update["teleop_sidecar_bytes"] = int(
                         upload_res["bytes_written"]
                     )
+            if sidecar_stats is not None:
+                metadata_update["teleop_sidecar_stats"] = dict(sidecar_stats)
+                metadata_update["teleop_sidecar_dropped_chunks"] = int(
+                    sidecar_stats.get("dropped_chunks", 0)
+                )
+                metadata_update["teleop_sidecar_complete"] = bool(
+                    sidecar_stats.get("complete", True)
+                )
             if sidecar_origin is not None:
                 metadata_update["teleop_sidecar_origin"] = sidecar_origin
 
@@ -3706,6 +3723,12 @@ class TeleopSession:
                 self._sidecar_uploads.append(dict(upload_res))
         elif sidecar_path is not None and staging_dir is None:
             summary["sidecar_path"] = sidecar_path
+        if sidecar_stats is not None:
+            summary["sidecar_stats"] = dict(sidecar_stats)
+            summary["sidecar_dropped_chunks"] = int(
+                sidecar_stats.get("dropped_chunks", 0)
+            )
+            summary["sidecar_complete"] = bool(sidecar_stats.get("complete", True))
         self.stats.recording_runs.append(summary)
 
         if outcome == "discard":
@@ -3891,6 +3914,7 @@ class TeleopSession:
             self._sidecar_staging_dir = None
             self._completed_sidecar_runs.append(target_run_id)
 
+        sidecar_stats: dict[str, Any] | None = None
         try:
             sidecar.close()
             if (
@@ -3898,9 +3922,28 @@ class TeleopSession:
                 and target_run_id == live_stream.run_id
                 and stream_name == DEFAULT_RUN_DIR_SIDECAR_FILENAME
             ):
-                upload_res = live_stream.finish(timeout_s=timeout_s)
+                sidecar_stats = live_stream.stats()
+                dropped = int(sidecar_stats.get("dropped_chunks", 0))
+                local_fallback = (
+                    sidecar.path
+                    if sidecar.path is not None and sidecar.path.is_file()
+                    else None
+                )
+                if dropped > 0 and local_fallback is not None:
+                    live_stream.abort(join_timeout_s=0.5)
+                    upload_res = self._sink_upload_sidecar(
+                        run_id=target_run_id,
+                        payload=local_fallback.read_bytes(),
+                        stream_name=stream_name,
+                    )
+                    sidecar_stats["fallback_uploaded"] = True
+                    sidecar_stats["complete"] = True
+                else:
+                    upload_res = live_stream.finish(timeout_s=timeout_s)
+                    sidecar_stats = live_stream.stats()
             else:
                 if live_stream is not None:
+                    sidecar_stats = live_stream.stats()
                     live_stream.abort(join_timeout_s=0.5)
                 if sidecar.path is None:
                     raise RuntimeError(
@@ -3912,9 +3955,17 @@ class TeleopSession:
                     payload=payload,
                     stream_name=stream_name,
                 )
+                if sidecar_stats is not None:
+                    sidecar_stats["fallback_uploaded"] = True
+                    sidecar_stats["complete"] = True
         finally:
             self._cleanup_sidecar_staging_dir(staging_dir)
 
+        if sidecar_stats is not None:
+            upload_res = dict(upload_res)
+            upload_res["sidecar_stats"] = dict(sidecar_stats)
+            upload_res["dropped_chunks"] = int(sidecar_stats.get("dropped_chunks", 0))
+            upload_res["complete"] = bool(sidecar_stats.get("complete", True))
         with self._sidecar_lock:
             self._sidecar_uploads.append(dict(upload_res))
         self._record_event(

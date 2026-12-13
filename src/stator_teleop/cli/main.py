@@ -55,7 +55,7 @@ from stator_teleop.inputs.gello import (
     UR6_START_JOINTS_DEFAULT,
 )
 from stator_teleop.mapping import list_hand_retargeters, validate_lp_alpha
-from stator_teleop.session import TeleopSession, check_cartesian_action_sources
+from stator_teleop.session import TeleopSession
 from stator_teleop.sink import StatorControlSink
 
 GelloPreset = Literal["franka7", "ur6"]
@@ -318,14 +318,8 @@ def _cmd_check_station(args: argparse.Namespace) -> int:
         getattr(args, "sidecar_in_run_dir", True)
         or getattr(args, "sidecar_dir", None) is not None
     )
-    warnings = check_cartesian_action_sources(
-        profile,
-        sidecar_enabled=sidecar_enabled,
-        action_sources=None,
-    )
     report.setdefault("profile", profile.name)
-    report["warnings"] = warnings
-    report["action_source_ok"] = not warnings
+    report["sidecar_enabled"] = sidecar_enabled
     if inspect_report is not None:
         if "active_leases" in inspect_report:
             report["active_leases"] = inspect_report["active_leases"]

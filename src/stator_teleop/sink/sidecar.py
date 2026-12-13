@@ -316,7 +316,10 @@ class LiveSidecarStream:
         self._finishing = False
         self._aborted = False
         self._cancel_rpc: Callable[[], None] | None = None
-        self._dropped_chunks = 0
+        self._lines_attempted = 0
+        self._lines_accepted = 0
+        self._lines_dropped = 0
+        self._first_drop_seq: int | None = None
         self._bytes_enqueued = 0
         self._first_chunk_sent = threading.Event()
         self._done_event = threading.Event()
@@ -337,14 +340,47 @@ class LiveSidecarStream:
         return self._first_chunk_sent.is_set()
 
     @property
+    def lines_attempted(self) -> int:
+        with self._cond:
+            return self._lines_attempted
+
+    @property
+    def lines_accepted(self) -> int:
+        with self._cond:
+            return self._lines_accepted
+
+    @property
+    def lines_dropped(self) -> int:
+        with self._cond:
+            return self._lines_dropped
+
+    @property
     def dropped_chunks(self) -> int:
         with self._cond:
-            return self._dropped_chunks
+            return self._lines_dropped
+
+    @property
+    def first_drop_seq(self) -> int | None:
+        with self._cond:
+            return self._first_drop_seq
 
     @property
     def bytes_enqueued(self) -> int:
         with self._cond:
             return self._bytes_enqueued
+
+    def stats(self) -> dict[str, Any]:
+        """Return an atomic producer-side completeness snapshot."""
+        with self._cond:
+            return {
+                "lines_attempted": self._lines_attempted,
+                "lines_accepted": self._lines_accepted,
+                "lines_dropped": self._lines_dropped,
+                "dropped_chunks": self._lines_dropped,
+                "first_drop_seq": self._first_drop_seq,
+                "bytes_enqueued": self._bytes_enqueued,
+                "complete": self._lines_dropped == 0,
+            }
 
     @property
     def result(self) -> dict[str, Any] | None:
@@ -371,19 +407,27 @@ class LiveSidecarStream:
         if not data:
             return True
         with self._cond:
+            line_seq = self._lines_attempted
+            self._lines_attempted += 1
             if self._finishing or self._aborted or self._done_event.is_set():
+                self._lines_dropped += 1
+                if self._first_drop_seq is None:
+                    self._first_drop_seq = line_seq
                 return False
             if len(self._queue) >= self._max_queue_items:
-                self._dropped_chunks += 1
-                if self._dropped_chunks == 1 or self._dropped_chunks % 100 == 0:
+                self._lines_dropped += 1
+                if self._first_drop_seq is None:
+                    self._first_drop_seq = line_seq
+                if self._lines_dropped == 1 or self._lines_dropped % 100 == 0:
                     logger.warning(
                         "LiveSidecarStream(%s) queue full (%d); dropped %d lines",
                         self._run_id,
                         self._max_queue_items,
-                        self._dropped_chunks,
+                        self._lines_dropped,
                     )
                 return False
             self._queue.append(data)
+            self._lines_accepted += 1
             self._bytes_enqueued += len(data)
             self._cond.notify()
             return True

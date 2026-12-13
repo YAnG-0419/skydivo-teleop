@@ -18,7 +18,6 @@ import pytest
 from stator_teleop.cli.main import build_parser
 from stator_teleop.cli.main import main as cli_main
 from stator_teleop.core import (
-    FRANKA_WUJI_PROFILE,
     TIANJI_SHARPA_PROFILE,
     ArmInputSample,
     ArmSide,
@@ -33,7 +32,6 @@ from stator_teleop.session import (
     SESSION_CONTROL_SCHEMA_VERSION,
     SessionControlBridge,
     TeleopSession,
-    check_cartesian_action_sources,
 )
 
 
@@ -301,6 +299,7 @@ class _BridgeTestSink:
         assignment_id: Any = None,
         scene_id: Any = None,
         traceparent: str | None = None,
+        require_action_source: bool = False,
     ) -> dict[str, Any]:
         del (
             collection_mode,
@@ -308,7 +307,6 @@ class _BridgeTestSink:
             task_id,
             operator_id,
             tags,
-            metadata,
             episode_kind,
             contains_recovery,
             failure_mode,
@@ -317,6 +315,11 @@ class _BridgeTestSink:
             scene_id,
             traceparent,
         )
+        self.last_start_recording = {
+            "run_id": run_id,
+            "metadata": dict(metadata or {}),
+            "require_action_source": require_action_source,
+        }
         res: dict[str, Any] = {
             "run_id": run_id or "run_control_001",
             "status": "recording",
@@ -826,90 +829,59 @@ def test_control_socket_custom_mode_and_external_attached_run_id_status(
     assert not sock_path.exists()
 
 
-def test_cartesian_action_source_preflight_helper_and_session() -> None:
-    # Joint-space profile: no warnings even without sidecar
-    assert (
-        check_cartesian_action_sources(FRANKA_WUJI_PROFILE, sidecar_enabled=False) == []
-    )
-
-    # Cartesian profile with sidecar enabled: no warnings
-    assert (
-        check_cartesian_action_sources(TIANJI_SHARPA_PROFILE, sidecar_enabled=True)
-        == []
-    )
-
-    # Cartesian profile with sidecar disabled and no action_sources: warns per arm
-    warnings_no_src = check_cartesian_action_sources(
-        TIANJI_SHARPA_PROFILE, sidecar_enabled=False
-    )
-    assert len(warnings_no_src) == 2
-    assert any("left_arm" in w for w in warnings_no_src)
-    assert any("right_arm" in w for w in warnings_no_src)
-
-    # Cartesian profile with sidecar disabled but ROS target_pose_topic declared: clean
-    warnings_with_ros = check_cartesian_action_sources(
-        TIANJI_SHARPA_PROFILE,
-        sidecar_enabled=False,
-        action_sources={
-            "left_arm": {
-                "active_mode": "cartesian_pose",
-                "target_pose_topic": "/left_arm/target_pose",
-                "needs_sidecar": False,
-            },
-            "right_arm": {
-                "active_mode": "cartesian_pose",
-                "target_pose_topic": "/right_arm/target_pose",
-                "needs_sidecar": False,
-            },
-        },
-    )
-    assert warnings_with_ros == []
-
-    # List-shaped action_sources with one arm missing a ROS action topic
-    warnings_partial = check_cartesian_action_sources(
-        TIANJI_SHARPA_PROFILE,
-        sidecar_enabled=False,
-        action_sources=[
-            {"group": "left_arm", "target_pose_topic": "/left_arm/target_pose"},
-            {"group": "right_arm", "target_pose_topic": None, "needs_sidecar": True},
-        ],
-    )
-    assert len(warnings_partial) == 1
-    assert "right_arm" in warnings_partial[0]
-
-    # TeleopSession.start_episode() emits WARN preflight events when sidecar disabled
-    sink = _BridgeTestSink()
-    session = TeleopSession(
+def test_f11_action_source_forwarding_in_session_and_cli_check_station(
+    monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    # 1. TeleopSession forwards require_action_source + teleop_sidecar_expected=False when sidecar disabled
+    sink_no_sc = _BridgeTestSink()
+    session_no_sc = TeleopSession(
         TIANJI_SHARPA_PROFILE,
         SessionConfig(
             recording=RecordingConfig(
                 enabled=True,
                 sidecar_in_run_dir=False,
                 sidecar_dir=None,
+                require_action_source=True,
             )
         ),
-        sink,
+        sink_no_sc,
     )
-    session.start()
+    session_no_sc.start()
     try:
-        preflight_events = [
-            ev
-            for ev in session.snapshot().events
-            if ev.source == "preflight" and ev.level == "WARN"
-        ]
-        assert len(preflight_events) == 2
-        assert any("left_arm" in ev.message for ev in preflight_events)
-        assert any("right_arm" in ev.message for ev in preflight_events)
+        assert sink_no_sc.last_start_recording["require_action_source"] is True
+        assert (
+            sink_no_sc.last_start_recording["metadata"]["teleop_sidecar_expected"]
+            is False
+        )
     finally:
-        session.close()
+        session_no_sc.close()
 
+    # 2. TeleopSession forwards teleop_sidecar_expected=True when sidecar enabled (default)
+    sink_with_sc = _BridgeTestSink()
+    session_with_sc = TeleopSession(
+        TIANJI_SHARPA_PROFILE,
+        SessionConfig(
+            recording=RecordingConfig(
+                enabled=True,
+                sidecar_in_run_dir=True,
+                require_action_source=True,
+            )
+        ),
+        sink_with_sc,
+    )
+    session_with_sc.start()
+    try:
+        assert sink_with_sc.last_start_recording["require_action_source"] is True
+        assert (
+            sink_with_sc.last_start_recording["metadata"]["teleop_sidecar_expected"]
+            is True
+        )
+    finally:
+        session_with_sc.close()
 
-def test_cli_check_station_cartesian_action_source_preflight(
-    monkeypatch: pytest.MonkeyPatch, capsys: Any
-) -> None:
+    # 3. CLI check-station reports sidecar_enabled without calling status_recording()
     cli_main_module = importlib.import_module("stator_teleop.cli.main")
 
-    # 1. Sidecar disabled on Cartesian profile -> conservative warnings without status_recording() RPC
     sink_no_sidecar = _BridgeTestSink()
 
     def _fail_status() -> dict[str, Any]:
@@ -929,11 +901,9 @@ def test_cli_check_station_cartesian_action_source_preflight(
     )
     assert rc == 0
     report = json.loads(capsys.readouterr().out)
-    assert report["action_source_ok"] is False
-    assert len(report["warnings"]) == 2
+    assert report["sidecar_enabled"] is False
     assert "action_sources" not in report
 
-    # 2. Sidecar enabled (default) -> clean
     sink_default = _BridgeTestSink()
     monkeypatch.setattr(sink_default, "status_recording", _fail_status)
     monkeypatch.setattr(
@@ -942,8 +912,7 @@ def test_cli_check_station_cartesian_action_source_preflight(
     rc2 = cli_main(["check-station", "--profile", "tianji-sharpa"])
     assert rc2 == 0
     report2 = json.loads(capsys.readouterr().out)
-    assert report2["action_source_ok"] is True
-    assert report2["warnings"] == []
+    assert report2["sidecar_enabled"] is True
     assert "action_sources" not in report2
 
 

@@ -176,10 +176,23 @@ def test_plumb_teleop012_allows_stator_sink_transport(tmp_path: Path) -> None:
     result = _run_repo_plumb_rules(
         tmp_path,
         {
-            "src/stator_teleop/sink/stator_sink.py": (
+            "src/stator_teleop/sink/stator/transport.py": (
                 "import grpc\nimport stator.client\n"
             )
         },
     )
     teleop012 = [d for d in result.diagnostics if d.code == "TELEOP012"]
     assert teleop012 == []
+
+
+def test_plumb_teleop012_rejects_transport_outside_sink_stator(tmp_path: Path) -> None:
+    result = _run_repo_plumb_rules(
+        tmp_path,
+        {
+            "src/stator_teleop/sink/other_transport.py": (
+                "import grpc\nimport stator.client\n"
+            )
+        },
+    )
+    teleop012 = [d for d in result.diagnostics if d.code == "TELEOP012"]
+    assert len(teleop012) >= 2

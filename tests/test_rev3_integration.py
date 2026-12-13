@@ -655,7 +655,7 @@ def test_rev3_cancel_faults_check_station_and_cli_tls_flags(
     assert tls_settings.server_name_override == "cell-01.litchi.internal"
 
     # Verify conversion to stator.core.tls.TlsConfig inside StatorControlSink.
-    from stator_teleop.sink.stator_sink import _resolve_tls_config
+    from stator_teleop.sink.stator.transport import _resolve_tls_config
 
     assert _resolve_tls_config(tls_settings) == TlsConfig(
         ca_cert_path=str(ca),
@@ -862,7 +862,7 @@ def test_rev3_timesync_resync_and_w3c_traceparent_over_real_grpc(
     import importlib.util
     import time
 
-    from stator.server import _servicers
+    from stator.server.runtime import servicers as _servicers
     from stator_teleop.core import is_valid_traceparent
 
     schema_path = (
@@ -922,7 +922,7 @@ def test_rev3_timesync_resync_and_w3c_traceparent_over_real_grpc(
             sink,
         )
         session.start()
-        ts_client = sink._client.time_sync
+        ts_client = sink._transport.client.time_sync
         try:
             # 1. Verify initial 3 TimeSync samples populated skew, RTT, drift, and ClockQuality.
             assert ts_client.update_count >= 3

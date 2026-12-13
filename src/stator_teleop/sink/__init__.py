@@ -5,7 +5,7 @@ from .sidecar import (
     JsonlInputSidecar,
     LiveSidecarStream,
 )
-from .stator_sink import StatorControlSink, is_transport_error
+from .stator import StatorControlSink, is_transport_error
 
 __all__ = [
     "DEFAULT_RUN_DIR_SIDECAR_FILENAME",

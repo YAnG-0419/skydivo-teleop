@@ -155,7 +155,9 @@ class _FakeRobotClient:
         *,
         ttl_s: float = 0.1,
         stop_on_exit: bool = True,
+        reply_timeout_s: float | None = None,
     ) -> _FakeServo:
+        del groups, ttl_s, stop_on_exit, reply_timeout_s
         sess = _FakeServo()
         self.servo_sessions.append(sess)
         return sess

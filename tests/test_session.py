@@ -165,8 +165,10 @@ class FakeControlSink:
         retention_policy: Any = None,
         assignment_id: Any = None,
         scene_id: Any = None,
+        require_action_source: bool = False,
     ) -> dict[str, Any]:
         del (
+            require_action_source,
             traceparent,
             episode_kind,
             contains_recovery,

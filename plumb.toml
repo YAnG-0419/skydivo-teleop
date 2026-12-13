@@ -195,16 +195,16 @@ code = "TELEOP012"
 type = "python.forbid_imports"
 src_root = "src"
 include_globs = ["src/stator_teleop/**/*.py"]
-exclude_globs = ["src/stator_teleop/sink/stator_sink.py"]
+exclude_globs = ["src/stator_teleop/sink/stator/**"]
 forbidden_prefixes = [
     "stator.client",
     "stator.api",
     "grpc",
 ]
 ignore_type_checking = false
-description = "All gRPC and stator.client transport imports must stay isolated inside sink/stator_sink.py."
+description = "All gRPC and stator.client transport imports must stay isolated inside sink/stator/."
 rationale = "Keeping a single transport boundary prevents bypassing StatorControlSink lease, servo, and recording contracts."
-fix_hint = "Route robot control, observation, and recording through StatorControlSink (src/stator_teleop/sink/stator_sink.py)."
+fix_hint = "Route robot control, observation, and recording through StatorControlSink (src/stator_teleop/sink/stator/)."
 
 [[rules]]
 id = "teleop.nonblocking_poll_step"

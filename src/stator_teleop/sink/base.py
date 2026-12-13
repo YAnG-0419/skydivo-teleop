@@ -47,6 +47,10 @@ class ControlSink(Protocol):
 
     def send_servo(self, command: TeleopCommand) -> None: ...
 
+    def cancel_servo(self, *, only_if_in_flight: bool = False) -> None:
+        del only_if_in_flight
+        return None
+
     def stop(
         self, level: str = "controlled_stop", groups: Sequence[str] | None = None
     ) -> None: ...
@@ -68,6 +72,7 @@ class ControlSink(Protocol):
         assignment_id: str | None = None,
         scene_id: str | None = None,
         traceparent: str | None = None,
+        require_action_source: bool = False,
     ) -> dict[str, Any]: ...
 
     def mark_recording(

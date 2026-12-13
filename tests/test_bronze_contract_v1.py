@@ -523,8 +523,9 @@ class _RecordingV1FakeSink:
         assignment_id: str | None = None,
         scene_id: str | None = None,
         traceparent: str | None = None,
+        require_action_source: bool = False,
     ) -> dict[str, Any]:
-        del traceparent
+        del traceparent, require_action_source
         self._run_counter += 1
         effective_id = run_id or f"run_{self._run_counter:03d}"
         entry: dict[str, Any] = {

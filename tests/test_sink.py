@@ -308,11 +308,34 @@ class FakeAcquisitionClient:
             sha256_hex=hashlib.sha256(payload).hexdigest(),
         )
 
-    def stream_sidecar(self, chunks: Iterable[SidecarChunk]) -> SidecarResult:
+    def stream_sidecar(
+        self,
+        chunks: Iterable[SidecarChunk],
+        *,
+        trace_id: str = "",
+        timeout_s: float | None = None,
+        live: bool = False,
+        on_cancel_handle: Any = None,
+        rpc_metadata: Any = None,
+        traceparent: str = "",
+    ) -> SidecarResult:
         chunk_list = list(chunks)
         data = b"".join(c.data for c in chunk_list)
         first = chunk_list[0]
-        self.calls.append(("stream_sidecar", {"chunks": chunk_list}))
+        self.calls.append(
+            (
+                "stream_sidecar",
+                {
+                    "chunks": chunk_list,
+                    "trace_id": trace_id,
+                    "timeout_s": timeout_s,
+                    "live": live,
+                    "on_cancel_handle": on_cancel_handle,
+                    "rpc_metadata": rpc_metadata,
+                    "traceparent": traceparent,
+                },
+            )
+        )
         return SidecarResult(
             run_id=first.run_id,
             relative_path=f"sidecars/{first.producer_id}/{first.stream_name}",
@@ -330,13 +353,17 @@ class FakeServoSession:
         stop_on_exit: bool,
         events: list[str],
         close_error: Exception | None = None,
+        reply_timeout_s: float | None = None,
     ) -> None:
         self.groups = list(groups)
         self.ttl_s = ttl_s
         self.stop_on_exit = stop_on_exit
+        self.reply_timeout_s = reply_timeout_s
         self._events = events
         self._close_error = close_error
         self.sent: list[ServoCommand] = []
+        self.cancel_calls: int = 0
+        self.close_cancel_calls: list[bool] = []
         self.closed = False
 
     def __enter__(self) -> FakeServoSession:
@@ -346,7 +373,12 @@ class FakeServoSession:
         assert not self.closed
         self.sent.append(command)
 
-    def close(self) -> None:
+    def cancel(self) -> None:
+        self.cancel_calls += 1
+        self._events.append("servo.cancel")
+
+    def close(self, *, cancel: bool = False) -> None:
+        self.close_cancel_calls.append(cancel)
         if self.closed:
             return
         self.closed = True
@@ -485,6 +517,7 @@ class FakeRobotClient:
         *,
         ttl_s: float = 0.1,
         stop_on_exit: bool = True,
+        reply_timeout_s: float | None = None,
     ) -> FakeServoSession:
         sess = FakeServoSession(
             list(groups),
@@ -492,6 +525,7 @@ class FakeRobotClient:
             stop_on_exit=stop_on_exit,
             events=self.events,
             close_error=self._servo_close_error,
+            reply_timeout_s=reply_timeout_s,
         )
         self.servo_sessions.append(sess)
         self.events.append("client.servo_session")
@@ -1169,3 +1203,277 @@ def test_jsonl_input_sidecar_record_command_and_buffered_writes(
     assert arm_targets[1]["positions"] == pytest.approx([0.1, -0.2, 0.3])
     assert hand_targets[0]["group"] == "left_hand"
     assert hand_targets[0]["positions"] == pytest.approx([0.4, 0.5, 0.6])
+
+
+def test_f9_f11_f5_sink_delegates_directly_to_sdk_without_stub() -> None:
+    tp = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+    acq = FakeAcquisitionClient()
+    fake = FakeRobotClient(spec=_make_spec(), acquisition=acq)
+    sink = StatorControlSink(
+        target="localhost:50051",
+        rpc_timeout_s=4.5,
+        servo_reply_timeout_s=0.35,
+        client_factory=fake,
+    )
+    sink.connect()
+    try:
+        assert not hasattr(acq, "_stub")
+        assert sink.supports_live_sidecar is True
+
+        sink.start_recording(
+            run_id="ep_f9_f11",
+            traceparent=tp,
+            require_action_source=True,
+        )
+        method, kwargs = acq.calls[-1]
+        assert method == "start"
+        assert kwargs["trace_id"] == tp
+        assert kwargs["traceparent"] == tp
+        assert kwargs["require_action_source"] is True
+
+        cancel_cb = lambda _fn: None  # noqa: E731
+        chunks = [
+            SidecarChunk(
+                run_id="ep_f9_f11",
+                producer_id="stator_teleop",
+                stream_name="teleop_input.jsonl",
+                seq=0,
+                data=b'{"kind":"header"}\n',
+                eof=True,
+                sha256_hex=hashlib.sha256(b'{"kind":"header"}\n').hexdigest(),
+            )
+        ]
+        res = sink.stream_sidecar(
+            chunks, live=True, on_cancel_handle=cancel_cb, traceparent=tp
+        )
+        assert res["run_id"] == "ep_f9_f11"
+        s_method, s_kwargs = acq.calls[-1]
+        assert s_method == "stream_sidecar"
+        assert s_kwargs["live"] is True
+        assert s_kwargs["on_cancel_handle"] is cancel_cb
+        assert s_kwargs["traceparent"] == tp
+
+        sink.start_servo(("left_arm",), ttl_s=0.1)
+        assert fake.servo_sessions[-1].reply_timeout_s == pytest.approx(0.35)
+        sink.cancel_servo()
+        assert fake.servo_sessions[-1].cancel_calls == 1
+    finally:
+        sink.close()
+    assert fake.servo_sessions[-1].close_cancel_calls == [True]
+
+
+def test_f7_live_sidecar_drop_stats_and_local_fallback_in_session(
+    tmp_path: Path,
+) -> None:
+    import threading
+
+    from stator_teleop.core import (
+        TIANJI_SHARPA_PROFILE,
+        RecordingConfig,
+        RobotStateSnapshot,
+        SessionConfig,
+    )
+    from stator_teleop.session import TeleopSession
+    from stator_teleop.sink import LiveSidecarStream
+
+    # 1. LiveSidecarStream unit test: tracks lines_attempted/accepted/dropped/first_drop_seq
+    gate = threading.Event()
+    received_bytes = bytearray()
+
+    def _blocked_stream(chunks: Iterable[SidecarChunk]) -> dict[str, Any]:
+        gate.wait(timeout=2.0)
+        for ch in chunks:
+            received_bytes.extend(ch.data)
+        return {
+            "run_id": "ep_drop_unit",
+            "relative_path": "sidecars/op/teleop_input.jsonl",
+            "bytes_written": len(received_bytes),
+            "sha256_hex": hashlib.sha256(received_bytes).hexdigest(),
+        }
+
+    stream = LiveSidecarStream(
+        stream_fn=_blocked_stream,
+        run_id="ep_drop_unit",
+        producer_id="op",
+        max_queue_items=2,
+    )
+    assert stream.enqueue(b"line0\n") is True
+    assert stream.enqueue(b"line1\n") is True
+    assert stream.enqueue(b"line2\n") is False
+    assert stream.enqueue(b"line3\n") is False
+    snap = stream.stats()
+    assert snap["lines_attempted"] == 4
+    assert snap["lines_accepted"] == 2
+    assert snap["lines_dropped"] == 2
+    assert snap["dropped_chunks"] == 2
+    assert snap["first_drop_seq"] == 2
+    assert snap["complete"] is False
+    assert stream.dropped_chunks == 2
+    gate.set()
+    stream.start()
+    stream.finish(timeout_s=2.0)
+
+    # 2. TeleopSession: when dropped_chunks > 0 without local file -> reports incomplete in metadata_update & summary
+    class _LiveDropSink:
+        supports_live_sidecar = True
+        sidecar_producer_id = "teleop_f7"
+
+        def __init__(self) -> None:
+            self.stop_metadata_updates: list[dict[str, Any]] = []
+            self.uploaded_payloads: list[tuple[str, bytes]] = []
+            self.stream_aborted_or_finished = 0
+
+        def connect(self) -> None:
+            return None
+
+        def check_capabilities(self, *_a: Any, **_kw: Any) -> dict[str, Any]:
+            return {"ok": True, "issues": []}
+
+        def acquire_lease(self, **_kw: Any) -> int:
+            return 1
+
+        def release_lease(self, **_kw: Any) -> None:
+            return None
+
+        def observe(self, arm_groups: Sequence[str], _h: Any) -> RobotStateSnapshot:
+            return RobotStateSnapshot(
+                arm_poses={g: Pose("torso", 0.3, 0.0, 0.4) for g in arm_groups},
+                stamp_s=0.0,
+            )
+
+        def start_servo(self, *_a: Any, **_kw: Any) -> None:
+            return None
+
+        def send_servo(self, _cmd: Any) -> None:
+            return None
+
+        def stop(self, *_a: Any, **_kw: Any) -> None:
+            return None
+
+        def start_recording(
+            self, *, run_id: str | None = None, **_kw: Any
+        ) -> dict[str, Any]:
+            return {"run_id": run_id or "ep_f7", "status": "recording"}
+
+        def mark_recording(self, *_a: Any, **_kw: Any) -> dict[str, Any]:
+            return {"ok": True}
+
+        def stop_recording(
+            self, *, metadata_update: Mapping[str, Any] | None = None, **_kw: Any
+        ) -> dict[str, Any]:
+            self.stop_metadata_updates.append(dict(metadata_update or {}))
+            return {"ok": True, "status": "complete"}
+
+        def stream_sidecar(
+            self,
+            chunks: Iterable[SidecarChunk],
+            *,
+            live: bool = False,
+            on_cancel_handle: Any = None,
+        ) -> dict[str, Any]:
+            del live, on_cancel_handle
+            buf = bytearray()
+            rid = "ep_f7"
+            for ch in chunks:
+                rid = ch.run_id
+                buf.extend(ch.data)
+            self.stream_aborted_or_finished += 1
+            return {
+                "run_id": rid,
+                "relative_path": "sidecars/teleop_f7/teleop_input.jsonl",
+                "bytes_written": len(buf),
+                "sha256_hex": hashlib.sha256(buf).hexdigest(),
+            }
+
+        def upload_sidecar(
+            self,
+            *,
+            run_id: str,
+            payload: bytes,
+            stream_name: str = "teleop_input.jsonl",
+        ) -> dict[str, Any]:
+            self.uploaded_payloads.append((run_id, payload))
+            return {
+                "run_id": run_id,
+                "relative_path": f"sidecars/teleop_f7/{stream_name}",
+                "bytes_written": len(payload),
+                "sha256_hex": hashlib.sha256(payload).hexdigest(),
+            }
+
+        def close(self) -> None:
+            return None
+
+    # Case A: live-only (no local fallback file) with simulated producer drops
+    sink_a = _LiveDropSink()
+    sess_a = TeleopSession(
+        TIANJI_SHARPA_PROFILE,
+        SessionConfig(
+            recording=RecordingConfig(
+                enabled=False, sidecar_in_run_dir=True, stream_sidecar=True
+            )
+        ),
+        sink_a,
+    )
+    sess_a.start()
+    try:
+        sess_a.start_episode(run_id="ep_f7_live_only")
+        assert sess_a._live_sidecar is not None
+        with sess_a._live_sidecar._cond:
+            sess_a._live_sidecar._lines_attempted += 5
+            sess_a._live_sidecar._lines_dropped += 5
+            sess_a._live_sidecar._first_drop_seq = 1
+        sess_a.stop_episode(outcome="success")
+        meta_a = sink_a.stop_metadata_updates[-1]
+        assert meta_a["teleop_sidecar_dropped_chunks"] == 5
+        assert meta_a["teleop_sidecar_complete"] is False
+        assert meta_a["teleop_sidecar_stats"]["lines_dropped"] == 5
+        assert meta_a["teleop_sidecar_stats"]["first_drop_seq"] == 1
+        summary_a = sess_a.stats.recording_runs[-1]
+        assert summary_a["sidecar_dropped_chunks"] == 5
+        assert summary_a["sidecar_complete"] is False
+        assert sink_a.uploaded_payloads == []
+    finally:
+        sess_a.close()
+
+    # Case B: live + local sidecar_dir fallback when dropped_chunks > 0 -> prefers complete local file
+    sink_b = _LiveDropSink()
+    sidecar_dir = tmp_path / "local_sidecars"
+    sess_b = TeleopSession(
+        TIANJI_SHARPA_PROFILE,
+        SessionConfig(
+            recording=RecordingConfig(
+                enabled=False,
+                sidecar_dir=sidecar_dir,
+                sidecar_in_run_dir=True,
+                stream_sidecar=True,
+            )
+        ),
+        sink_b,
+    )
+    sess_b.start()
+    try:
+        sess_b.start_episode(run_id="ep_f7_fallback")
+        assert sess_b.sidecar is not None and sess_b.sidecar.path is not None
+        assert sess_b._live_sidecar is not None
+        sess_b.sidecar.write_trigger(TriggerEvent(kind="mark", stamp_s=1.23))
+        with sess_b._live_sidecar._cond:
+            sess_b._live_sidecar._lines_attempted += 3
+            sess_b._live_sidecar._lines_dropped += 3
+            sess_b._live_sidecar._first_drop_seq = 1
+        sess_b.stop_episode(outcome="success")
+
+        assert len(sink_b.uploaded_payloads) == 1
+        up_run_id, up_payload = sink_b.uploaded_payloads[0]
+        assert up_run_id == "ep_f7_fallback"
+        assert up_payload == (sidecar_dir / "ep_f7_fallback.jsonl").read_bytes()
+        meta_b = sink_b.stop_metadata_updates[-1]
+        assert meta_b["teleop_sidecar_dropped_chunks"] == 3
+        assert meta_b["teleop_sidecar_complete"] is True
+        assert meta_b["teleop_sidecar_stats"]["fallback_uploaded"] is True
+        assert meta_b["teleop_sidecar_sha256"] == hashlib.sha256(up_payload).hexdigest()
+        summary_b = sess_b.stats.recording_runs[-1]
+        assert summary_b["sidecar_dropped_chunks"] == 3
+        assert summary_b["sidecar_complete"] is True
+        assert summary_b["sidecar_stats"]["fallback_uploaded"] is True
+    finally:
+        sess_b.close()

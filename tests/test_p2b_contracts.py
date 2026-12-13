@@ -827,6 +827,7 @@ def test_c40_sink_propagates_traceparent_to_acquisition_and_stub_metadata() -> N
     method, kwargs = acq.calls[-1]
     assert method == "start"
     assert kwargs["trace_id"] == tp
+    assert kwargs["traceparent"] == tp
 
 
 def test_c40_cli_traceparent_flag_wires_into_recording_config(

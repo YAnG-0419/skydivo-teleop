@@ -83,6 +83,7 @@ class RecordingConfig:
     assignment_id: str | None = None
     scene_id: str | None = None
     traceparent: str | None = None
+    require_action_source: bool = True
 
     def __post_init__(self) -> None:
         if self.traceparent is not None:
