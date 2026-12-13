@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 import json
+import os
 from pathlib import Path
 import threading
 import time
@@ -18,6 +19,18 @@ from stator_teleop.core import (
     TriggerEvent,
 )
 
+SIDECAR_SCHEMA_VERSION = "teleop.sidecar.v1"
+DEFAULT_RUN_DIR_SIDECAR_FILENAME = "teleop_input.jsonl"
+_LINUX_BOOT_ID_PATH = Path("/proc/sys/kernel/random/boot_id")
+
+
+def _read_host_boot_id() -> str | None:
+    try:
+        raw = _LINUX_BOOT_ID_PATH.read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+    return raw or None
+
 
 class JsonlInputSidecar:
     """Lightweight pure-Python JSONL recorder for raw operator inputs."""
@@ -28,22 +41,38 @@ class JsonlInputSidecar:
         *,
         run_id: str,
         metadata: Mapping[str, Any] | None = None,
+        episode_uuid: str | None = None,
+        overwrite: bool = False,
     ) -> None:
+        if not isinstance(run_id, str) or not run_id.strip():
+            raise ValueError("run_id must be a non-empty string")
         self._path = Path(path)
         self._run_id = run_id
+        self._episode_uuid = episode_uuid
         self._lock = threading.Lock()
         self._path.parent.mkdir(parents=True, exist_ok=True)
-        self._fh: TextIO | None = self._path.open("w", encoding="utf-8")
-        self._write_record(
-            {
-                "kind": "header",
-                "run_id": run_id,
-                "unix_wall_s": time.time(),
-                "monotonic_s": time.monotonic(),
-                "metadata": dict(metadata) if metadata is not None else {},
-            }
-        )
-        self.flush()
+        mode = "w" if overwrite else "x"
+        self._fh: TextIO | None = self._path.open(mode, encoding="utf-8")
+        try:
+            self._write_record(
+                {
+                    "kind": "header",
+                    "schema_version": SIDECAR_SCHEMA_VERSION,
+                    "run_id": run_id,
+                    "unix_wall_s": time.time(),
+                    "monotonic_s": time.monotonic(),
+                    "host_boot_id": _read_host_boot_id(),
+                    "episode_uuid": episode_uuid,
+                    "metadata": dict(metadata) if metadata is not None else {},
+                }
+            )
+            self.flush()
+        except Exception:
+            fh = self._fh
+            self._fh = None
+            if fh is not None:
+                fh.close()
+            raise
 
     @property
     def path(self) -> Path:
@@ -52,6 +81,10 @@ class JsonlInputSidecar:
     @property
     def run_id(self) -> str:
         return self._run_id
+
+    @property
+    def episode_uuid(self) -> str | None:
+        return self._episode_uuid
 
     @property
     def closed(self) -> bool:
@@ -205,5 +238,13 @@ class JsonlInputSidecar:
             fh = self._fh
             self._fh = None
             if fh is not None:
-                fh.flush()
-                fh.close()
+                try:
+                    fh.flush()
+                    try:
+                        fd = fh.fileno()
+                    except (AttributeError, OSError, ValueError):
+                        fd = None
+                    if fd is not None:
+                        os.fsync(fd)
+                finally:
+                    fh.close()

@@ -1,0 +1,530 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://litchibot.top/schemas/stator-teleop/teleop_sidecar_v1.schema.json",
+  "title": "Stator Teleop Input Sidecar Record v1 (teleop.sidecar.v1)",
+  "description": "Authoritative JSONL record schema for raw operator inputs, triggers, and dispatched teleop targets emitted by stator-teleop JsonlInputSidecar. Line 1 of every sidecar file MUST be a HeaderRecord with schema_version='teleop.sidecar.v1'.",
+  "type": "object",
+  "required": [
+    "kind"
+  ],
+  "properties": {
+    "kind": {
+      "type": "string",
+      "enum": [
+        "header",
+        "arm",
+        "arm_joint",
+        "hand",
+        "human_hand",
+        "trigger",
+        "arm_target",
+        "hand_target"
+      ]
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "kind": {
+            "const": "header"
+          }
+        },
+        "required": [
+          "kind"
+        ]
+      },
+      "then": {
+        "$ref": "#/$defs/HeaderRecord"
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "kind": {
+            "const": "arm"
+          }
+        },
+        "required": [
+          "kind"
+        ]
+      },
+      "then": {
+        "$ref": "#/$defs/ArmRecord"
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "kind": {
+            "const": "arm_joint"
+          }
+        },
+        "required": [
+          "kind"
+        ]
+      },
+      "then": {
+        "$ref": "#/$defs/ArmJointRecord"
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "kind": {
+            "const": "hand"
+          }
+        },
+        "required": [
+          "kind"
+        ]
+      },
+      "then": {
+        "$ref": "#/$defs/HandRecord"
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "kind": {
+            "const": "human_hand"
+          }
+        },
+        "required": [
+          "kind"
+        ]
+      },
+      "then": {
+        "$ref": "#/$defs/HumanHandRecord"
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "kind": {
+            "const": "trigger"
+          }
+        },
+        "required": [
+          "kind"
+        ]
+      },
+      "then": {
+        "$ref": "#/$defs/TriggerRecord"
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "kind": {
+            "const": "arm_target"
+          }
+        },
+        "required": [
+          "kind"
+        ]
+      },
+      "then": {
+        "$ref": "#/$defs/ArmTargetRecord"
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "kind": {
+            "const": "hand_target"
+          }
+        },
+        "required": [
+          "kind"
+        ]
+      },
+      "then": {
+        "$ref": "#/$defs/HandTargetRecord"
+      }
+    }
+  ],
+  "$defs": {
+    "ArmSide": {
+      "type": "string",
+      "enum": [
+        "left",
+        "right"
+      ]
+    },
+    "Pose": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "frame_id",
+        "x",
+        "y",
+        "z",
+        "qx",
+        "qy",
+        "qz",
+        "qw"
+      ],
+      "properties": {
+        "frame_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "x": {
+          "type": "number"
+        },
+        "y": {
+          "type": "number"
+        },
+        "z": {
+          "type": "number"
+        },
+        "qx": {
+          "type": "number"
+        },
+        "qy": {
+          "type": "number"
+        },
+        "qz": {
+          "type": "number"
+        },
+        "qw": {
+          "type": "number"
+        }
+      }
+    },
+    "HeaderRecord": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": [
+        "kind",
+        "schema_version",
+        "run_id",
+        "unix_wall_s",
+        "monotonic_s",
+        "metadata"
+      ],
+      "properties": {
+        "kind": {
+          "const": "header"
+        },
+        "schema_version": {
+          "type": "string",
+          "const": "teleop.sidecar.v1"
+        },
+        "run_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "unix_wall_s": {
+          "type": "number"
+        },
+        "monotonic_s": {
+          "type": "number"
+        },
+        "host_boot_id": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Linux kernel boot UUID from /proc/sys/kernel/random/boot_id, or null on non-Linux hosts."
+        },
+        "episode_uuid": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Optional globally unique episode UUID assigned by the workcell recorder."
+        },
+        "metadata": {
+          "type": "object"
+        }
+      }
+    },
+    "ArmRecord": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": [
+        "kind",
+        "side",
+        "stamp_s",
+        "gripped",
+        "pose"
+      ],
+      "properties": {
+        "kind": {
+          "const": "arm"
+        },
+        "side": {
+          "$ref": "#/$defs/ArmSide"
+        },
+        "stamp_s": {
+          "type": "number"
+        },
+        "gripped": {
+          "type": "boolean"
+        },
+        "raw_grip": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "pose": {
+          "$ref": "#/$defs/Pose"
+        }
+      }
+    },
+    "ArmJointRecord": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": [
+        "kind",
+        "side",
+        "stamp_s",
+        "gripped",
+        "joint_names",
+        "positions"
+      ],
+      "properties": {
+        "kind": {
+          "const": "arm_joint"
+        },
+        "side": {
+          "$ref": "#/$defs/ArmSide"
+        },
+        "stamp_s": {
+          "type": "number"
+        },
+        "gripped": {
+          "type": "boolean"
+        },
+        "joint_names": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "positions": {
+          "type": "array",
+          "items": {
+            "type": "number"
+          }
+        },
+        "gripper": {
+          "type": [
+            "number",
+            "null"
+          ]
+        }
+      }
+    },
+    "HandRecord": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": [
+        "kind",
+        "side",
+        "stamp_s",
+        "joint_names",
+        "positions"
+      ],
+      "properties": {
+        "kind": {
+          "const": "hand"
+        },
+        "side": {
+          "$ref": "#/$defs/ArmSide"
+        },
+        "stamp_s": {
+          "type": "number"
+        },
+        "joint_names": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "positions": {
+          "type": "array",
+          "items": {
+            "type": "number"
+          }
+        }
+      }
+    },
+    "HumanHandRecord": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": [
+        "kind",
+        "side",
+        "stamp_s",
+        "schema_id",
+        "frame_id",
+        "keypoint_names",
+        "positions"
+      ],
+      "properties": {
+        "kind": {
+          "const": "human_hand"
+        },
+        "side": {
+          "$ref": "#/$defs/ArmSide"
+        },
+        "stamp_s": {
+          "type": "number"
+        },
+        "schema_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "frame_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "keypoint_names": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "positions": {
+          "type": "array",
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "number"
+            },
+            "minItems": 3,
+            "maxItems": 3
+          }
+        },
+        "orientations_xyzw": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "number"
+            },
+            "minItems": 4,
+            "maxItems": 4
+          }
+        }
+      }
+    },
+    "TriggerRecord": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": [
+        "kind",
+        "trigger_kind",
+        "stamp_s",
+        "source",
+        "payload"
+      ],
+      "properties": {
+        "kind": {
+          "const": "trigger"
+        },
+        "trigger_kind": {
+          "type": "string",
+          "minLength": 1
+        },
+        "stamp_s": {
+          "type": "number"
+        },
+        "side": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "enum": [
+            "left",
+            "right",
+            null
+          ]
+        },
+        "source": {
+          "type": "string"
+        },
+        "payload": {
+          "type": "object"
+        }
+      }
+    },
+    "ArmTargetRecord": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": [
+        "kind",
+        "group",
+        "stamp_s"
+      ],
+      "oneOf": [
+        {
+          "required": [
+            "pose"
+          ]
+        },
+        {
+          "required": [
+            "positions"
+          ]
+        }
+      ],
+      "properties": {
+        "kind": {
+          "const": "arm_target"
+        },
+        "group": {
+          "type": "string",
+          "minLength": 1
+        },
+        "stamp_s": {
+          "type": "number"
+        },
+        "pose": {
+          "$ref": "#/$defs/Pose"
+        },
+        "positions": {
+          "type": "array",
+          "items": {
+            "type": "number"
+          }
+        }
+      }
+    },
+    "HandTargetRecord": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": [
+        "kind",
+        "group",
+        "stamp_s",
+        "positions"
+      ],
+      "properties": {
+        "kind": {
+          "const": "hand_target"
+        },
+        "group": {
+          "type": "string",
+          "minLength": 1
+        },
+        "stamp_s": {
+          "type": "number"
+        },
+        "positions": {
+          "type": "array",
+          "items": {
+            "type": "number"
+          }
+        }
+      }
+    }
+  }
+}

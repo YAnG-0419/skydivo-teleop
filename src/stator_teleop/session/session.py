@@ -4,7 +4,9 @@ from collections import deque
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, field, replace
+import inspect
 import logging
+import os
 from pathlib import Path
 import threading
 import time
@@ -19,6 +21,7 @@ from stator_teleop.core import (
     ArmTelemetry,
     ConnectionState,
     EmbodimentProfile,
+    EpisodeKind,
     EpisodeOutcome,
     EventEntry,
     EventLevel,
@@ -29,6 +32,7 @@ from stator_teleop.core import (
     LoopTelemetry,
     OneEuroConfig,
     Pose,
+    RetentionPolicy,
     ServoTelemetry,
     SessionConfig,
     SessionPhase,
@@ -43,9 +47,113 @@ from stator_teleop.mapping import (
     JointArmMapper,
     resolve_hand_retargeter,
 )
-from stator_teleop.sink import ControlSink, JsonlInputSidecar, is_transport_error
+from stator_teleop.session.control_bridge import (
+    DEFAULT_HOLD_TIMEOUT_S,
+    SessionControlBridge,
+    utc_now_rfc3339,
+)
+from stator_teleop.sink import (
+    DEFAULT_RUN_DIR_SIDECAR_FILENAME,
+    ControlSink,
+    JsonlInputSidecar,
+    is_transport_error,
+)
 
 logger = logging.getLogger(__name__)
+
+
+def _normalize_action_sources(
+    action_sources: Any,
+) -> dict[str, Mapping[str, Any]] | None:
+    if isinstance(action_sources, Mapping):
+        normalized: dict[str, Mapping[str, Any]] = {}
+        for key, value in action_sources.items():
+            if isinstance(value, Mapping):
+                normalized[str(key)] = value
+        return normalized
+    if isinstance(action_sources, Sequence) and not isinstance(
+        action_sources, (str, bytes)
+    ):
+        normalized = {}
+        for item in action_sources:
+            if not isinstance(item, Mapping):
+                continue
+            name = item.get("group") or item.get("name")
+            if isinstance(name, str) and name.strip():
+                normalized[name.strip()] = item
+        return normalized
+    return None
+
+
+def _entry_has_ros_action_topic(entry: Mapping[str, Any]) -> bool:
+    if entry.get("needs_sidecar") is True:
+        return False
+    if entry.get("has_ros_action_topic") is True:
+        return True
+    for key in (
+        "target_pose_topic",
+        "command_topic",
+        "action_topic",
+        "joint_trajectory_topic",
+    ):
+        val = entry.get(key)
+        if isinstance(val, str) and val.strip():
+            return True
+    topics = entry.get("action_topics")
+    if isinstance(topics, Sequence) and not isinstance(topics, (str, bytes)):
+        if any(isinstance(t, str) and t.strip() for t in topics):
+            return True
+    return False
+
+
+def check_cartesian_action_sources(
+    profile: EmbodimentProfile,
+    *,
+    sidecar_enabled: bool,
+    action_sources: Any = None,
+) -> list[str]:
+    """Return preflight warnings when Cartesian arms risk unrecorded actions.
+
+    When an arm group uses ``control_space == "cartesian"`` and teleop sidecar
+    recording is disabled (or unavailable), verifies whether workcell
+    ``action_sources`` declares a ROS action topic (``target_pose_topic`` or
+    ``command_topic``). Returns human-readable warnings for each uncovered
+    Cartesian arm group.
+    """
+    cartesian_groups = [
+        arm.group for arm in profile.arms.values() if arm.control_space == "cartesian"
+    ]
+    if not cartesian_groups or sidecar_enabled:
+        return []
+
+    by_group = _normalize_action_sources(action_sources)
+    warnings: list[str] = []
+    for group in cartesian_groups:
+        if by_group is None:
+            warnings.append(
+                f"Cartesian arm group {group!r} has sidecar recording disabled "
+                "and workcell action_sources did not confirm a ROS "
+                "target_pose_topic/command_topic; enable --sidecar-in-run-dir "
+                "or --sidecar-dir to avoid missing Cartesian actions in Bronze."
+            )
+            continue
+        entry = by_group.get(group)
+        if entry is None:
+            warnings.append(
+                f"Cartesian arm group {group!r} has sidecar recording disabled "
+                "and is missing from workcell action_sources; enable "
+                "--sidecar-in-run-dir or --sidecar-dir or configure a ROS "
+                "target_pose_topic/command_topic."
+            )
+            continue
+        if not _entry_has_ros_action_topic(entry):
+            warnings.append(
+                f"Cartesian arm group {group!r} has sidecar recording disabled "
+                "and workcell declares no ROS target_pose_topic/command_topic "
+                "(Cartesian actions will not be captured in Bronze); enable "
+                "--sidecar-in-run-dir or --sidecar-dir."
+            )
+    return warnings
 
 
 def _trace_scope_cm(trace_id: str) -> AbstractContextManager[str]:
@@ -84,6 +192,30 @@ def _sides_from_arm_tools(tool_names: Sequence[str]) -> tuple[ArmSide, ...]:
             if side not in sides:
                 sides.append(side)
     return tuple(sides)
+
+
+def _is_run_dir_sentinel(sidecar_dir: Path | str | None) -> bool:
+    return sidecar_dir is not None and str(sidecar_dir).strip() == "run_dir"
+
+
+def _is_local_writable_dir(path: Path) -> bool:
+    return path.is_dir() and os.access(path, os.W_OK)
+
+
+def _sink_accepts_kwarg(fn: Any, kwarg: str) -> bool:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    for param in sig.parameters.values():
+        if param.kind is inspect.Parameter.VAR_KEYWORD:
+            return True
+        if param.name == kwarg and param.kind in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        ):
+            return True
+    return False
 
 
 @dataclass(frozen=True, slots=True)
@@ -263,9 +395,26 @@ class TeleopSession:
         self.phase: SessionPhase = "idle"
         self.recording_active: bool = False
         self.active_run_id: str | None = None
+        self.active_episode_uuid: str | None = None
         self.sidecar: JsonlInputSidecar | None = None
+        self._active_sidecar_manifest_path: str | None = None
+        self._active_sidecar_origin: str | None = None
+        self._clear_start_sidecar_path: bool = False
+        self._interrupted_run_id: str | None = None
         self.stats = SessionStats()
         self._closed: bool = False
+
+        self._hold_lock = threading.Lock()
+        self._hold_confirmed_event = threading.Event()
+        self._hold_requested: bool = False
+        self._held: bool = False
+        self._hold_applied: bool = False
+        self._hold_reason: str | None = None
+        self._hold_request_id: str | None = None
+        self._motion_stopped: bool = True
+        self._hold_updated_at: str = utc_now_rfc3339()
+        self._hold_confirmed_at: str | None = None
+        self._control_bridge: SessionControlBridge | None = None
 
         self._telemetry_lock = threading.Lock()
         self._worker_lock = threading.Lock()
@@ -287,7 +436,9 @@ class TeleopSession:
         self._tool_thread: threading.Thread | None = None
         self._tool_result: _ToolActionResult | None = None
         self._marker_cond = threading.Condition()
-        self._marker_queue: deque[tuple[str, dict[str, Any], str] | None] = deque()
+        self._marker_queue: deque[
+            tuple[str, dict[str, Any], str, str | None] | None
+        ] = deque()
         self._marker_in_flight: int = 0
         self._marker_thread: threading.Thread | None = None
         self._marker_stopped: bool = False
@@ -347,6 +498,238 @@ class TeleopSession:
     def pending_action(self) -> str | None:
         return self._pending_action
 
+    @property
+    def held(self) -> bool:
+        with self._hold_lock:
+            return self._held
+
+    @property
+    def motion_stopped(self) -> bool:
+        with self._hold_lock:
+            if (
+                self.phase in ("idle", "stopped")
+                or self._connection_state != "connected"
+            ):
+                return True
+            return self._motion_stopped
+
+    @property
+    def control_bridge(self) -> SessionControlBridge | None:
+        return self._control_bridge
+
+    def _set_motion_stopped(self, stopped: bool) -> None:
+        with self._hold_lock:
+            if self._motion_stopped != stopped:
+                self._motion_stopped = stopped
+                self._hold_updated_at = utc_now_rfc3339()
+
+    def control_status(self) -> dict[str, Any]:
+        """Return thread-safe session control status for litchi.teleop.session_control.v1."""
+        with self._hold_lock:
+            held = self._held
+            motion_stopped = (
+                True
+                if self.phase in ("idle", "stopped")
+                or self._connection_state != "connected"
+                else self._motion_stopped
+            )
+            updated_at = self._hold_updated_at
+        return {
+            "ok": True,
+            "held": held,
+            "motion_stopped": motion_stopped,
+            "recording_active": self.recording_active,
+            "active_run_id": self.active_run_id,
+            "active_episode_uuid": self.active_episode_uuid,
+            "updated_at": updated_at,
+        }
+
+    def request_hold(
+        self,
+        *,
+        reason: str | None = None,
+        request_id: str | None = None,
+        timeout_s: float = DEFAULT_HOLD_TIMEOUT_S,
+    ) -> dict[str, Any]:
+        """Request a confirmed PackML workflow pause and wait for step() acknowledgement.
+
+        Safe to call from background HTTP handler threads; never blocks inside ``step()``.
+        Idempotent when already held with motion stopped.
+        """
+        with self._hold_lock:
+            if self._held and self._motion_stopped:
+                confirmed_at = self._hold_confirmed_at or self._hold_updated_at
+                return {
+                    "ok": True,
+                    "held": True,
+                    "motion_stopped": True,
+                    "confirmed_at": confirmed_at,
+                    "recording_active": self.recording_active,
+                    "active_run_id": self.active_run_id,
+                }
+
+            was_requested = self._hold_requested
+            self._hold_requested = True
+            self._hold_reason = reason
+            self._hold_request_id = request_id
+            if not was_requested:
+                self._hold_confirmed_event.clear()
+
+            needs_loop_ack = (
+                self.phase == "running"
+                and self._connection_state == "connected"
+                and not self._closed
+            )
+            idle_or_stopped = self.phase in ("idle", "stopped") or self._closed
+            if not needs_loop_ack:
+                if idle_or_stopped:
+                    self._clutch_all_locally()
+                now_rfc = utc_now_rfc3339()
+                self._held = True
+                self._hold_applied = True
+                self._motion_stopped = True
+                self._hold_updated_at = now_rfc
+                self._hold_confirmed_at = now_rfc
+                self._hold_confirmed_event.set()
+                rec_active = self.recording_active
+                run_id = self.active_run_id
+            else:
+                now_rfc = ""
+                rec_active = False
+                run_id = None
+
+        if not needs_loop_ack:
+            if rec_active:
+                marker_payload: dict[str, Any] = {"reason": reason or ""}
+                if request_id is not None:
+                    marker_payload["request_id"] = request_id
+                self._emit_recording_marker("session_held", marker_payload)
+            self._record_event(
+                "WARN",
+                "control",
+                f"Session held ({reason or 'external_request'})",
+            )
+            return {
+                "ok": True,
+                "held": True,
+                "motion_stopped": True,
+                "confirmed_at": now_rfc,
+                "recording_active": rec_active,
+                "active_run_id": run_id,
+            }
+
+        confirmed = self._hold_confirmed_event.wait(timeout=max(0.0, float(timeout_s)))
+        with self._hold_lock:
+            if confirmed and self._held and self._motion_stopped:
+                confirmed_at = self._hold_confirmed_at or self._hold_updated_at
+                return {
+                    "ok": True,
+                    "held": True,
+                    "motion_stopped": True,
+                    "confirmed_at": confirmed_at,
+                    "recording_active": self.recording_active,
+                    "active_run_id": self.active_run_id,
+                }
+            return {
+                "ok": False,
+                "held": False,
+                "motion_stopped": False,
+                "error": (
+                    f"timed out after {timeout_s:.3g}s waiting for teleop "
+                    "control loop to confirm hold"
+                ),
+            }
+
+    def request_resume(
+        self,
+        *,
+        reason: str | None = None,
+        request_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Clear a PackML workflow hold while keeping clutches disengaged until re-engaged."""
+        with self._hold_lock:
+            was_held = self._held or self._hold_requested
+            self._hold_requested = False
+            self._held = False
+            self._hold_applied = False
+            self._hold_reason = None
+            self._hold_request_id = None
+            self._hold_confirmed_event.clear()
+            now_rfc = utc_now_rfc3339()
+            self._hold_updated_at = now_rfc
+            rec_active = self.recording_active
+            run_id = self.active_run_id
+
+        if was_held:
+            if rec_active:
+                marker_payload: dict[str, Any] = {"reason": reason or ""}
+                if request_id is not None:
+                    marker_payload["request_id"] = request_id
+                self._emit_recording_marker("session_resumed", marker_payload)
+            self._record_event(
+                "INFO",
+                "control",
+                f"Session resumed ({reason or 'external_request'}) — re-engage clutch to move",
+            )
+
+        return {
+            "ok": True,
+            "held": False,
+            "confirmed_at": now_rfc,
+            "recording_active": rec_active,
+            "active_run_id": run_id,
+        }
+
+    def _apply_hold_in_step(self, tick_s: float) -> None:
+        """Apply a pending hold request on the control-loop thread without blocking."""
+        with self._hold_lock:
+            if self._hold_applied:
+                self._held = True
+                self._motion_stopped = True
+                self._hold_confirmed_event.set()
+                return
+            reason = self._hold_reason
+            request_id = self._hold_request_id
+            was_motion_stopped = self._motion_stopped
+
+        was_active = (
+            (not was_motion_stopped)
+            or self.clutch_engaged
+            or any(self._hand_active.values())
+        )
+        self._clutch_all_locally()
+        with self._telemetry_lock:
+            self._hand_active = {side: False for side in self.profile.hands}
+
+        if was_active and self._connection_state == "connected":
+            stop_groups = self._active_groups()
+            try:
+                self.sink.stop("controlled_stop", groups=stop_groups or None)
+            except Exception as exc:
+                self._handle_sink_error(exc, tick_s=tick_s, context="hold_stop")
+
+        if self.recording_active:
+            marker_payload: dict[str, Any] = {"reason": reason or ""}
+            if request_id is not None:
+                marker_payload["request_id"] = request_id
+            self._emit_recording_marker("session_held", marker_payload)
+
+        self._record_event(
+            "WARN",
+            "control",
+            f"Session held ({reason or 'external_request'})",
+        )
+
+        with self._hold_lock:
+            if self._hold_requested:
+                now_rfc = utc_now_rfc3339()
+                self._held = True
+                self._hold_applied = True
+                self._motion_stopped = True
+                self._hold_updated_at = now_rfc
+                self._hold_confirmed_at = now_rfc
+                self._hold_confirmed_event.set()
+
     def _sink_list_tools(self) -> tuple[str, ...]:
         list_fn = getattr(self.sink, "list_tools", None)
         if not callable(list_fn):
@@ -382,6 +765,102 @@ class TeleopSession:
     def _sink_lease_error(self) -> Exception | None:
         err = getattr(self.sink, "lease_error", None)
         return err if isinstance(err, Exception) else None
+
+    def _sink_mark_recording(
+        self,
+        kind: str,
+        payload: Mapping[str, Any] | None = None,
+        *,
+        expected_run_id: str | None = None,
+    ) -> dict[str, Any]:
+        fn = self.sink.mark_recording
+        if expected_run_id is not None and _sink_accepts_kwarg(fn, "expected_run_id"):
+            return fn(kind, payload, expected_run_id=expected_run_id)
+        return fn(kind, payload)
+
+    def _sink_stop_recording(
+        self,
+        *,
+        outcome: EpisodeOutcome | None = None,
+        outcome_reason: str | None = None,
+        tags_update: Mapping[str, str] | None = None,
+        metadata_update: Mapping[str, Any] | None = None,
+        expected_run_id: str | None = None,
+        episode_kind: EpisodeKind | None = None,
+        contains_recovery: bool | None = None,
+        failure_mode: str | None = None,
+        retention_policy: RetentionPolicy | None = None,
+        assignment_id: str | None = None,
+    ) -> dict[str, Any]:
+        fn = self.sink.stop_recording
+        kwargs: dict[str, Any] = {
+            "outcome": outcome,
+            "outcome_reason": outcome_reason,
+            "metadata_update": metadata_update,
+        }
+        if tags_update is not None:
+            kwargs["tags_update"] = tags_update
+        optional_fields: dict[str, Any] = {
+            "expected_run_id": expected_run_id,
+            "episode_kind": episode_kind,
+            "contains_recovery": contains_recovery,
+            "failure_mode": failure_mode,
+            "retention_policy": retention_policy,
+            "assignment_id": assignment_id,
+        }
+        for key, value in optional_fields.items():
+            if value is not None and _sink_accepts_kwarg(fn, key):
+                kwargs[key] = value
+        return fn(**kwargs)
+
+    def _sink_status_recording(self) -> dict[str, Any] | None:
+        status_fn = getattr(self.sink, "status_recording", None)
+        if not callable(status_fn):
+            return None
+        result = status_fn()
+        return dict(result) if isinstance(result, Mapping) else None
+
+    def _cleanup_orphaned_recording(self, interrupted_run_id: str) -> None:
+        try:
+            status = self._sink_status_recording()
+        except Exception as exc:
+            logger.warning(
+                "Reconnect recorder.status check failed for %s: %s",
+                interrupted_run_id,
+                exc,
+            )
+            return
+        if not status or not bool(status.get("recording")):
+            return
+        remote_run_id = status.get("active_run_id") or status.get("run_id")
+        if remote_run_id != interrupted_run_id:
+            return
+        try:
+            self._sink_stop_recording(
+                outcome="aborted",
+                outcome_reason="transport_disconnect",
+                expected_run_id=interrupted_run_id,
+            )
+            self._record_event(
+                "WARN",
+                "recorder",
+                f"Stopped orphaned remote recording {interrupted_run_id} after reconnect",
+            )
+            logger.warning(
+                "Stopped orphaned remote recording %s after reconnect",
+                interrupted_run_id,
+            )
+        except Exception as exc:
+            logger.warning(
+                "Failed to stop orphaned remote recording %s after reconnect: %s",
+                interrupted_run_id,
+                exc,
+            )
+            self._record_event(
+                "WARN",
+                "recorder",
+                f"Failed to stop orphaned recording {interrupted_run_id}: {exc}",
+            )
 
     def _matching_arm_tools(self, suffix: str) -> tuple[str, ...]:
         return tuple(
@@ -432,6 +911,7 @@ class TeleopSession:
             self._next_retry_mono = None
         if self.phase != "stopped":
             self.phase = "connecting"
+            self._set_motion_stopped(True)
         trace_id = self._ensure_trace_id()
         thread = threading.Thread(
             target=self._connect_worker,
@@ -520,7 +1000,7 @@ class TeleopSession:
                 self._available_tools = result.tools
                 self._free_drive_active = False
             self.phase = "running"
-            if was_reconnect or self.config.start_clutched:
+            if was_reconnect or self.config.start_clutched or self._hold_requested:
                 self._clutch_all_locally()
             verb = "Reconnected" if was_reconnect else "Connected"
             self._record_event(
@@ -536,6 +1016,10 @@ class TeleopSession:
                 result.lease_epoch,
                 len(result.tools),
             )
+            if was_reconnect and self._interrupted_run_id is not None:
+                orphaned_run_id = self._interrupted_run_id
+                self._interrupted_run_id = None
+                self._cleanup_orphaned_recording(orphaned_run_id)
             if (
                 not was_reconnect
                 and self.config.recording.enabled
@@ -556,6 +1040,7 @@ class TeleopSession:
             self._next_retry_at = tick_s + retry_s
             self._next_retry_mono = time.monotonic() + retry_s
         self.phase = "connecting"
+        self._set_motion_stopped(True)
         self._record_event(
             "WARN",
             "connection",
@@ -758,6 +1243,7 @@ class TeleopSession:
             return
         self._clutch_all_locally()
         if self.recording_active:
+            interrupted_run_id = self.active_run_id
             self._discard_queued_markers()
             if self.sidecar is not None:
                 try:
@@ -765,8 +1251,13 @@ class TeleopSession:
                 except Exception:
                     pass
                 self.sidecar = None
+            self._active_sidecar_manifest_path = None
+            self._active_sidecar_origin = None
+            self._clear_start_sidecar_path = False
+            self._interrupted_run_id = interrupted_run_id
             self.recording_active = False
             self.active_run_id = None
+            self.active_episode_uuid = None
             with self._telemetry_lock:
                 self._recording_started_monotonic_s = None
             self._record_event(
@@ -789,6 +1280,7 @@ class TeleopSession:
             self._pending_action = None
             self._hand_active = {side: False for side in self.profile.hands}
         self.phase = "connecting"
+        self._set_motion_stopped(True)
         self._record_event(
             "ERROR",
             "connection",
@@ -903,10 +1395,12 @@ class TeleopSession:
                 item = self._marker_queue.popleft()
             if item is None:
                 return
-            kind, data, trace_id = item
+            kind, data, trace_id, expected_run_id = item
             try:
                 with _trace_scope_cm(trace_id):
-                    self.sink.mark_recording(kind, data)
+                    self._sink_mark_recording(
+                        kind, data, expected_run_id=expected_run_id
+                    )
             except Exception as exc:
                 logger.warning("Failed to emit recording marker %r: %s", kind, exc)
                 self._record_event(
@@ -926,6 +1420,7 @@ class TeleopSession:
         if not self.recording_active or self._connection_state != "connected":
             return
         trace_id = self._ensure_trace_id()
+        expected_run_id = self.active_run_id
         data = dict(payload or {})
         with self._marker_cond:
             if self._marker_stopped:
@@ -938,7 +1433,7 @@ class TeleopSession:
                 )
                 return
             self._ensure_marker_worker_locked()
-            self._marker_queue.append((kind, data, trace_id))
+            self._marker_queue.append((kind, data, trace_id, expected_run_id))
             self._marker_in_flight += 1
             self._marker_cond.notify_all()
 
@@ -955,7 +1450,7 @@ class TeleopSession:
     def _discard_queued_markers(self) -> None:
         with self._marker_cond:
             dropped = 0
-            kept: deque[tuple[str, dict[str, Any], str] | None] = deque()
+            kept: deque[tuple[str, dict[str, Any], str, str | None] | None] = deque()
             for item in self._marker_queue:
                 if item is None:
                     kept.append(None)
@@ -995,6 +1490,18 @@ class TeleopSession:
         for trigger in self._triggers:
             trigger.start()
 
+        if self.config.control_socket is not None and self._control_bridge is None:
+            bridge = SessionControlBridge(
+                self,
+                socket_path=self.config.control_socket,
+            )
+            try:
+                bridge.start()
+            except Exception:
+                self._close_local_adapters()
+                raise
+            self._control_bridge = bridge
+
         if self.config.wait_for_server:
             with self._telemetry_lock:
                 self._connection_state = "connecting"
@@ -1005,6 +1512,7 @@ class TeleopSession:
                 self._free_drive_active = False
                 self._pending_action = None
             self.phase = "connecting"
+            self._set_motion_stopped(True)
             self._record_event(
                 "INFO",
                 "session",
@@ -1033,6 +1541,9 @@ class TeleopSession:
             if active_groups:
                 self.sink.start_servo(active_groups, ttl_s=self.config.servo_ttl_s)
         except Exception:
+            if self._control_bridge is not None:
+                self._control_bridge.close()
+                self._control_bridge = None
             self._close_local_adapters()
             raise
 
@@ -1307,6 +1818,18 @@ class TeleopSession:
             )
             return True
 
+        if (self._hold_requested or self._held) and kind in (
+            "clutch_hold",
+            "clutch_toggle",
+            "left_clutch_toggle",
+            "right_clutch_toggle",
+            "hand_clutch_toggle",
+        ):
+            self._record_event(
+                "WARN", source, "Session is held; resume before engaging clutches"
+            )
+            return True
+
         if kind == "episode_start" or (
             kind == "record_toggle" and not self.recording_active
         ):
@@ -1438,9 +1961,10 @@ class TeleopSession:
                     if mapper.state == "engaged":
                         mapper.begin_align()
                 if self.recording_active:
-                    self.sink.mark_recording(
+                    self._sink_mark_recording(
                         "takeover",
                         {"source": event.source, "lease_epoch": epoch},
+                        expected_run_id=self.active_run_id,
                     )
             except Exception as exc:
                 self._handle_sink_error(exc, tick_s=now_s, context="takeover")
@@ -1618,6 +2142,7 @@ class TeleopSession:
                         return None
 
             if self._connection_state != "connected":
+                self._set_motion_stopped(True)
                 if self._arm_input is not None:
                     self._arm_input.poll(tick_s)
                 if self._hand_input is not None:
@@ -1628,6 +2153,14 @@ class TeleopSession:
                     and tick_s >= self._next_retry_at
                 ):
                     self._launch_connect_worker()
+                return TeleopCommand()
+
+            if self._hold_requested:
+                self._apply_hold_in_step(tick_s)
+                if self._arm_input is not None:
+                    self._arm_input.poll(tick_s)
+                if self._hand_input is not None:
+                    self._hand_input.poll(tick_s)
                 return TeleopCommand()
 
             arm_targets: dict[str, Pose] = {}
@@ -1871,9 +2404,14 @@ class TeleopSession:
                         return TeleopCommand()
                     return None
                 self.stats.commands_sent += 1
+                self._set_motion_stopped(False)
                 if self.sidecar is not None and not self.sidecar.closed:
                     self.sidecar.record_command(tick_s, cmd)
                 return cmd
+            still_active = any(
+                m.state in ("aligning", "engaged") for m in self._arm_mappers.values()
+            ) or any(self._hand_active.values())
+            self._set_motion_stopped(not still_active)
             return None
         finally:
             step_ms = (time.perf_counter() - step_t0) * 1000.0
@@ -2078,11 +2616,68 @@ class TeleopSession:
                 self.close()
         return self.stats
 
+    def _resolve_sidecar_placement(
+        self,
+        *,
+        effective_run_id: str,
+        raw_run_dir: Any,
+        sent_start_sidecar_path: bool,
+    ) -> tuple[Path | None, str | None, str | None, bool]:
+        """Determine local sidecar file path and manifest linkage metadata.
+
+        Returns ``(local_path, manifest_path, sidecar_origin, clear_start_path)``.
+        """
+        run_dir_str = raw_run_dir.strip() if isinstance(raw_run_dir, str) else ""
+        run_dir_path = Path(run_dir_str) if run_dir_str else None
+        sidecar_dir = self.config.recording.sidecar_dir
+
+        if sidecar_dir is None or _is_run_dir_sentinel(sidecar_dir):
+            wants_run_dir = (
+                _is_run_dir_sentinel(sidecar_dir)
+                or self.config.recording.sidecar_in_run_dir
+            )
+            if not wants_run_dir or run_dir_path is None:
+                return None, None, None, False
+            if _is_local_writable_dir(run_dir_path):
+                local_path = (run_dir_path / DEFAULT_RUN_DIR_SIDECAR_FILENAME).resolve()
+                return local_path, DEFAULT_RUN_DIR_SIDECAR_FILENAME, None, False
+            if _is_run_dir_sentinel(sidecar_dir):
+                logger.warning(
+                    "Requested run_dir sidecar placement, but %s is not locally writable",
+                    run_dir_path,
+                )
+            return None, None, None, False
+
+        local_path = (Path(sidecar_dir) / f"{effective_run_id}.jsonl").resolve()
+        if run_dir_path is not None and not run_dir_path.is_dir():
+            logger.info(
+                "Cross-host recording detected (run_dir %s not mounted locally); "
+                "keeping sidecar local at %s and marking teleop_sidecar_origin='remote_host'",
+                run_dir_path,
+                local_path,
+            )
+            return local_path, None, "remote_host", sent_start_sidecar_path
+
+        if run_dir_path is not None:
+            resolved_run_dir = run_dir_path.resolve()
+            if local_path.is_relative_to(resolved_run_dir):
+                rel_path = local_path.relative_to(resolved_run_dir).as_posix()
+                return local_path, rel_path, None, False
+
+        return local_path, str(local_path), None, False
+
     def start_episode(
         self,
         run_id: str | None = None,
         extra_tags: Mapping[str, str] | None = None,
         extra_metadata: Mapping[str, Any] | None = None,
+        *,
+        episode_kind: EpisodeKind | None = None,
+        contains_recovery: bool | None = None,
+        failure_mode: str | None = None,
+        retention_policy: RetentionPolicy | None = None,
+        assignment_id: str | None = None,
+        scene_id: str | None = None,
     ) -> dict[str, Any]:
         if self.recording_active:
             raise RuntimeError("Recording episode is already active")
@@ -2105,10 +2700,16 @@ class TeleopSession:
             "input_devices": input_devices,
             "hand_retargeters": self._hand_retargeter_metadata(),
         }
-        if self.config.recording.sidecar_dir is not None and run_id is not None:
+        sent_start_sidecar_path = False
+        if (
+            self.config.recording.sidecar_dir is not None
+            and not _is_run_dir_sentinel(self.config.recording.sidecar_dir)
+            and run_id is not None
+        ):
             metadata["teleop_sidecar_path"] = str(
                 (Path(self.config.recording.sidecar_dir) / f"{run_id}.jsonl").resolve()
             )
+            sent_start_sidecar_path = True
 
         start_kwargs: dict[str, Any] = {
             "run_id": run_id,
@@ -2123,25 +2724,142 @@ class TeleopSession:
         if self.config.recording.operator_id is not None:
             start_kwargs["operator_id"] = self.config.recording.operator_id
 
+        eff_episode_kind = (
+            episode_kind
+            if episode_kind is not None
+            else self.config.recording.episode_kind
+        )
+        eff_contains_recovery = (
+            contains_recovery
+            if contains_recovery is not None
+            else self.config.recording.contains_recovery
+        )
+        eff_failure_mode = (
+            failure_mode
+            if failure_mode is not None
+            else self.config.recording.failure_mode
+        )
+        eff_retention_policy = (
+            retention_policy
+            if retention_policy is not None
+            else self.config.recording.retention_policy
+        )
+        eff_assignment_id = (
+            assignment_id
+            if assignment_id is not None
+            else self.config.recording.assignment_id
+        )
+        eff_scene_id = (
+            scene_id if scene_id is not None else self.config.recording.scene_id
+        )
+        for key, value in (
+            ("episode_kind", eff_episode_kind),
+            ("contains_recovery", eff_contains_recovery),
+            ("failure_mode", eff_failure_mode),
+            ("retention_policy", eff_retention_policy),
+            ("assignment_id", eff_assignment_id),
+            ("scene_id", eff_scene_id),
+        ):
+            if value is not None:
+                start_kwargs[key] = value
+
         res = self.sink.start_recording(**start_kwargs)
         effective_run_id = str(
             res.get("run_id") or run_id or f"episode_{self.stats.episodes_started + 1}"
         )
 
+        (
+            local_sidecar_path,
+            manifest_sidecar_path,
+            sidecar_origin,
+            clear_start_path,
+        ) = self._resolve_sidecar_placement(
+            effective_run_id=effective_run_id,
+            raw_run_dir=res.get("run_dir"),
+            sent_start_sidecar_path=sent_start_sidecar_path,
+        )
+
+        raw_episode_uuid = res.get("episode_uuid")
+        episode_uuid = (
+            raw_episode_uuid.strip()
+            if isinstance(raw_episode_uuid, str) and raw_episode_uuid.strip()
+            else None
+        )
+
+        new_sidecar: JsonlInputSidecar | None = None
+        if local_sidecar_path is not None:
+            sidecar_metadata = dict(metadata)
+            if manifest_sidecar_path is not None:
+                sidecar_metadata["teleop_sidecar_path"] = manifest_sidecar_path
+            elif clear_start_path:
+                sidecar_metadata.pop("teleop_sidecar_path", None)
+            if sidecar_origin is not None:
+                sidecar_metadata["teleop_sidecar_origin"] = sidecar_origin
+            try:
+                new_sidecar = JsonlInputSidecar(
+                    local_sidecar_path,
+                    run_id=effective_run_id,
+                    metadata=sidecar_metadata,
+                    episode_uuid=episode_uuid,
+                )
+            except Exception as exc:
+                logger.error(
+                    "Sidecar init failed for %s at %s (%s); rolling back remote recording",
+                    effective_run_id,
+                    local_sidecar_path,
+                    exc,
+                )
+                try:
+                    self._sink_stop_recording(
+                        outcome="aborted",
+                        outcome_reason="sidecar_init_failed",
+                        expected_run_id=effective_run_id,
+                    )
+                except Exception as rollback_exc:
+                    logger.warning(
+                        "Rollback stop_recording failed for %s: %s",
+                        effective_run_id,
+                        rollback_exc,
+                    )
+                self._record_event(
+                    "ERROR",
+                    "recorder",
+                    f"Sidecar init failed for {effective_run_id}; aborted remote recording",
+                )
+                raise
+
+        if self.sidecar is not None:
+            self.sidecar.close()
+        self.sidecar = new_sidecar
+        self._active_sidecar_manifest_path = manifest_sidecar_path
+        self._active_sidecar_origin = sidecar_origin
+        self._clear_start_sidecar_path = clear_start_path
+        self._interrupted_run_id = None
         self.recording_active = True
         self.active_run_id = effective_run_id
+        self.active_episode_uuid = episode_uuid
         with self._telemetry_lock:
             self._recording_started_monotonic_s = time.monotonic()
         self.stats.episodes_started += 1
         self._record_event("INFO", "recorder", f"Episode started: {effective_run_id}")
 
+        preflight_warnings = check_cartesian_action_sources(
+            self.profile,
+            sidecar_enabled=local_sidecar_path is not None,
+            action_sources=res.get("action_sources"),
+        )
+        for warning in preflight_warnings:
+            logger.warning("Action-source preflight: %s", warning)
+            self._record_event("WARN", "preflight", warning)
+
         try:
-            self.sink.mark_recording(
+            self._sink_mark_recording(
                 "episode_start",
                 {
                     "collection_mode": self.config.recording.collection_mode,
                     "run_id": effective_run_id,
                 },
+                expected_run_id=effective_run_id,
             )
         except Exception as exc:
             logger.warning("Failed to emit episode_start marker: %s", exc)
@@ -2151,22 +2869,6 @@ class TeleopSession:
                 f"Marker episode_start failed: {exc}",
             )
 
-        if self.config.recording.sidecar_dir is not None:
-            if self.sidecar is not None:
-                self.sidecar.close()
-            sidecar_path = (
-                Path(self.config.recording.sidecar_dir) / f"{effective_run_id}.jsonl"
-            ).resolve()
-            sidecar_metadata = {
-                **metadata,
-                "teleop_sidecar_path": str(sidecar_path),
-            }
-            self.sidecar = JsonlInputSidecar(
-                sidecar_path,
-                run_id=effective_run_id,
-                metadata=sidecar_metadata,
-            )
-
         return res
 
     def stop_episode(
@@ -2174,6 +2876,11 @@ class TeleopSession:
         *,
         outcome: EpisodeOutcome = "success",
         outcome_reason: str | None = None,
+        episode_kind: EpisodeKind | None = None,
+        contains_recovery: bool | None = None,
+        failure_mode: str | None = None,
+        retention_policy: RetentionPolicy | None = None,
+        assignment_id: str | None = None,
     ) -> dict[str, Any] | None:
         if not self.recording_active:
             return None
@@ -2181,6 +2888,9 @@ class TeleopSession:
         run_id = self.active_run_id
         sidecar = self.sidecar
         sidecar_path = str(sidecar.path.resolve()) if sidecar is not None else None
+        manifest_sidecar_path = self._active_sidecar_manifest_path
+        sidecar_origin = self._active_sidecar_origin
+        clear_start_sidecar_path = self._clear_start_sidecar_path
 
         mark_payload: dict[str, Any] = {"outcome": outcome}
         if outcome_reason is not None:
@@ -2192,7 +2902,11 @@ class TeleopSession:
         try:
             self._flush_markers(timeout_s=1.0)
             try:
-                self.sink.mark_recording("episode_end", mark_payload)
+                self._sink_mark_recording(
+                    "episode_end",
+                    mark_payload,
+                    expected_run_id=run_id,
+                )
             except Exception as exc:
                 logger.warning("Failed to emit episode_end marker: %s", exc)
                 self._record_event(
@@ -2209,17 +2923,33 @@ class TeleopSession:
             metadata_update: dict[str, Any] = {
                 "hand_retargeters": self._hand_retargeter_metadata(),
             }
-            if sidecar_path is not None:
+            if manifest_sidecar_path is not None:
+                metadata_update["teleop_sidecar_path"] = manifest_sidecar_path
+            elif clear_start_sidecar_path:
+                metadata_update["teleop_sidecar_path"] = None
+            elif sidecar_path is not None and sidecar_origin is None:
                 metadata_update["teleop_sidecar_path"] = sidecar_path
+            if sidecar_origin is not None:
+                metadata_update["teleop_sidecar_origin"] = sidecar_origin
 
-            res = self.sink.stop_recording(
+            res = self._sink_stop_recording(
                 outcome=outcome,
                 outcome_reason=outcome_reason,
                 metadata_update=metadata_update,
+                expected_run_id=run_id,
+                episode_kind=episode_kind,
+                contains_recovery=contains_recovery,
+                failure_mode=failure_mode,
+                retention_policy=retention_policy,
+                assignment_id=assignment_id,
             )
         finally:
             self.recording_active = False
             self.active_run_id = None
+            self.active_episode_uuid = None
+            self._active_sidecar_manifest_path = None
+            self._active_sidecar_origin = None
+            self._clear_start_sidecar_path = False
             with self._telemetry_lock:
                 self._recording_started_monotonic_s = None
 
@@ -2310,11 +3040,14 @@ class TeleopSession:
                 except Exception:
                     self.recording_active = False
                     self.active_run_id = None
+                    self.active_episode_uuid = None
             else:
                 self.recording_active = False
                 self.active_run_id = None
+                self.active_episode_uuid = None
 
         self._stop_marker_worker(timeout_s=0.5)
+        self._interrupted_run_id = None
 
         if self.sidecar is not None:
             try:
@@ -2332,6 +3065,21 @@ class TeleopSession:
             pass
         finally:
             self.phase = "stopped"
+            with self._hold_lock:
+                self._motion_stopped = True
+                now_rfc = utc_now_rfc3339()
+                self._hold_updated_at = now_rfc
+                if self._hold_requested:
+                    self._held = True
+                    self._hold_applied = True
+                    self._hold_confirmed_at = now_rfc
+                self._hold_confirmed_event.set()
+            if self._control_bridge is not None:
+                try:
+                    self._control_bridge.close()
+                except Exception:
+                    pass
+                self._control_bridge = None
             with self._telemetry_lock:
                 self._connection_state = "disconnected"
                 self._next_retry_at = None

@@ -720,6 +720,7 @@ def test_recording_tools_lifecycle_and_errors() -> None:
     assert fake.tools.calls[-1] == (
         "recorder.stop",
         {
+            "diagnose": False,
             "outcome": "discard",
             "outcome_reason": "object slipped",
             "tags_update": {"quality": "discard"},
@@ -728,7 +729,7 @@ def test_recording_tools_lifecycle_and_errors() -> None:
     )
 
     sink.stop_recording()
-    assert fake.tools.calls[-1] == ("recorder.stop", {})
+    assert fake.tools.calls[-1] == ("recorder.stop", {"diagnose": False})
 
     err_fake = FakeRobotClient(
         spec=_make_spec(),

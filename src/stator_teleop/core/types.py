@@ -17,6 +17,8 @@ SessionPhase = Literal["idle", "connecting", "running", "paused", "stopped"]
 ConnectionState = Literal["disconnected", "connecting", "connected", "reconnecting"]
 AcquireMode = Literal["exclusive", "handoff", "takeover"]
 EpisodeOutcome = Literal["success", "fail", "aborted", "discard"]
+EpisodeKind = Literal["nominal", "recovery", "intervention", "calibration"]
+RetentionPolicy = Literal["standard", "retain_recovery", "quarantine"]
 TriggerKind = Literal[
     "clutch_hold",
     "clutch_release",

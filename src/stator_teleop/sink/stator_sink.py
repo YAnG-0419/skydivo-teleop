@@ -16,8 +16,10 @@ from stator.core.geometry import Pose3D as StatorPose3D
 from stator_teleop.core import (
     AcquireMode,
     ArmControlSpace,
+    EpisodeKind,
     EpisodeOutcome,
     Pose,
+    RetentionPolicy,
     RobotStateSnapshot,
     ServoTelemetry,
     TeleopCommand,
@@ -498,6 +500,12 @@ class StatorControlSink:
         operator_id: str | None = None,
         tags: Mapping[str, str] | None = None,
         metadata: Mapping[str, Any] | None = None,
+        episode_kind: EpisodeKind | None = None,
+        contains_recovery: bool | None = None,
+        failure_mode: str | None = None,
+        retention_policy: RetentionPolicy | None = None,
+        assignment_id: str | None = None,
+        scene_id: str | None = None,
     ) -> dict[str, Any]:
         client = self._require_client()
         kwargs: dict[str, Any] = {"collection_mode": collection_mode}
@@ -513,18 +521,36 @@ class StatorControlSink:
             kwargs["tags"] = dict(tags)
         if metadata is not None:
             kwargs["metadata"] = dict(metadata)
+        if episode_kind is not None:
+            kwargs["episode_kind"] = episode_kind
+        if contains_recovery is not None:
+            kwargs["contains_recovery"] = bool(contains_recovery)
+        if failure_mode is not None:
+            kwargs["failure_mode"] = failure_mode
+        if retention_policy is not None:
+            kwargs["retention_policy"] = retention_policy
+        if assignment_id is not None:
+            kwargs["assignment_id"] = assignment_id
+        if scene_id is not None:
+            kwargs["scene_id"] = scene_id
         res = client.tools.call("recorder.start", **kwargs)
         return self._unwrap_tool_result("recorder.start", res)
 
     def mark_recording(
-        self, kind: str, payload: Mapping[str, Any] | None = None
+        self,
+        kind: str,
+        payload: Mapping[str, Any] | None = None,
+        *,
+        expected_run_id: str | None = None,
     ) -> dict[str, Any]:
         client = self._require_client()
-        res = client.tools.call(
-            "recorder.mark",
-            kind=kind,
-            payload=dict(payload or {}),
-        )
+        kwargs: dict[str, Any] = {
+            "kind": kind,
+            "payload": dict(payload or {}),
+        }
+        if expected_run_id is not None:
+            kwargs["expected_run_id"] = expected_run_id
+        res = client.tools.call("recorder.mark", **kwargs)
         return self._unwrap_tool_result("recorder.mark", res)
 
     def stop_recording(
@@ -534,9 +560,16 @@ class StatorControlSink:
         outcome_reason: str | None = None,
         tags_update: Mapping[str, str] | None = None,
         metadata_update: Mapping[str, Any] | None = None,
+        diagnose: bool = False,
+        expected_run_id: str | None = None,
+        episode_kind: EpisodeKind | None = None,
+        contains_recovery: bool | None = None,
+        failure_mode: str | None = None,
+        retention_policy: RetentionPolicy | None = None,
+        assignment_id: str | None = None,
     ) -> dict[str, Any]:
         client = self._require_client()
-        kwargs: dict[str, Any] = {}
+        kwargs: dict[str, Any] = {"diagnose": bool(diagnose)}
         if outcome is not None:
             kwargs["outcome"] = outcome
         if outcome_reason is not None:
@@ -545,8 +578,25 @@ class StatorControlSink:
             kwargs["tags_update"] = dict(tags_update)
         if metadata_update is not None:
             kwargs["metadata_update"] = dict(metadata_update)
+        if expected_run_id is not None:
+            kwargs["expected_run_id"] = expected_run_id
+        if episode_kind is not None:
+            kwargs["episode_kind"] = episode_kind
+        if contains_recovery is not None:
+            kwargs["contains_recovery"] = bool(contains_recovery)
+        if failure_mode is not None:
+            kwargs["failure_mode"] = failure_mode
+        if retention_policy is not None:
+            kwargs["retention_policy"] = retention_policy
+        if assignment_id is not None:
+            kwargs["assignment_id"] = assignment_id
         res = client.tools.call("recorder.stop", **kwargs)
         return self._unwrap_tool_result("recorder.stop", res)
+
+    def status_recording(self) -> dict[str, Any]:
+        client = self._require_client()
+        res = client.tools.call("recorder.status")
+        return self._unwrap_tool_result("recorder.status", res)
 
     def close(self) -> None:
         try:

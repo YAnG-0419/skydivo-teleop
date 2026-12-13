@@ -53,7 +53,7 @@ from stator_teleop.inputs.gello import (
     UR6_START_JOINTS_DEFAULT,
 )
 from stator_teleop.mapping import list_hand_retargeters, validate_lp_alpha
-from stator_teleop.session import TeleopSession
+from stator_teleop.session import TeleopSession, check_cartesian_action_sources
 from stator_teleop.sink import StatorControlSink
 
 GelloPreset = Literal["franka7", "ur6"]
@@ -212,16 +212,42 @@ def _cmd_list_profiles(_args: argparse.Namespace) -> int:
 def _cmd_check_station(args: argparse.Namespace) -> int:
     profile = get_profile(args.profile)
     arm_spaces = {arm.group: arm.control_space for arm in profile.arms.values()}
+    action_sources: Any = None
     with StatorControlSink(
         target=args.target,
         client_id=args.client_id,
         rpc_timeout_s=args.rpc_timeout_s,
     ) as sink:
-        report = sink.check_capabilities(
-            profile.arm_groups(),
-            profile.hand_groups(),
-            arm_spaces=arm_spaces,
+        report = dict(
+            sink.check_capabilities(
+                profile.arm_groups(),
+                profile.hand_groups(),
+                arm_spaces=arm_spaces,
+            )
         )
+        if report.get("recorder_available"):
+            status_fn = getattr(sink, "status_recording", None)
+            if callable(status_fn):
+                try:
+                    status = status_fn()
+                except Exception:
+                    status = None
+                if isinstance(status, Mapping) and "action_sources" in status:
+                    action_sources = status["action_sources"]
+
+    sidecar_enabled = bool(
+        getattr(args, "sidecar_in_run_dir", True)
+        or getattr(args, "sidecar_dir", None) is not None
+    )
+    warnings = check_cartesian_action_sources(
+        profile,
+        sidecar_enabled=sidecar_enabled,
+        action_sources=action_sources,
+    )
+    report["warnings"] = warnings
+    report["action_source_ok"] = not warnings
+    if action_sources is not None:
+        report["action_sources"] = action_sources
     print(json.dumps(report, indent=2))
     return 0 if report.get("ok") else 1
 
@@ -432,6 +458,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
         hand_retargeter_overrides=retargeter_overrides,
         hand_retargeter_config=retargeter_config,
         hand_retargeter_side_configs=retargeter_side_configs,
+        control_socket=getattr(args, "control_socket", None),
         recording=RecordingConfig(
             enabled=args.record,
             run_id=args.run_id,
@@ -440,6 +467,13 @@ def _cmd_run(args: argparse.Namespace) -> int:
             task_id=getattr(args, "task_id", None),
             operator_id=getattr(args, "operator_id", None),
             sidecar_dir=args.sidecar_dir,
+            sidecar_in_run_dir=getattr(args, "sidecar_in_run_dir", True),
+            episode_kind=getattr(args, "episode_kind", None),
+            contains_recovery=getattr(args, "contains_recovery", None),
+            failure_mode=getattr(args, "failure_mode", None),
+            retention_policy=getattr(args, "retention_policy", None),
+            assignment_id=getattr(args, "assignment_id", None),
+            scene_id=getattr(args, "scene_id", None),
         ),
     )
 
@@ -800,6 +834,18 @@ def build_parser() -> argparse.ArgumentParser:
         default=10.0,
         help="RPC timeout in seconds (default: 10.0).",
     )
+    check_parser.add_argument(
+        "--sidecar-dir",
+        type=Path,
+        default=None,
+        help="Optional directory for raw operator input JSONL sidecars used during action-source preflight.",
+    )
+    check_parser.add_argument(
+        "--sidecar-in-run-dir",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Whether co-located run_dir sidecar recording is enabled during action-source preflight (default: enabled).",
+    )
     check_parser.set_defaults(handler=_cmd_check_station)
 
     run_parser = subparsers.add_parser(
@@ -972,7 +1018,46 @@ def build_parser() -> argparse.ArgumentParser:
         "--sidecar-dir",
         type=Path,
         default=None,
-        help="Optional directory for raw operator input JSONL sidecars.",
+        help="Optional directory for raw operator input JSONL sidecars (or 'run_dir' for co-located placement).",
+    )
+    run_parser.add_argument(
+        "--sidecar-in-run-dir",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Write teleop_input.jsonl inside workcell run_dir when locally writable and --sidecar-dir is unset (default: enabled).",
+    )
+    run_parser.add_argument(
+        "--episode-kind",
+        choices=("nominal", "recovery", "intervention", "calibration"),
+        default=None,
+        help="Optional episode kind classification forwarded to recorder.start.",
+    )
+    run_parser.add_argument(
+        "--contains-recovery",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Optional flag marking whether the episode contains failure-recovery behavior.",
+    )
+    run_parser.add_argument(
+        "--failure-mode",
+        default=None,
+        help="Optional failure mode tag forwarded to recorder.start.",
+    )
+    run_parser.add_argument(
+        "--retention-policy",
+        choices=("standard", "retain_recovery", "quarantine"),
+        default=None,
+        help="Optional retention policy forwarded to recorder.start.",
+    )
+    run_parser.add_argument(
+        "--assignment-id",
+        default=None,
+        help="Optional fleet assignment identifier forwarded to recorder.start.",
+    )
+    run_parser.add_argument(
+        "--scene-id",
+        default=None,
+        help="Optional environment/scene identifier forwarded to recorder.start.",
     )
     run_parser.add_argument(
         "--acquire-mode",
@@ -1034,6 +1119,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--start-clutched",
         action="store_true",
         help="Start arms and hands in safe clutched/held state until explicitly engaged by trigger.",
+    )
+    run_parser.add_argument(
+        "--control-socket",
+        type=Path,
+        default=None,
+        help="Optional local Unix Domain Socket path for litchi-supervisor PackML hold/resume bridge (disabled when unset).",
     )
     run_parser.add_argument(
         "--tui",

@@ -6,7 +6,9 @@ from typing import Any, Protocol
 from stator_teleop.core import (
     AcquireMode,
     ArmControlSpace,
+    EpisodeKind,
     EpisodeOutcome,
+    RetentionPolicy,
     RobotStateSnapshot,
     TeleopCommand,
 )
@@ -56,10 +58,20 @@ class ControlSink(Protocol):
         operator_id: str | None = None,
         tags: Mapping[str, str] | None = None,
         metadata: Mapping[str, Any] | None = None,
+        episode_kind: EpisodeKind | None = None,
+        contains_recovery: bool | None = None,
+        failure_mode: str | None = None,
+        retention_policy: RetentionPolicy | None = None,
+        assignment_id: str | None = None,
+        scene_id: str | None = None,
     ) -> dict[str, Any]: ...
 
     def mark_recording(
-        self, kind: str, payload: Mapping[str, Any] | None = None
+        self,
+        kind: str,
+        payload: Mapping[str, Any] | None = None,
+        *,
+        expected_run_id: str | None = None,
     ) -> dict[str, Any]: ...
 
     def stop_recording(
@@ -69,7 +81,17 @@ class ControlSink(Protocol):
         outcome_reason: str | None = None,
         tags_update: Mapping[str, str] | None = None,
         metadata_update: Mapping[str, Any] | None = None,
+        diagnose: bool = False,
+        expected_run_id: str | None = None,
+        episode_kind: EpisodeKind | None = None,
+        contains_recovery: bool | None = None,
+        failure_mode: str | None = None,
+        retention_policy: RetentionPolicy | None = None,
+        assignment_id: str | None = None,
     ) -> dict[str, Any]: ...
+
+    def status_recording(self) -> dict[str, Any]:
+        return {}
 
     def list_tools(self) -> tuple[str, ...]:
         return ()

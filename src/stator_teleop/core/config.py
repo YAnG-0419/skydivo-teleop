@@ -5,7 +5,13 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from .types import AcquireMode, ArmSide, JointMappingMode
+from .types import (
+    AcquireMode,
+    ArmSide,
+    EpisodeKind,
+    JointMappingMode,
+    RetentionPolicy,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -50,6 +56,13 @@ class RecordingConfig:
     tags: Mapping[str, str] = field(default_factory=dict)
     metadata: Mapping[str, Any] = field(default_factory=dict)
     sidecar_dir: Path | None = None
+    sidecar_in_run_dir: bool = True
+    episode_kind: EpisodeKind | None = None
+    contains_recovery: bool | None = None
+    failure_mode: str | None = None
+    retention_policy: RetentionPolicy | None = None
+    assignment_id: str | None = None
+    scene_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -82,3 +95,4 @@ class SessionConfig:
     hand_retargeter_side_configs: Mapping[ArmSide, Mapping[str, Any]] = field(
         default_factory=dict
     )
+    control_socket: Path | None = None
