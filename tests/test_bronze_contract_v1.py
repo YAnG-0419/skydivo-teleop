@@ -5,6 +5,8 @@ import importlib
 import json
 import os
 from pathlib import Path
+import signal
+import threading
 import time
 from typing import Any
 
@@ -1155,3 +1157,157 @@ def test_cli_and_session_forward_recovery_tags_and_scene_id(
         assert stop_call["expected_run_id"] == "ep_tag_stop"
     finally:
         session2.close()
+
+
+def test_sink_stop_recording_validates_against_recorder_control_v1_schema() -> None:
+    fake = _FakeRobotClient(
+        tool_responses={
+            "recorder.stop": ToolCallResult(
+                ok=True, result={"run_id": "ep_01", "status": "complete"}
+            ),
+        },
+    )
+    sink = StatorControlSink(target="localhost:50051", client_factory=fake)
+    sink.connect()
+    sink.stop_recording(
+        outcome="success",
+        outcome_reason="clean_grasp",
+        tags_update={"reviewer": "op_1"},
+        metadata_update={"teleop_sidecar_path": "teleop_input.jsonl"},
+        diagnose=False,
+        expected_run_id="ep_01",
+        episode_kind="recovery",
+        contains_recovery=True,
+        failure_mode="grasp_slip",
+        retention_policy="retain_recovery",
+        assignment_id="assign-42",
+    )
+    tool_name, stop_payload = fake.tools.calls[-1]
+    assert tool_name == "recorder.stop"
+    assert stop_payload["assignment_id"] == "assign-42"
+
+    workcell_schema_path = (
+        Path(__file__).resolve().parents[2]
+        / "stator-workcell"
+        / "workcell"
+        / "src"
+        / "base"
+        / "robot_recording"
+        / "src"
+        / "robot_recording"
+        / "schemas"
+        / "recorder_control_v1.schema.json"
+    )
+    if workcell_schema_path.is_file():
+        root_schema = json.loads(workcell_schema_path.read_text(encoding="utf-8"))
+        stop_schema = root_schema["$defs"]["stop_input"]
+        errs = _validate_schema(root_schema, stop_schema, stop_payload)
+        assert errs == [], f"recorder.stop payload violates recorder_control_v1: {errs}"
+
+
+@pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGINT])
+def test_session_run_graceful_shutdown_on_signal_tears_down_cleanly(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    sig: signal.Signals,
+) -> None:
+    run_dir = tmp_path / "bronze" / f"ep_sig_{sig.value}"
+    run_dir.mkdir(parents=True)
+
+    fsync_fds: list[int] = []
+    real_fsync = os.fsync
+
+    def _spy_fsync(fd: int) -> None:
+        fsync_fds.append(fd)
+        real_fsync(fd)
+
+    monkeypatch.setattr(os, "fsync", _spy_fsync)
+
+    class _SignalTeardownSink(_RecordingV1FakeSink):
+        def __init__(self, *, run_dir: Path) -> None:
+            super().__init__(run_dir=run_dir, episode_uuid="ep-uuid-signal")
+            self.tool_calls: list[tuple[str, dict[str, Any]]] = []
+            self.lease_released = False
+            self.closed = False
+
+        def list_tools(self) -> tuple[str, ...]:
+            return (
+                "recorder.start",
+                "recorder.mark",
+                "recorder.stop",
+                "recorder.status",
+                "arm.left.free_drive",
+            )
+
+        def call_tool(
+            self, name: str, payload: Mapping[str, Any] | None = None
+        ) -> dict[str, Any]:
+            self.tool_calls.append((name, dict(payload or {})))
+            return {"ok": True}
+
+        def release_lease(self) -> None:
+            self.lease_released = True
+
+        def close(self) -> None:
+            self.release_lease()
+            self.closed = True
+
+    sink = _SignalTeardownSink(run_dir=run_dir)
+    session = TeleopSession(
+        TIANJI_SHARPA_PROFILE,
+        SessionConfig(
+            rate_hz=20.0,
+            recording=RecordingConfig(enabled=True, run_id=f"ep_sig_{sig.value}"),
+        ),
+        sink,
+    )
+    prev_handler = signal.getsignal(sig)
+    signalled = False
+
+    def _sleep_and_signal(dt: float) -> None:
+        nonlocal signalled
+        del dt
+        if not signalled:
+            signalled = True
+            # Simulate active free-drive when supervisor/systemd sends SIGTERM/SIGINT.
+            session._free_drive_active = True
+            os.kill(os.getpid(), sig)
+
+    # Also test real background-thread signal wakeup with default time.sleep when sig == SIGTERM.
+    if sig == signal.SIGTERM:
+        fired = threading.Event()
+
+        def _send_sigterm() -> None:
+            deadline = time.monotonic() + 2.0
+            while not session.recording_active and time.monotonic() < deadline:
+                time.sleep(0.005)
+            session._free_drive_active = True
+            fired.set()
+            os.kill(os.getpid(), signal.SIGTERM)
+
+        th = threading.Thread(target=_send_sigterm, daemon=True)
+        th.start()
+        t0 = time.monotonic()
+        stats = session.run(duration_s=10.0)
+        elapsed = time.monotonic() - t0
+        th.join(timeout=2.0)
+        assert fired.is_set()
+        assert elapsed < 2.0, f"SIGTERM shutdown stalled {elapsed:.2f}s"
+    else:
+        stats = session.run(max_ticks=50, sleep_fn=_sleep_and_signal)
+        assert signalled is True
+
+    assert stats.ticks >= 1
+    assert session.phase == "stopped"
+    assert session.recording_active is False
+    assert session.free_drive_active is False
+    assert session.sidecar is None
+    assert sink.closed is True
+    assert sink.lease_released is True
+    assert ("arm.left.free_drive", {"data": False}) in sink.tool_calls
+    assert len(sink.recording_stops) == 1
+    assert sink.recording_stops[0]["outcome"] == "aborted"
+    assert sink.recording_stops[0]["outcome_reason"] == "session_closed"
+    assert (run_dir / DEFAULT_RUN_DIR_SIDECAR_FILENAME).is_file()
+    assert len(fsync_fds) >= 1
+    assert signal.getsignal(sig) is prev_handler

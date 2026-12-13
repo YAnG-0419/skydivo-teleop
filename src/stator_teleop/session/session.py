@@ -8,6 +8,7 @@ import inspect
 import logging
 import os
 from pathlib import Path
+import signal
 import threading
 import time
 from typing import Any
@@ -456,6 +457,8 @@ class TeleopSession:
             side: 0 for side in profile.hands
         }
         self._hand_active: dict[ArmSide, bool] = {side: False for side in profile.hands}
+        self._stop_event = threading.Event()
+        self._shutdown_signal: int | None = None
 
     def __enter__(self) -> TeleopSession:
         return self
@@ -2562,6 +2565,10 @@ class TeleopSession:
             pending_action=pending_action,
         )
 
+    def request_stop(self) -> None:
+        """Request a running `run()` loop to exit cleanly and invoke `close()`."""
+        self._stop_event.set()
+
     def run(
         self,
         *,
@@ -2569,15 +2576,40 @@ class TeleopSession:
         max_ticks: int | None = None,
         sleep_fn: Callable[[float], None] = time.sleep,
         clock_fn: Callable[[], float] = time.monotonic,
+        install_signal_handlers: bool = True,
     ) -> SessionStats:
         period_s = 1.0 / self.config.rate_hz
         trace_id = self._ensure_trace_id()
+        prev_handlers: dict[signal.Signals, Any] = {}
+        if (
+            install_signal_handlers
+            and threading.current_thread() is threading.main_thread()
+        ):
+
+            def _on_signal(signum: int, _frame: Any) -> None:
+                if self._stop_event.is_set():
+                    if signum == signal.SIGINT:
+                        raise KeyboardInterrupt
+                    return
+                self._shutdown_signal = signum
+                self._stop_event.set()
+
+            for sig in (signal.SIGINT, signal.SIGTERM):
+                try:
+                    prev_handlers[sig] = signal.getsignal(sig)
+                    signal.signal(sig, _on_signal)
+                except (ValueError, OSError):
+                    pass
+
         with _trace_scope_cm(trace_id):
             try:
                 self.start()
                 start_s = clock_fn()
                 next_tick_s = start_s
-                while self.phase in ("connecting", "running"):
+                while not self._stop_event.is_set() and self.phase in (
+                    "connecting",
+                    "running",
+                ):
                     if max_ticks is not None and self.stats.ticks >= max_ticks:
                         break
                     now_s = clock_fn()
@@ -2586,7 +2618,10 @@ class TeleopSession:
 
                     self.step(now_s)
 
-                    if self.phase not in ("connecting", "running"):
+                    if self._stop_event.is_set() or self.phase not in (
+                        "connecting",
+                        "running",
+                    ):
                         break
                     if max_ticks is not None and self.stats.ticks >= max_ticks:
                         break
@@ -2604,7 +2639,10 @@ class TeleopSession:
                                 max(0.0, (start_s + duration_s) - after_s),
                             )
                         if remaining > 0.0:
-                            sleep_fn(remaining)
+                            if sleep_fn is time.sleep:
+                                self._stop_event.wait(remaining)
+                            else:
+                                sleep_fn(remaining)
                     else:
                         if remaining < 0.0:
                             with self._telemetry_lock:
@@ -2613,7 +2651,14 @@ class TeleopSession:
             except KeyboardInterrupt:
                 pass
             finally:
-                self.close()
+                try:
+                    self.close()
+                finally:
+                    for sig, prev in prev_handlers.items():
+                        try:
+                            signal.signal(sig, prev)
+                        except (ValueError, OSError):
+                            pass
         return self.stats
 
     def _resolve_sidecar_placement(
