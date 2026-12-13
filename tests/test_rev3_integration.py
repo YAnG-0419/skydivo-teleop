@@ -883,13 +883,24 @@ def test_rev3_timesync_resync_and_w3c_traceparent_over_real_grpc(
     observed_start_rpcs: list[tuple[str, dict[str, str]]] = []
     orig_start = _servicers._DataAcquisitionServicer.StartAcquisition
 
+    orig_stream = _servicers._DataAcquisitionServicer.StreamSidecar
+    observed_stream_rpcs: list[dict[str, str]] = []
+
     def _spy_start(self_srv: Any, request: Any, context: Any) -> Any:
         md = {str(k).lower(): str(v) for k, v in (context.invocation_metadata() or ())}
         observed_start_rpcs.append((str(request.header.trace_id), md))
         return orig_start(self_srv, request, context)
 
+    def _spy_stream(self_srv: Any, request_iterator: Any, context: Any) -> Any:
+        md = {str(k).lower(): str(v) for k, v in (context.invocation_metadata() or ())}
+        observed_stream_rpcs.append(md)
+        return orig_stream(self_srv, request_iterator, context)
+
     monkeypatch.setattr(
         _servicers._DataAcquisitionServicer, "StartAcquisition", _spy_start
+    )
+    monkeypatch.setattr(
+        _servicers._DataAcquisitionServicer, "StreamSidecar", _spy_stream
     )
 
     acq_root = tmp_path / "p2b_runs"
@@ -960,12 +971,15 @@ def test_rev3_timesync_resync_and_w3c_traceparent_over_real_grpc(
         time.sleep(0.12)
         assert ts_client.update_count == final_count
 
-        # 6. Verify real gRPC server saw both RequestHeader.trace_id and invocation_metadata["traceparent"].
+        # 6. Verify real gRPC server saw traceparent on StartAcquisition AND StreamSidecar (R13).
         assert len(observed_start_rpcs) == 2
         assert observed_start_rpcs[0][0] == auto_tp
         assert observed_start_rpcs[0][1].get("traceparent") == auto_tp
         assert observed_start_rpcs[1][0] == external_tp
         assert observed_start_rpcs[1][1].get("traceparent") == external_tp
+        assert len(observed_stream_rpcs) == 2
+        assert observed_stream_rpcs[0].get("traceparent") == auto_tp
+        assert observed_stream_rpcs[1].get("traceparent") == external_tp
 
         # 7. Verify both streamed teleop_input.jsonl headers match teleop_sidecar_v1.schema.json.
         for run_id, expected_tp in (
@@ -1347,8 +1361,9 @@ def test_auto_follow_polling_fallback_minimal_mock_sink() -> None:
             *,
             live: bool = False,
             on_cancel_handle: Any = None,
+            traceparent: str | None = None,
         ) -> dict[str, Any]:
-            del live, on_cancel_handle
+            del live, on_cancel_handle, traceparent
             buf = bytearray()
             run_id = ""
             eof_sha = ""
@@ -1569,8 +1584,9 @@ def test_acquisition_watcher_survives_fast_reconnect_with_slow_exiting_old_watch
             *,
             live: bool = False,
             on_cancel_handle: Any = None,
+            traceparent: str | None = None,
         ) -> dict[str, Any]:
-            del live, on_cancel_handle
+            del live, on_cancel_handle, traceparent
             buf = bytearray()
             run_id = ""
             eof_sha = ""

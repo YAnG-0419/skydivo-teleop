@@ -17,7 +17,7 @@ from typing import Any
 import pytest
 
 from stator_teleop.cli import main as cli_main
-from stator_teleop.cli.main import run_calibrate_gello
+from stator_teleop.cli.cmd_calibrate import run_calibrate_gello
 from stator_teleop.core import (
     FRANKA_SHARPA_PROFILE,
     UR5E_RIGHT_O30I_PROFILE,

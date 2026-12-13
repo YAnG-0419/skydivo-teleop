@@ -173,7 +173,9 @@ class ControlSink(Protocol):
         producer_id: str | None = None,
         media_type: str = "application/jsonl",
         chunk_size: int = 64 * 1024,
+        traceparent: str | None = None,
     ) -> dict[str, Any]:
+        del traceparent
         return {}
 
     def stream_sidecar(
@@ -182,8 +184,9 @@ class ControlSink(Protocol):
         *,
         live: bool = False,
         on_cancel_handle: Any = None,
+        traceparent: str | None = None,
     ) -> dict[str, Any]:
-        del chunks, live, on_cancel_handle
+        del chunks, live, on_cancel_handle, traceparent
         return {}
 
     def watch_acquisition(self, *, rate_hz: float = 10.0) -> Any:

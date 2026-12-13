@@ -278,8 +278,8 @@ class TestInputDiagnostics:
                     return None
                 return (0.01,) * 7
 
-            def close(self) -> None:
-                pass
+            def close(self, *, cancel: bool = False) -> None:
+                del cancel
 
         bus = _FakeBus()
         gello = GelloArmInput(
@@ -460,8 +460,8 @@ class TestSinkServoStats:
                 if self._fail_send:
                     raise RuntimeError("send boom")
 
-            def close(self) -> None:
-                pass
+            def close(self, *, cancel: bool = False) -> None:
+                del cancel
 
         class _FakeClient:
             def __init__(self) -> None:
@@ -488,8 +488,8 @@ class TestSinkServoStats:
             def servo_session(self, **_kw: Any) -> _FakeServo:
                 return self.servo
 
-            def close(self) -> None:
-                pass
+            def close(self, *, cancel: bool = False) -> None:
+                del cancel
 
         fake_client = _FakeClient()
         sink = StatorControlSink("localhost:50051", client_factory=fake_client)

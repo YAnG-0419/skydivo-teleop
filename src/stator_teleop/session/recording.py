@@ -3,12 +3,10 @@
 from __future__ import annotations
 
 from collections import deque
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 import logging
-import os
 from pathlib import Path
-import shutil
 import tempfile
 import threading
 import time
@@ -30,7 +28,21 @@ from stator_teleop.core import (
     generate_traceparent,
     validate_traceparent,
 )
-from stator_teleop.session.telemetry import SessionStats, trace_scope_cm
+from stator_teleop.session.recording_workers import (
+    AcquisitionWatcher,
+    DetachedCleanupWorker,
+    MarkerWorker,
+)
+from stator_teleop.session.sidecar_finalizer import (
+    SidecarFinalizeResult,
+    cleanup_staging_dir,
+    close_detached_sidecar_resources,
+    finalize_sidecar,
+    is_run_dir_sentinel,
+    open_live_sidecar_for_run,
+    resolve_sidecar_placement,
+)
+from stator_teleop.session.telemetry import SessionStats
 from stator_teleop.sink import (
     DEFAULT_RUN_DIR_SIDECAR_FILENAME,
     ControlSink,
@@ -40,27 +52,36 @@ from stator_teleop.sink import (
 
 logger = logging.getLogger(__name__)
 
-
-def _is_run_dir_sentinel(path: Path | None) -> bool:
-    return path is not None and str(path).strip().lower() == "run_dir"
-
-
-def _is_local_writable_dir(path: Path) -> bool:
-    return path.is_dir() and os.access(path, os.W_OK | os.X_OK)
+_TERMINAL_ACQ_STATES: frozenset[str] = frozenset(
+    {"idle", "canceled", "cancelled", "failed", "complete", "completed", "aborted"}
+)
 
 
 @dataclass(frozen=True, slots=True)
 class RecordingErrorEvent:
     exc: Exception
     context: str
+    generation: int = 0
+
+
+@dataclass(slots=True)
+class _RecordingOp:
+    context: str
+    generation: int
+    fn: Callable[[], Any]
+    done: threading.Event | None = None
+    result: Any = None
+    error: BaseException | None = None
+    episode_token: int | None = None
 
 
 class RecordingCoordinator:
-    """Owns all episode recording, sidecar I/O, marker worker, and acquisition watcher state.
+    """Owns episode recording, sidecar I/O, marker worker, and acquisition watcher state.
 
-    Keeps blocking recording RPCs and sidecar drains strictly off the 60 Hz ``step()`` tick
-    via a single-threaded serialized recording worker queue, while preserving direct
-    synchronous ``start_episode()`` / ``stop_episode()`` / ``cancel_episode()`` calls.
+    Serializes both off-tick trigger intents and direct synchronous episode lifecycle
+    calls through a single generation-fenced worker queue so pending stops never drop
+    subsequent starts, stale RPCs cannot publish across reconnect/close, and slow
+    sidecar fsyncs never block the 60 Hz control tick.
     """
 
     def __init__(
@@ -77,7 +98,7 @@ class RecordingCoordinator:
         set_recording_started: Callable[[float | None], None],
         input_device_names: Callable[[], dict[str, Any]],
         hand_retargeter_metadata: Callable[[], dict[str, Any]],
-        reset_hand_retargeters: Callable[[Sequence[ArmSide] | None], None],
+        request_hand_retargeter_reset: Callable[[], None],
     ) -> None:
         self._sink = sink
         self._stats = stats
@@ -90,7 +111,7 @@ class RecordingCoordinator:
         self._set_recording_started = set_recording_started
         self._input_device_names = input_device_names
         self._hand_retargeter_metadata = hand_retargeter_metadata
-        self._reset_hand_retargeters = reset_hand_retargeters
+        self._request_hand_retargeter_reset = request_hand_retargeter_reset
 
         self.recording_active: bool = False
         self.active_run_id: str | None = None
@@ -106,39 +127,59 @@ class RecordingCoordinator:
         self._sidecar_stream_enabled: bool = False
         self._attached_run_id: str | None = None
         self._attached_episode_uuid: str | None = None
+        self._attached_traceparent: str | None = None
         self._attached_seen_active: bool = False
         self._teleop_starting_recording: bool = False
         self._completed_sidecar_runs: deque[str] = deque(maxlen=128)
         self._sidecar_uploads: list[dict[str, Any]] = []
-        self._interrupted_run_id: str | None = None
+        self._interrupted_run_ids: deque[str] = deque(maxlen=32)
         self._last_sidecar_arm_stamp: dict[ArmSide, float] = {}
 
-        # Acquisition state watcher (Hub-and-Spoke live sidecar auto-follow).
-        self._acq_watch_lock = threading.Lock()
-        self._acq_watch_stop: threading.Event | None = None
-        self._acq_watch_stream: Any | None = None
-        self.acq_watch_thread: threading.Thread | None = None
-        self._acq_watch_generation: int = 0
+        # Session generation fence (R08) & closed marker.
+        self._session_generation: int = 0
+        self._session_closed: bool = False
 
-        # Background marker worker.
-        self._marker_cond = threading.Condition()
-        self._marker_queue: deque[
-            tuple[str, dict[str, Any], str, str | None] | None
-        ] = deque()
-        self._marker_in_flight: int = 0
-        self._marker_thread: threading.Thread | None = None
-        self._marker_stopped: bool = False
-        self._marker_max_queue: int = 256
+        # Background workers: acquisition watcher, marker dispatcher, off-tick file cleanup.
+        self._acq_watcher = AcquisitionWatcher(
+            is_closed=self._is_closed,
+            is_connected=self._is_connected,
+            watch_fn=self._open_watch_stream,
+            status_fn=self._sink_status_recording,
+            has_status_fn=lambda: callable(
+                getattr(self._sink, "status_recording", None)
+            ),
+            on_event=self._handle_acquisition_event,
+        )
+        self._marker_worker = MarkerWorker(
+            mark_fn=lambda kind, data, expected_run_id: self._sink.mark_recording(
+                kind, data, expected_run_id=expected_run_id
+            ),
+            is_stale_gen=self._is_generation_stale,
+            record_event=self._record_event,
+        )
+        self._cleanup_worker = DetachedCleanupWorker()
 
-        # F5: Single-threaded serialized recording worker for off-tick start/stop/drain.
+        # F5 / R08 / R09: Single serialized recording worker with intended state & episode tokens.
         self._op_exec_lock = threading.RLock()
         self._op_cond = threading.Condition()
-        self._op_queue: deque[tuple[str, Callable[[], None]] | None] = deque()
+        self._op_queue: deque[_RecordingOp | None] = deque()
         self._op_in_flight: int = 0
-        self._op_pending_starts: int = 0
         self._op_thread: threading.Thread | None = None
         self._op_stopped: bool = False
+        self._next_episode_token: int = 0
+        self._active_episode_token: int | None = None
+        self._intended_active: bool = False
+        self._intended_episode_token: int | None = None
         self._pending_errors: deque[RecordingErrorEvent] = deque(maxlen=32)
+
+    @property
+    def acq_watch_thread(self) -> threading.Thread | None:
+        return self._acq_watcher.thread
+
+    @property
+    def session_generation(self) -> int:
+        with self._op_cond:
+            return self._session_generation
 
     @property
     def attached_run_id(self) -> str | None:
@@ -151,21 +192,38 @@ class RecordingCoordinator:
             return tuple(dict(entry) for entry in self._sidecar_uploads)
 
     @property
-    def recording_active_or_starting(self) -> bool:
+    def intended_recording_active(self) -> bool:
         with self._op_cond:
-            pending_start = self._op_pending_starts > 0
-        return self.recording_active or self._teleop_starting_recording or pending_start
+            return self._intended_active
+
+    @property
+    def recording_active_or_starting(self) -> bool:
+        return self.intended_recording_active
 
     @property
     def interrupted_run_id(self) -> str | None:
         with self.sidecar_lock:
-            return self._interrupted_run_id
+            return self._interrupted_run_ids[-1] if self._interrupted_run_ids else None
+
+    def _record_interrupted_run_id(self, run_id: str | None) -> None:
+        if run_id:
+            with self.sidecar_lock:
+                if run_id not in self._interrupted_run_ids:
+                    self._interrupted_run_ids.append(run_id)
 
     def pop_interrupted_run_id(self) -> str | None:
         with self.sidecar_lock:
-            run_id = self._interrupted_run_id
-            self._interrupted_run_id = None
-            return run_id
+            return (
+                self._interrupted_run_ids.popleft()
+                if self._interrupted_run_ids
+                else None
+            )
+
+    def pop_interrupted_run_ids(self) -> tuple[str, ...]:
+        with self.sidecar_lock:
+            out = tuple(self._interrupted_run_ids)
+            self._interrupted_run_ids.clear()
+            return out
 
     def effective_recording_status(self) -> tuple[bool, str | None, str | None]:
         with self.sidecar_lock:
@@ -176,10 +234,38 @@ class RecordingCoordinator:
             return False, None, None
 
     def reset_for_start(self) -> None:
-        with self._marker_cond:
-            self._marker_stopped = False
+        self._marker_worker.reset()
+        self._cleanup_worker.reset()
         with self._op_cond:
+            self._session_generation += 1
+            self._session_closed = False
             self._op_stopped = False
+            self._pending_errors.clear()
+
+    def _is_generation_stale(self, expected_generation: int | None) -> bool:
+        if self._is_closed() or self._session_closed:
+            return True
+        if expected_generation is None:
+            return False
+        with self._op_cond:
+            return expected_generation != self._session_generation
+
+    def _clear_active_recording_state_locked(self) -> None:
+        self.recording_active = False
+        self.active_run_id = None
+        self.active_episode_uuid = None
+        self.active_traceparent = None
+        self._active_sidecar_manifest_path = None
+        self._active_sidecar_origin = None
+        self._clear_start_sidecar_path = False
+        self._sidecar_stream_enabled = False
+        self._active_episode_token = None
+
+    def _cleanup_sidecar_staging_dir(self, staging_dir: Path | None = None) -> None:
+        target = self._sidecar_staging_dir if staging_dir is None else staging_dir
+        if staging_dir is None or staging_dir == self._sidecar_staging_dir:
+            self._sidecar_staging_dir = None
+        cleanup_staging_dir(target)
 
     # ------------------------------------------------------------------
     # Hot-path non-blocking sidecar writers (called inside step())
@@ -211,56 +297,206 @@ class RecordingCoordinator:
             if self.sidecar is not None and not self.sidecar.closed:
                 self.sidecar.record_command(tick_s, command)
 
-    # ------------------------------------------------------------------
-    # F5 Serialized off-tick recording worker
-    # ------------------------------------------------------------------
+    def flush_cleanup(self, timeout_s: float = 2.0) -> bool:
+        return self._cleanup_worker.flush(timeout_s=timeout_s)
 
-    def _ensure_op_worker_locked(self) -> None:
-        if self._op_thread is not None and self._op_thread.is_alive():
-            return
-        thread = threading.Thread(
-            target=self._op_worker_loop,
-            name="teleop-recording-worker",
-            daemon=True,
-        )
-        self._op_thread = thread
-        thread.start()
+    def stop_cleanup_worker(self, timeout_s: float = 1.0) -> None:
+        self._cleanup_worker.stop(timeout_s=timeout_s)
+
+    # ------------------------------------------------------------------
+    # F5 / R08 / R09: Serialized generation-fenced recording worker
+    # ------------------------------------------------------------------
 
     def _op_worker_loop(self) -> None:
         while True:
             with self._op_cond:
                 while not self._op_queue:
                     self._op_cond.wait()
-                item = self._op_queue.popleft()
-            if item is None:
+                op = self._op_queue.popleft()
+            if op is None:
                 return
-            context, fn = item
             try:
-                fn()
-            except Exception as exc:
                 with self._op_cond:
-                    self._pending_errors.append(
-                        RecordingErrorEvent(exc=exc, context=context)
+                    stale = (
+                        self._session_closed
+                        or op.generation != self._session_generation
                     )
+                if stale:
+                    if op.done is not None:
+                        op.error = RuntimeError(
+                            "Recording operation superseded by disconnect or close"
+                        )
+                    continue
+                op.result = op.fn()
+            except Exception as exc:
+                if op.done is not None:
+                    op.error = exc
+                else:
+                    with self._op_cond:
+                        if (
+                            not self._session_closed
+                            and op.generation == self._session_generation
+                        ):
+                            self._pending_errors.append(
+                                RecordingErrorEvent(
+                                    exc=exc,
+                                    context=op.context,
+                                    generation=op.generation,
+                                )
+                            )
             finally:
+                if op.done is not None:
+                    op.done.set()
                 with self._op_cond:
                     self._op_in_flight = max(0, self._op_in_flight - 1)
-                    if context == "start_episode":
-                        self._op_pending_starts = max(0, self._op_pending_starts - 1)
                     if self._op_in_flight == 0:
                         self._op_cond.notify_all()
 
-    def _enqueue_op(self, context: str, fn: Callable[[], None]) -> bool:
+    def _reconcile_failed_start_intent(self, episode_token: int) -> None:
         with self._op_cond:
-            if self._op_stopped or self._is_closed():
-                return False
-            self._ensure_op_worker_locked()
-            self._op_queue.append((context, fn))
-            self._op_in_flight += 1
-            if context == "start_episode":
-                self._op_pending_starts += 1
-            self._op_cond.notify_all()
-            return True
+            if self._intended_episode_token == episode_token:
+                self._intended_active = False
+                self._intended_episode_token = None
+
+    def _enqueue_op_locked(self, op: _RecordingOp) -> None:
+        if self._op_thread is None or not self._op_thread.is_alive():
+            self._op_thread = threading.Thread(
+                target=self._op_worker_loop,
+                name="teleop-recording-worker",
+                daemon=True,
+            )
+            self._op_thread.start()
+        self._op_queue.append(op)
+        self._op_in_flight += 1
+        self._op_cond.notify_all()
+
+    def _enqueue_start_locked(
+        self,
+        *,
+        run_id: str | None = None,
+        extra_tags: Mapping[str, str] | None = None,
+        extra_metadata: Mapping[str, Any] | None = None,
+        trigger_event: TriggerEvent | None = None,
+    ) -> bool:
+        if self._op_stopped or self._is_closed() or self._session_closed:
+            return False
+        if self._intended_active:
+            return False
+        self._next_episode_token += 1
+        tok = self._next_episode_token
+        self._intended_active = True
+        self._intended_episode_token = tok
+        op_gen = self._session_generation
+        tags_copy = dict(extra_tags) if extra_tags is not None else None
+        meta_copy = dict(extra_metadata) if extra_metadata is not None else None
+
+        def _run() -> None:
+            res = self._start_episode_impl(
+                run_id=run_id,
+                extra_tags=tags_copy,
+                extra_metadata=meta_copy,
+                expected_generation=op_gen,
+                episode_token=tok,
+                require_connected=True,
+            )
+            if res is not None and trigger_event is not None:
+                self.write_trigger(trigger_event)
+
+        self._enqueue_op_locked(
+            _RecordingOp(
+                context="start_episode",
+                generation=op_gen,
+                fn=_run,
+                episode_token=tok,
+            )
+        )
+        return True
+
+    def _enqueue_stop_locked(
+        self,
+        *,
+        outcome: EpisodeOutcome = "success",
+        outcome_reason: str | None = None,
+        trigger_event: TriggerEvent | None = None,
+    ) -> bool:
+        if self._op_stopped or self._is_closed() or self._session_closed:
+            return False
+        if not self._intended_active or self._intended_episode_token is None:
+            return False
+        target_token = self._intended_episode_token
+        self._intended_active = False
+        self._intended_episode_token = None
+        op_gen = self._session_generation
+
+        def _run() -> None:
+            if trigger_event is not None:
+                self.write_trigger(trigger_event)
+            self._stop_episode_impl(
+                outcome=outcome,
+                outcome_reason=outcome_reason,
+                expected_generation=op_gen,
+                expected_token=target_token,
+            )
+
+        self._enqueue_op_locked(
+            _RecordingOp(
+                context="stop_episode",
+                generation=op_gen,
+                fn=_run,
+                episode_token=target_token,
+            )
+        )
+        return True
+
+    def _submit_sync_op(
+        self,
+        *,
+        context: str,
+        fn_factory: Callable[[int, int | None], Callable[[], Any]],
+        allocate_start_token: bool = False,
+        consume_stop_token: bool = False,
+    ) -> Any:
+        """Execute a synchronous lifecycle call through the single serialized queue."""
+        on_worker = threading.current_thread() is self._op_thread
+        done = None if on_worker else threading.Event()
+        with self._op_cond:
+            if not on_worker and (self._op_stopped or self._session_closed):
+                if consume_stop_token:
+                    return None
+                raise RuntimeError("RecordingCoordinator is closed")
+            gen = self._session_generation
+            tok: int | None = None
+            if allocate_start_token:
+                if self._intended_active:
+                    raise RuntimeError("Recording episode is already active")
+                self._next_episode_token += 1
+                tok = self._next_episode_token
+                self._intended_active = True
+                self._intended_episode_token = tok
+            elif consume_stop_token:
+                if not self._intended_active:
+                    return None
+                tok = self._intended_episode_token
+                self._intended_active = False
+                self._intended_episode_token = None
+            if on_worker:
+                fn = fn_factory(gen, tok)
+            else:
+                op = _RecordingOp(
+                    context=context,
+                    generation=gen,
+                    fn=fn_factory(gen, tok),
+                    done=done,
+                    episode_token=tok,
+                )
+                self._enqueue_op_locked(op)
+        if on_worker:
+            return fn()
+        assert done is not None
+        done.wait()
+        if op.error is not None:
+            raise op.error
+        return op.result
 
     def enqueue_start_episode(
         self,
@@ -270,21 +506,13 @@ class RecordingCoordinator:
         extra_metadata: Mapping[str, Any] | None = None,
         trigger_event: TriggerEvent | None = None,
     ) -> bool:
-        tags_copy = dict(extra_tags) if extra_tags is not None else None
-        meta_copy = dict(extra_metadata) if extra_metadata is not None else None
-
-        def _run() -> None:
-            if self._is_closed() or not self._is_connected() or self.recording_active:
-                return
-            self.start_episode(
+        with self._op_cond:
+            return self._enqueue_start_locked(
                 run_id=run_id,
-                extra_tags=tags_copy,
-                extra_metadata=meta_copy,
+                extra_tags=extra_tags,
+                extra_metadata=extra_metadata,
+                trigger_event=trigger_event,
             )
-            if trigger_event is not None:
-                self.write_trigger(trigger_event)
-
-        return self._enqueue_op("start_episode", _run)
 
     def enqueue_stop_episode(
         self,
@@ -292,42 +520,87 @@ class RecordingCoordinator:
         outcome: EpisodeOutcome = "success",
         outcome_reason: str | None = None,
     ) -> bool:
-        def _run() -> None:
-            if not self.recording_active:
-                return
-            self.stop_episode(
-                outcome=outcome,
-                outcome_reason=outcome_reason,
+        with self._op_cond:
+            return self._enqueue_stop_locked(
+                outcome=outcome, outcome_reason=outcome_reason
             )
 
-        return self._enqueue_op("stop_episode", _run)
+    def enqueue_toggle_recording(
+        self,
+        *,
+        outcome: EpisodeOutcome = "success",
+        outcome_reason: str | None = None,
+        trigger_event: TriggerEvent | None = None,
+    ) -> bool:
+        """Atomically enqueue either a start or a run-identified stop based on intended state."""
+        with self._op_cond:
+            if not self._intended_active:
+                payload = trigger_event.payload if trigger_event is not None else {}
+                raw_run_id = payload.get("run_id")
+                extra_tags = payload.get("tags")
+                extra_metadata = payload.get("metadata")
+                return self._enqueue_start_locked(
+                    run_id=str(raw_run_id) if raw_run_id is not None else None,
+                    extra_tags=extra_tags if isinstance(extra_tags, Mapping) else None,
+                    extra_metadata=(
+                        extra_metadata if isinstance(extra_metadata, Mapping) else None
+                    ),
+                    trigger_event=trigger_event,
+                )
+            self._enqueue_stop_locked(
+                outcome=outcome,
+                outcome_reason=outcome_reason,
+                trigger_event=trigger_event,
+            )
+            return False
 
     def enqueue_attach_sidecar(self, run_id: str) -> bool:
-        def _run() -> None:
-            if (
-                self._is_closed()
-                or not self._is_connected()
-                or self.recording_active
-                or self.attached_run_id is not None
-            ):
-                return
-            self.attach_sidecar(run_id)
+        with self._op_cond:
+            if self._op_stopped or self._is_closed() or self._session_closed:
+                return False
+            op_gen = self._session_generation
 
-        return self._enqueue_op("attach_sidecar", _run)
+            def _run() -> None:
+                if (
+                    self._is_generation_stale(op_gen)
+                    or not self._is_connected()
+                    or self.recording_active
+                    or self.attached_run_id is not None
+                ):
+                    return
+                self.attach_sidecar(run_id)
+
+            self._enqueue_op_locked(
+                _RecordingOp(context="attach_sidecar", generation=op_gen, fn=_run)
+            )
+            return True
 
     def enqueue_cleanup_orphaned(self, interrupted_run_id: str) -> bool:
-        def _run() -> None:
-            if self._is_closed() or not self._is_connected():
-                return
-            self.cleanup_orphaned_recording(interrupted_run_id)
+        with self._op_cond:
+            if self._op_stopped or self._is_closed() or self._session_closed:
+                return False
+            op_gen = self._session_generation
 
-        return self._enqueue_op("cleanup_orphaned_recording", _run)
+            def _run() -> None:
+                if self._is_generation_stale(op_gen) or not self._is_connected():
+                    return
+                self.cleanup_orphaned_recording(interrupted_run_id)
+
+            self._enqueue_op_locked(
+                _RecordingOp(
+                    context="cleanup_orphaned_recording",
+                    generation=op_gen,
+                    fn=_run,
+                )
+            )
+            return True
 
     def drain_errors(self) -> list[RecordingErrorEvent]:
         with self._op_cond:
             if not self._pending_errors:
                 return []
-            out = list(self._pending_errors)
+            current_gen = self._session_generation
+            out = [ev for ev in self._pending_errors if ev.generation == current_gen]
             self._pending_errors.clear()
             return out
 
@@ -341,39 +614,42 @@ class RecordingCoordinator:
                 self._op_cond.wait(timeout=remaining)
             return True
 
-    def _discard_queued_ops(self) -> None:
+    def _discard_queued_ops(self, *, reason: str = "transport disconnected") -> None:
+        discarded_sync: list[_RecordingOp] = []
         with self._op_cond:
             dropped = 0
-            dropped_starts = 0
-            kept: deque[tuple[str, Callable[[], None]] | None] = deque()
+            kept: deque[_RecordingOp | None] = deque()
             for item in self._op_queue:
                 if item is None:
                     kept.append(None)
                 else:
                     dropped += 1
-                    if item[0] == "start_episode":
-                        dropped_starts += 1
+                    if item.done is not None:
+                        discarded_sync.append(item)
             self._op_queue = kept
             if dropped:
                 self._op_in_flight = max(0, self._op_in_flight - dropped)
-                self._op_pending_starts = max(
-                    0, self._op_pending_starts - dropped_starts
-                )
                 self._op_cond.notify_all()
+        for op in discarded_sync:
+            op.error = RuntimeError(f"Recording operation canceled: {reason}")
+            if op.done is not None:
+                op.done.set()
 
-    def stop_worker(self, timeout_s: float = 2.0) -> None:
+    def stop_worker(self, timeout_s: float = 2.0) -> bool:
         with self._op_cond:
             self._op_stopped = True
             worker = self._op_thread
             if worker is None:
-                return
+                return True
             self._op_queue.append(None)
             self._op_cond.notify_all()
         if worker.is_alive() and worker is not threading.current_thread():
             worker.join(timeout=float(timeout_s))
+        alive = worker.is_alive()
         with self._op_cond:
-            if self._op_thread is worker and not worker.is_alive():
+            if self._op_thread is worker and not alive:
                 self._op_thread = None
+        return not alive
 
     # ------------------------------------------------------------------
     # Sink recording & sidecar helpers
@@ -397,19 +673,6 @@ class RecordingCoordinator:
             return validate_traceparent(cfg_tp)
         return generate_traceparent()
 
-    def _sink_mark_recording(
-        self,
-        kind: str,
-        payload: Mapping[str, Any] | None = None,
-        *,
-        expected_run_id: str | None = None,
-    ) -> dict[str, Any]:
-        return self._sink.mark_recording(
-            kind,
-            payload,
-            expected_run_id=expected_run_id,
-        )
-
     def _sink_stop_recording(
         self,
         *,
@@ -428,15 +691,14 @@ class RecordingCoordinator:
             "outcome_reason": outcome_reason,
             "metadata_update": metadata_update,
         }
-        optional_fields: dict[str, Any] = {
-            "expected_run_id": expected_run_id,
-            "episode_kind": episode_kind,
-            "contains_recovery": contains_recovery,
-            "failure_mode": failure_mode,
-            "retention_policy": retention_policy,
-            "assignment_id": assignment_id,
-        }
-        for key, value in optional_fields.items():
+        for key, value in (
+            ("expected_run_id", expected_run_id),
+            ("episode_kind", episode_kind),
+            ("contains_recovery", contains_recovery),
+            ("failure_mode", failure_mode),
+            ("retention_policy", retention_policy),
+            ("assignment_id", assignment_id),
+        ):
             if value is not None:
                 kwargs[key] = value
         return self._sink.stop_recording(**kwargs)
@@ -456,19 +718,6 @@ class RecordingCoordinator:
             return raw.strip()
         return self._get_config().client_id or "stator_teleop"
 
-    def _sink_stream_sidecar(
-        self,
-        chunks: Any,
-        *,
-        live: bool = False,
-        on_cancel_handle: Callable[[Callable[[], None] | None], None] | None = None,
-    ) -> dict[str, Any]:
-        stream_fn = getattr(self._sink, "stream_sidecar", None)
-        if not callable(stream_fn):
-            raise RuntimeError("ControlSink does not support stream_sidecar()")
-        res = stream_fn(chunks, live=live, on_cancel_handle=on_cancel_handle)
-        return dict(res) if isinstance(res, Mapping) else {}
-
     def _should_stream_live_sidecar(self) -> bool:
         rec = self._get_config().recording
         return (
@@ -477,21 +726,42 @@ class RecordingCoordinator:
             and (rec.sidecar_dir is not None or rec.sidecar_in_run_dir)
         )
 
+    def _sink_stream_sidecar(
+        self,
+        chunks: Any,
+        *,
+        live: bool = False,
+        on_cancel_handle: Callable[[Callable[[], None] | None], None] | None = None,
+        traceparent: str | None = None,
+    ) -> dict[str, Any]:
+        stream_fn = getattr(self._sink, "stream_sidecar", None)
+        if not callable(stream_fn):
+            raise RuntimeError("ControlSink does not support stream_sidecar()")
+        kwargs: dict[str, Any] = {"live": live, "on_cancel_handle": on_cancel_handle}
+        if traceparent is not None:
+            kwargs["traceparent"] = traceparent
+        res = stream_fn(chunks, **kwargs)
+        return dict(res) if isinstance(res, Mapping) else {}
+
     def _sink_upload_sidecar(
         self,
         *,
         run_id: str,
         payload: bytes,
         stream_name: str = DEFAULT_RUN_DIR_SIDECAR_FILENAME,
+        traceparent: str | None = None,
     ) -> dict[str, Any]:
         upload_fn = getattr(self._sink, "upload_sidecar", None)
         if not callable(upload_fn):
             raise RuntimeError("ControlSink does not support upload_sidecar()")
-        res = upload_fn(
-            run_id=run_id,
-            payload=payload,
-            stream_name=stream_name,
-        )
+        kwargs: dict[str, Any] = {
+            "run_id": run_id,
+            "payload": payload,
+            "stream_name": stream_name,
+        }
+        if traceparent is not None:
+            kwargs["traceparent"] = traceparent
+        res = upload_fn(**kwargs)
         return dict(res) if isinstance(res, Mapping) else {}
 
     def _sink_cancel_recording(
@@ -505,9 +775,7 @@ class RecordingCoordinator:
             res = cancel_fn(expected_run_id=expected_run_id, reason=reason)
             return dict(res) if isinstance(res, Mapping) else {}
         return self._sink_stop_recording(
-            outcome="aborted",
-            outcome_reason=reason,
-            expected_run_id=expected_run_id,
+            outcome="aborted", outcome_reason=reason, expected_run_id=expected_run_id
         )
 
     def _sink_status_recording(self) -> dict[str, Any] | None:
@@ -517,12 +785,13 @@ class RecordingCoordinator:
         result = status_fn()
         return dict(result) if isinstance(result, Mapping) else None
 
-    def _cleanup_sidecar_staging_dir(self, staging_dir: Path | None = None) -> None:
-        target = self._sidecar_staging_dir if staging_dir is None else staging_dir
-        if staging_dir is None or staging_dir == self._sidecar_staging_dir:
-            self._sidecar_staging_dir = None
-        if target is not None:
-            shutil.rmtree(target, ignore_errors=True)
+    def _release_recording_lease_best_effort(self) -> None:
+        release_fn = getattr(self._sink, "release_lease", None)
+        if callable(release_fn):
+            try:
+                release_fn(resource="recording")
+            except Exception:
+                pass
 
     def _build_sidecar_metadata(
         self,
@@ -546,324 +815,175 @@ class RecordingCoordinator:
             metadata.update(time_sync_meta)
         return metadata, episode_traceparent
 
-    def _open_live_sidecar_for_run(
+    def _run_finalize_sidecar(
         self,
-        run_id: str,
         *,
-        local_path: Path | None,
-        metadata: Mapping[str, Any],
-        episode_uuid: str | None = None,
-    ) -> tuple[JsonlInputSidecar, LiveSidecarStream]:
-        live_ref: list[LiveSidecarStream] = []
-
-        def _stream_live(chunks: Any) -> dict[str, Any]:
-            cancel_cb = live_ref[0].set_cancel_callback if live_ref else None
-            return self._sink_stream_sidecar(
-                chunks,
-                live=True,
-                on_cancel_handle=cancel_cb,
-            )
-
-        live_stream = LiveSidecarStream(
-            stream_fn=_stream_live,
-            run_id=run_id,
-            producer_id=self._sink_sidecar_producer_id(),
-            stream_name=DEFAULT_RUN_DIR_SIDECAR_FILENAME,
+        staging_dir: Path | None,
+        **kwargs: Any,
+    ) -> SidecarFinalizeResult:
+        if staging_dir == self._sidecar_staging_dir:
+            self._sidecar_staging_dir = None
+        return finalize_sidecar(
+            staging_dir=staging_dir,
+            upload_sidecar_fn=self._sink_upload_sidecar,
+            supports_upload=self._sink_supports_upload_sidecar(),
+            record_event=self._record_event,
+            **kwargs,
         )
-        live_ref.append(live_stream)
-        live_stream.start()
-        try:
-            sidecar = JsonlInputSidecar(
-                local_path,
-                run_id=run_id,
-                metadata=metadata,
-                episode_uuid=episode_uuid,
-                on_line=live_stream.enqueue,
-            )
-        except Exception:
-            live_stream.abort()
-            raise
-        return sidecar, live_stream
 
     # ------------------------------------------------------------------
-    # Marker background worker
+    # Marker & Acquisition watcher delegation
     # ------------------------------------------------------------------
-
-    def _ensure_marker_worker_locked(self) -> None:
-        if self._marker_thread is not None and self._marker_thread.is_alive():
-            return
-        thread = threading.Thread(
-            target=self._marker_worker,
-            name="teleop-recorder-mark",
-            daemon=True,
-        )
-        self._marker_thread = thread
-        thread.start()
-
-    def _marker_worker(self) -> None:
-        while True:
-            with self._marker_cond:
-                while not self._marker_queue:
-                    self._marker_cond.wait()
-                item = self._marker_queue.popleft()
-            if item is None:
-                return
-            kind, data, trace_id, expected_run_id = item
-            try:
-                with trace_scope_cm(trace_id):
-                    self._sink_mark_recording(
-                        kind, data, expected_run_id=expected_run_id
-                    )
-            except Exception as exc:
-                logger.warning("Failed to emit recording marker %r: %s", kind, exc)
-                self._record_event(
-                    "WARN",
-                    "recorder",
-                    f"Marker {kind} failed: {exc}",
-                )
-            finally:
-                with self._marker_cond:
-                    self._marker_in_flight = max(0, self._marker_in_flight - 1)
-                    if self._marker_in_flight == 0:
-                        self._marker_cond.notify_all()
 
     def emit_marker(self, kind: str, payload: Mapping[str, Any] | None = None) -> None:
-        if not self.recording_active or not self._is_connected():
+        # R09: Atomically capture recording ownership before enqueuing marker.
+        with self.sidecar_lock:
+            if not self.recording_active or not self.active_run_id:
+                return
+            expected_run_id = self.active_run_id
+        with self._op_cond:
+            op_gen = self._session_generation
+        if not self._is_connected():
             return
-        trace_id = self._ensure_trace_id()
-        expected_run_id = self.active_run_id
-        data = dict(payload or {})
-        with self._marker_cond:
-            if self._marker_stopped:
-                return
-            if len(self._marker_queue) >= self._marker_max_queue:
-                logger.warning(
-                    "Dropping recording marker %r: marker queue full (%d)",
-                    kind,
-                    self._marker_max_queue,
-                )
-                return
-            self._ensure_marker_worker_locked()
-            self._marker_queue.append((kind, data, trace_id, expected_run_id))
-            self._marker_in_flight += 1
-            self._marker_cond.notify_all()
+        self._marker_worker.enqueue(
+            kind,
+            dict(payload or {}),
+            self._ensure_trace_id(),
+            expected_run_id,
+            op_gen,
+        )
 
     def flush_markers(self, timeout_s: float = 1.0) -> bool:
-        deadline = time.monotonic() + max(0.0, timeout_s)
-        with self._marker_cond:
-            while self._marker_in_flight > 0:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0.0:
-                    return False
-                self._marker_cond.wait(timeout=remaining)
-            return True
+        return self._marker_worker.flush(timeout_s=timeout_s)
 
     def discard_queued_markers(self) -> None:
-        with self._marker_cond:
-            dropped = 0
-            kept: deque[tuple[str, dict[str, Any], str, str | None] | None] = deque()
-            for item in self._marker_queue:
-                if item is None:
-                    kept.append(None)
-                else:
-                    dropped += 1
-            self._marker_queue = kept
-            if dropped:
-                self._marker_in_flight = max(0, self._marker_in_flight - dropped)
-                self._marker_cond.notify_all()
+        self._marker_worker.discard_queued()
 
     def stop_marker_worker(self, timeout_s: float = 0.5) -> None:
-        with self._marker_cond:
-            self._marker_stopped = True
-            worker = self._marker_thread
-            if worker is None:
-                return
-            self._marker_queue.append(None)
-            self._marker_cond.notify_all()
-        if worker.is_alive():
-            worker.join(timeout=timeout_s)
-        with self._marker_cond:
-            if self._marker_thread is worker and not worker.is_alive():
-                self._marker_thread = None
+        self._marker_worker.stop(timeout_s=timeout_s)
 
-    # ------------------------------------------------------------------
-    # Acquisition state watcher (Hub-and-Spoke live sidecar auto-follow)
-    # ------------------------------------------------------------------
+    def _open_watch_stream(self) -> Any:
+        watch_fn = getattr(self._sink, "watch_acquisition", None)
+        return watch_fn() if callable(watch_fn) else None
 
     def start_acquisition_watcher(self) -> None:
-        if self._is_closed() or not self._is_connected():
+        if (
+            self._is_closed()
+            or not self._is_connected()
+            or not self._should_stream_live_sidecar()
+        ):
             return
-        if not self._should_stream_live_sidecar():
-            return
-        with self._acq_watch_lock:
-            if self.acq_watch_thread is not None and self.acq_watch_thread.is_alive():
-                return
-            self._acq_watch_generation += 1
-            generation = self._acq_watch_generation
-            stop_event = threading.Event()
-            self._acq_watch_stop = stop_event
-            thread = threading.Thread(
-                target=self._acquisition_watcher_loop,
-                args=(generation, stop_event),
-                name="teleop-acq-watcher",
-                daemon=True,
-            )
-            self.acq_watch_thread = thread
-        thread.start()
+        self._acq_watcher.start()
 
     def stop_acquisition_watcher(self, *, join_timeout_s: float = 0.0) -> None:
-        with self._acq_watch_lock:
-            self._acq_watch_generation += 1
-            stop_event = self._acq_watch_stop
-            self._acq_watch_stop = None
-            if stop_event is not None:
-                stop_event.set()
-            stream = self._acq_watch_stream
-            self._acq_watch_stream = None
-            thread = self.acq_watch_thread
-            self.acq_watch_thread = None
-        if stream is not None:
-            close_fn = getattr(stream, "close", None)
-            if callable(close_fn):
-                try:
-                    close_fn()
-                except Exception:
-                    pass
-        if (
-            join_timeout_s > 0.0
-            and thread is not None
-            and thread.is_alive()
-            and thread is not threading.current_thread()
-        ):
-            thread.join(timeout=float(join_timeout_s))
-
-    def _acquisition_watcher_loop(
-        self, generation: int, stop_event: threading.Event
-    ) -> None:
-        try:
-            while not stop_event.is_set() and not self._is_closed():
-                with self._acq_watch_lock:
-                    if generation != self._acq_watch_generation:
-                        return
-                if not self._is_connected():
-                    return
-
-                watch_fn = getattr(self._sink, "watch_acquisition", None)
-                stream: Any = None
-                if callable(watch_fn):
-                    try:
-                        stream = watch_fn()
-                    except Exception as exc:
-                        if not stop_event.is_set() and not self._is_closed():
-                            logger.debug("watch_acquisition() failed: %s", exc)
-                        stream = None
-
-                if stream is not None:
-                    with self._acq_watch_lock:
-                        if (
-                            generation != self._acq_watch_generation
-                            or stop_event.is_set()
-                        ):
-                            close_fn = getattr(stream, "close", None)
-                            if callable(close_fn):
-                                try:
-                                    close_fn()
-                                except Exception:
-                                    pass
-                            return
-                        self._acq_watch_stream = stream
-                    try:
-                        for event in stream:
-                            if stop_event.is_set() or self._is_closed():
-                                return
-                            with self._acq_watch_lock:
-                                if generation != self._acq_watch_generation:
-                                    return
-                            if isinstance(event, AcquisitionStateEvent):
-                                self._handle_acquisition_event(event)
-                    except Exception as exc:
-                        if not stop_event.is_set() and not self._is_closed():
-                            logger.debug("Acquisition watcher stream ended: %s", exc)
-                    finally:
-                        with self._acq_watch_lock:
-                            if self._acq_watch_stream is stream:
-                                self._acq_watch_stream = None
-                        close_fn = getattr(stream, "close", None)
-                        if callable(close_fn):
-                            try:
-                                close_fn()
-                            except Exception:
-                                pass
-                    if stop_event.wait(0.1):
-                        return
-                    continue
-
-                status_fn = getattr(self._sink, "status_recording", None)
-                if not callable(status_fn):
-                    return
-                try:
-                    status = self._sink_status_recording()
-                except Exception:
-                    status = None
-                if isinstance(status, Mapping):
-                    raw_state = (
-                        str(status.get("state") or status.get("status") or "idle")
-                        .strip()
-                        .lower()
-                    )
-                    raw_run_id = status.get("active_run_id") or status.get("run_id")
-                    run_id = (
-                        str(raw_run_id).strip()
-                        if isinstance(raw_run_id, str) and raw_run_id.strip()
-                        else None
-                    )
-                    raw_uuid = status.get("episode_uuid")
-                    ep_uuid = (
-                        str(raw_uuid).strip()
-                        if isinstance(raw_uuid, str) and raw_uuid.strip()
-                        else None
-                    )
-                    self._handle_acquisition_event(
-                        AcquisitionStateEvent(
-                            run_id=run_id,
-                            state=raw_state,
-                            episode_uuid=ep_uuid,
-                        )
-                    )
-                if stop_event.wait(0.2):
-                    return
-        finally:
-            with self._acq_watch_lock:
-                if self.acq_watch_thread is threading.current_thread():
-                    self.acq_watch_thread = None
-                if self._acq_watch_stop is stop_event:
-                    self._acq_watch_stop = None
+        self._acq_watcher.stop(join_timeout_s=join_timeout_s)
 
     def _handle_acquisition_event(self, event: AcquisitionStateEvent) -> None:
-        state = event.state
-        if state == "recording" and event.run_id:
+        if event.state == "recording" and event.run_id:
             self._on_external_acquisition_recording(event.run_id, event.episode_uuid)
-        elif state == "finalizing":
+        elif event.state == "finalizing":
             self._on_external_acquisition_finalizing(event.run_id)
-        elif state in ("canceled", "failed", "complete", "idle"):
-            self._on_external_acquisition_ended(event.run_id, state)
+        elif event.state in ("canceled", "failed", "complete", "idle"):
+            self._on_external_acquisition_ended(event.run_id, event.state)
+
+    def _finish_watched_sidecar(
+        self,
+        run_id: str,
+        sidecar: JsonlInputSidecar | None,
+        live_stream: LiveSidecarStream | None,
+        staging_dir: Path | None,
+        *,
+        abort: bool,
+        end_state: str = "finalizing",
+        traceparent: str | None = None,
+    ) -> dict[str, Any] | None:
+        fin = self._run_finalize_sidecar(
+            run_id=run_id,
+            sidecar=sidecar,
+            live_stream=live_stream,
+            staging_dir=staging_dir,
+            use_stream_sidecar=False,
+            abort=abort,
+            end_state=end_state,
+            traceparent=traceparent,
+            event_source="sidecar",
+        )
+        if fin.error is not None:
+            logger.warning(
+                "Failed finalizing live sidecar for %s: %s", run_id, fin.error
+            )
+            self._record_event(
+                "WARN",
+                "sidecar",
+                f"Failed finalizing live sidecar for {run_id}: {fin.error}",
+            )
+            return None
+        if fin.upload_res is not None:
+            with self.sidecar_lock:
+                self._sidecar_uploads.append(dict(fin.upload_res))
+            self._record_event(
+                "INFO",
+                "sidecar",
+                f"Finalized live sidecar for {run_id} ({fin.upload_res.get('bytes_written', 0)} bytes)",
+            )
+            logger.info(
+                "Finalized live sidecar for %s (%d bytes, sha256=%s, dropped=%d)",
+                run_id,
+                int(fin.upload_res.get("bytes_written", 0)),
+                fin.upload_res.get("sha256_hex", ""),
+                int((fin.sidecar_stats or {}).get("dropped_chunks", 0)),
+            )
+        return fin.upload_res
+
+    def _detach_attached_locked(
+        self,
+    ) -> tuple[
+        str,
+        JsonlInputSidecar | None,
+        LiveSidecarStream | None,
+        Path | None,
+        str | None,
+    ]:
+        assert self._attached_run_id is not None
+        out = (
+            self._attached_run_id,
+            self.sidecar,
+            self.live_sidecar,
+            self._sidecar_staging_dir,
+            self._attached_traceparent,
+        )
+        self.sidecar = None
+        self.live_sidecar = None
+        self._sidecar_staging_dir = None
+        self._attached_run_id = None
+        self._attached_episode_uuid = None
+        self._attached_traceparent = None
+        self._attached_seen_active = False
+        self._completed_sidecar_runs.append(out[0])
+        return out
 
     def _on_external_acquisition_recording(
         self, run_id: str, episode_uuid: str | None
     ) -> None:
-        old_sidecar: JsonlInputSidecar | None = None
-        old_live: LiveSidecarStream | None = None
-        old_staging: Path | None = None
-        old_run_id: str | None = None
+        detached: (
+            tuple[
+                str,
+                JsonlInputSidecar | None,
+                LiveSidecarStream | None,
+                Path | None,
+                str | None,
+            ]
+            | None
+        ) = None
+        watch_gen = self.session_generation
 
         with self.sidecar_lock:
             if (
-                self._is_closed()
+                self._is_generation_stale(watch_gen)
                 or self.recording_active
                 or self._teleop_starting_recording
+                or run_id in self._completed_sidecar_runs
             ):
-                return
-            if run_id in self._completed_sidecar_runs:
                 return
             if self._attached_run_id == run_id and self.sidecar is not None:
                 self._attached_seen_active = True
@@ -871,42 +991,34 @@ class RecordingCoordinator:
                     self._attached_episode_uuid = episode_uuid
                 return
             if self._attached_run_id is not None and self._attached_run_id != run_id:
-                old_sidecar = self.sidecar
-                old_live = self.live_sidecar
-                old_staging = self._sidecar_staging_dir
-                old_run_id = self._attached_run_id
-                self.sidecar = None
-                self.live_sidecar = None
-                self._sidecar_staging_dir = None
-                self._attached_run_id = None
-                self._attached_episode_uuid = None
-                self._attached_seen_active = False
-                self._completed_sidecar_runs.append(old_run_id)
+                detached = self._detach_attached_locked()
 
-        if old_sidecar is not None or old_live is not None:
-            self._finalize_detached_sidecar(
-                old_run_id or "",
-                old_sidecar,
-                old_live,
-                old_staging,
-                abort=False,
-            )
+        if detached is not None:
+            old_id, old_sc, old_live, old_stage, old_tp = detached
+            if old_sc is not None or old_live is not None:
+                self._finish_watched_sidecar(
+                    old_id, old_sc, old_live, old_stage, abort=False, traceparent=old_tp
+                )
 
-        if self._is_closed() or not self._is_connected():
+        if self._is_generation_stale(watch_gen) or not self._is_connected():
             return
 
         sidecar_dir = self._get_config().recording.sidecar_dir
-        local_path: Path | None = None
-        if sidecar_dir is not None and not _is_run_dir_sentinel(sidecar_dir):
-            local_path = (Path(sidecar_dir) / f"{run_id}.jsonl").resolve()
-
-        sidecar_metadata, _ = self._build_sidecar_metadata()
+        local_path = (
+            (Path(sidecar_dir) / f"{run_id}.jsonl").resolve()
+            if sidecar_dir is not None and not is_run_dir_sentinel(sidecar_dir)
+            else None
+        )
+        sidecar_metadata, episode_traceparent = self._build_sidecar_metadata()
         try:
-            new_sidecar, new_live = self._open_live_sidecar_for_run(
+            new_sidecar, new_live = open_live_sidecar_for_run(
                 run_id,
                 local_path=local_path,
                 metadata=sidecar_metadata,
+                producer_id=self._sink_sidecar_producer_id(),
+                stream_sidecar_fn=self._sink_stream_sidecar,
                 episode_uuid=episode_uuid,
+                traceparent=episode_traceparent,
             )
         except Exception as exc:
             logger.warning(
@@ -922,7 +1034,7 @@ class RecordingCoordinator:
         installed = False
         with self.sidecar_lock:
             if (
-                not self._is_closed()
+                not self._is_generation_stale(watch_gen)
                 and not self.recording_active
                 and not self._teleop_starting_recording
                 and self._attached_run_id is None
@@ -934,15 +1046,12 @@ class RecordingCoordinator:
                 self._last_sidecar_arm_stamp.clear()
                 self._attached_run_id = run_id
                 self._attached_episode_uuid = episode_uuid
+                self._attached_traceparent = episode_traceparent
                 self._attached_seen_active = True
                 installed = True
 
         if not installed:
-            try:
-                new_sidecar.close()
-            except Exception:
-                pass
-            new_live.abort(join_timeout_s=0.5)
+            close_detached_sidecar_resources(new_sidecar, new_live, None)
             return
 
         self._record_event(
@@ -958,152 +1067,40 @@ class RecordingCoordinator:
                 return
             if run_id is not None and run_id != self._attached_run_id:
                 return
-            target_run_id = self._attached_run_id
-            sidecar = self.sidecar
-            live_stream = self.live_sidecar
-            staging_dir = self._sidecar_staging_dir
-            self.sidecar = None
-            self.live_sidecar = None
-            self._sidecar_staging_dir = None
-            self._attached_run_id = None
-            self._attached_episode_uuid = None
-            self._attached_seen_active = False
-            self._completed_sidecar_runs.append(target_run_id)
-
-        self._finalize_detached_sidecar(
-            target_run_id, sidecar, live_stream, staging_dir, abort=False
+            target_id, sidecar, live_stream, staging_dir, attached_tp = (
+                self._detach_attached_locked()
+            )
+        self._finish_watched_sidecar(
+            target_id,
+            sidecar,
+            live_stream,
+            staging_dir,
+            abort=False,
+            traceparent=attached_tp,
         )
 
     def _on_external_acquisition_ended(self, run_id: str | None, state: str) -> None:
         with self.sidecar_lock:
             if self.recording_active or self._attached_run_id is None:
                 return
-            target_run_id = self._attached_run_id
-            matches = (run_id is not None and run_id == target_run_id) or (
-                self._attached_seen_active
-                and (run_id is None or run_id != target_run_id)
+            target_id = self._attached_run_id
+            matches = (run_id is not None and run_id == target_id) or (
+                self._attached_seen_active and (run_id is None or run_id != target_id)
             )
             if not matches:
                 return
-            sidecar = self.sidecar
-            live_stream = self.live_sidecar
-            staging_dir = self._sidecar_staging_dir
-            self.sidecar = None
-            self.live_sidecar = None
-            self._sidecar_staging_dir = None
-            self._attached_run_id = None
-            self._attached_episode_uuid = None
-            self._attached_seen_active = False
-            self._completed_sidecar_runs.append(target_run_id)
-
-        self._finalize_detached_sidecar(
-            target_run_id,
+            target_id, sidecar, live_stream, staging_dir, attached_tp = (
+                self._detach_attached_locked()
+            )
+        self._finish_watched_sidecar(
+            target_id,
             sidecar,
             live_stream,
             staging_dir,
             abort=True,
             end_state=state,
+            traceparent=attached_tp,
         )
-
-    def _finalize_detached_sidecar(
-        self,
-        run_id: str,
-        sidecar: JsonlInputSidecar | None,
-        live_stream: LiveSidecarStream | None,
-        staging_dir: Path | None,
-        *,
-        abort: bool,
-        end_state: str = "finalizing",
-    ) -> dict[str, Any] | None:
-        upload_res: dict[str, Any] | None = None
-        sidecar_stats: dict[str, Any] | None = None
-        try:
-            if sidecar is not None:
-                try:
-                    sidecar.close()
-                except Exception:
-                    pass
-            if live_stream is not None:
-                if abort:
-                    live_stream.abort(join_timeout_s=1.0)
-                    self._record_event(
-                        "INFO",
-                        "sidecar",
-                        f"Closed live sidecar for {run_id} (remote state={end_state})",
-                    )
-                else:
-                    sidecar_stats = live_stream.stats()
-                    dropped = int(sidecar_stats.get("dropped_chunks", 0))
-                    local_fallback = (
-                        sidecar.path
-                        if sidecar is not None
-                        and sidecar.path is not None
-                        and sidecar.path.is_file()
-                        else None
-                    )
-                    try:
-                        if dropped > 0 and local_fallback is not None:
-                            live_stream.abort(join_timeout_s=1.0)
-                            upload_res = self._sink_upload_sidecar(
-                                run_id=run_id,
-                                payload=local_fallback.read_bytes(),
-                                stream_name=DEFAULT_RUN_DIR_SIDECAR_FILENAME,
-                            )
-                            sidecar_stats["fallback_uploaded"] = True
-                            sidecar_stats["complete"] = True
-                            self._record_event(
-                                "WARN",
-                                "sidecar",
-                                f"Live sidecar dropped {dropped} lines for {run_id}; "
-                                "uploaded complete local fallback file",
-                            )
-                        else:
-                            upload_res = live_stream.finish(timeout_s=10.0)
-                            sidecar_stats = live_stream.stats()
-                            if int(sidecar_stats.get("dropped_chunks", 0)) > 0:
-                                self._record_event(
-                                    "WARN",
-                                    "sidecar",
-                                    f"Live sidecar for {run_id} dropped "
-                                    f"{sidecar_stats['dropped_chunks']} lines "
-                                    "(no local fallback file)",
-                                )
-                        upload_record = dict(upload_res)
-                        upload_record["sidecar_stats"] = dict(sidecar_stats)
-                        upload_record["dropped_chunks"] = int(
-                            sidecar_stats.get("dropped_chunks", 0)
-                        )
-                        upload_record["complete"] = bool(
-                            sidecar_stats.get("complete", True)
-                        )
-                        upload_res = upload_record
-                        with self.sidecar_lock:
-                            self._sidecar_uploads.append(dict(upload_record))
-                        self._record_event(
-                            "INFO",
-                            "sidecar",
-                            f"Finalized live sidecar for {run_id} "
-                            f"({upload_res.get('bytes_written', 0)} bytes)",
-                        )
-                        logger.info(
-                            "Finalized live sidecar for %s (%d bytes, sha256=%s, dropped=%d)",
-                            run_id,
-                            int(upload_res.get("bytes_written", 0)),
-                            upload_res.get("sha256_hex", ""),
-                            int(sidecar_stats.get("dropped_chunks", 0)),
-                        )
-                    except Exception as exc:
-                        logger.warning(
-                            "Failed finalizing live sidecar for %s: %s", run_id, exc
-                        )
-                        self._record_event(
-                            "WARN",
-                            "sidecar",
-                            f"Failed finalizing live sidecar for {run_id}: {exc}",
-                        )
-        finally:
-            self._cleanup_sidecar_staging_dir(staging_dir)
-        return upload_res
 
     def cleanup_orphaned_recording(self, interrupted_run_id: str) -> None:
         try:
@@ -1147,52 +1144,25 @@ class RecordingCoordinator:
                 f"Failed to stop orphaned recording {interrupted_run_id}: {exc}",
             )
 
-    def _resolve_sidecar_placement(
-        self,
-        *,
-        effective_run_id: str,
-        raw_run_dir: Any,
-        sent_start_sidecar_path: bool,
-    ) -> tuple[Path | None, str | None, str | None, bool]:
-        run_dir_str = raw_run_dir.strip() if isinstance(raw_run_dir, str) else ""
-        run_dir_path = Path(run_dir_str) if run_dir_str else None
-        rec = self._get_config().recording
-        sidecar_dir = rec.sidecar_dir
-
-        if sidecar_dir is None or _is_run_dir_sentinel(sidecar_dir):
-            wants_run_dir = _is_run_dir_sentinel(sidecar_dir) or rec.sidecar_in_run_dir
-            if not wants_run_dir or run_dir_path is None:
-                return None, None, None, False
-            if _is_local_writable_dir(run_dir_path):
-                local_path = (run_dir_path / DEFAULT_RUN_DIR_SIDECAR_FILENAME).resolve()
-                return local_path, DEFAULT_RUN_DIR_SIDECAR_FILENAME, None, False
-            if _is_run_dir_sentinel(sidecar_dir):
-                logger.warning(
-                    "Requested run_dir sidecar placement, but %s is not locally writable",
-                    run_dir_path,
-                )
-            return None, None, None, False
-
-        local_path = (Path(sidecar_dir) / f"{effective_run_id}.jsonl").resolve()
-        if run_dir_path is not None and not run_dir_path.is_dir():
-            logger.info(
-                "Cross-host recording detected (run_dir %s not mounted locally); "
-                "keeping sidecar local at %s and marking teleop_sidecar_origin='remote_host'",
-                run_dir_path,
-                local_path,
-            )
-            return local_path, None, "remote_host", sent_start_sidecar_path
-
-        if run_dir_path is not None:
-            resolved_run_dir = run_dir_path.resolve()
-            if local_path.is_relative_to(resolved_run_dir):
-                rel_path = local_path.relative_to(resolved_run_dir).as_posix()
-                return local_path, rel_path, None, False
-
-        return local_path, str(local_path), None, False
+    def _reconcile_stale_start(self, effective_run_id: str) -> None:
+        if self._is_closed() or self._session_closed:
+            if self._is_connected():
+                try:
+                    self._sink_stop_recording(
+                        outcome="aborted",
+                        outcome_reason="session_closed",
+                        expected_run_id=effective_run_id,
+                    )
+                except Exception:
+                    pass
+            return
+        if self._is_connected():
+            self.enqueue_cleanup_orphaned(effective_run_id)
+        else:
+            self._record_interrupted_run_id(effective_run_id)
 
     # ------------------------------------------------------------------
-    # Synchronous episode & sidecar lifecycle API
+    # Synchronous & serialized episode & sidecar lifecycle API
     # ------------------------------------------------------------------
 
     def start_episode(
@@ -1200,7 +1170,37 @@ class RecordingCoordinator:
         run_id: str | None = None,
         extra_tags: Mapping[str, str] | None = None,
         extra_metadata: Mapping[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        def _factory(gen: int, tok: int | None) -> Callable[[], Any]:
+            def _run() -> dict[str, Any]:
+                res = self._start_episode_impl(
+                    run_id=run_id,
+                    extra_tags=extra_tags,
+                    extra_metadata=extra_metadata,
+                    expected_generation=gen,
+                    episode_token=tok,
+                    require_connected=False,
+                    **kwargs,
+                )
+                if res is None:
+                    raise RuntimeError(
+                        "Session disconnected or closed during start_episode"
+                    )
+                return res
+
+            return _run
+
+        return self._submit_sync_op(
+            context="start_episode", fn_factory=_factory, allocate_start_token=True
+        )
+
+    def _start_episode_impl(
+        self,
         *,
+        run_id: str | None = None,
+        extra_tags: Mapping[str, str] | None = None,
+        extra_metadata: Mapping[str, Any] | None = None,
         episode_kind: EpisodeKind | None = None,
         contains_recovery: bool | None = None,
         failure_mode: str | None = None,
@@ -1208,51 +1208,63 @@ class RecordingCoordinator:
         assignment_id: str | None = None,
         scene_id: str | None = None,
         traceparent: str | None = None,
-    ) -> dict[str, Any]:
+        expected_generation: int | None = None,
+        episode_token: int | None = None,
+        require_connected: bool = False,
+    ) -> dict[str, Any] | None:
         with self._op_exec_lock:
+            if self._is_generation_stale(expected_generation) or (
+                require_connected and not self._is_connected()
+            ):
+                if episode_token is not None:
+                    self._reconcile_failed_start_intent(episode_token)
+                return None
+
             with self.sidecar_lock:
                 if self.recording_active:
+                    if episode_token is not None:
+                        self._reconcile_failed_start_intent(episode_token)
                     raise RuntimeError("Recording episode is already active")
                 if self._attached_run_id is not None:
+                    if episode_token is not None:
+                        self._reconcile_failed_start_intent(episode_token)
                     raise RuntimeError(
                         "External sidecar is attached; call push_sidecar() before starting a teleop-owned episode"
                     )
                 self._teleop_starting_recording = True
 
             rec = self._get_config().recording
+            published = False
             try:
-                self._reset_hand_retargeters(None)
-                tags: dict[str, str] = {
+                # R10: Never invoke retargeter.reset() on the worker thread.
+                self._request_hand_retargeter_reset()
+                tags = {
                     **rec.tags,
                     **(dict(extra_tags) if extra_tags is not None else {}),
                 }
                 metadata, episode_traceparent = self._build_sidecar_metadata(
-                    extra_metadata=extra_metadata,
-                    traceparent=traceparent,
+                    extra_metadata=extra_metadata, traceparent=traceparent
                 )
-                use_live_sidecar = self._should_stream_live_sidecar()
-                use_stream_sidecar = use_live_sidecar or (
+                use_live = self._should_stream_live_sidecar()
+                use_stream = use_live or (
                     rec.stream_sidecar
                     and self._sink_supports_upload_sidecar()
                     and (rec.sidecar_dir is not None or rec.sidecar_in_run_dir)
                 )
-                sidecar_expected = bool(
-                    use_stream_sidecar
-                    or rec.sidecar_dir is not None
-                    or rec.sidecar_in_run_dir
+                metadata["teleop_sidecar_expected"] = bool(
+                    use_stream or rec.sidecar_dir is not None or rec.sidecar_in_run_dir
                 )
-                metadata["teleop_sidecar_expected"] = sidecar_expected
-                sent_start_sidecar_path = False
+                sent_start_path = False
                 if (
-                    not use_stream_sidecar
+                    not use_stream
                     and rec.sidecar_dir is not None
-                    and not _is_run_dir_sentinel(rec.sidecar_dir)
+                    and not is_run_dir_sentinel(rec.sidecar_dir)
                     and run_id is not None
                 ):
                     metadata["teleop_sidecar_path"] = str(
                         (Path(rec.sidecar_dir) / f"{run_id}.jsonl").resolve()
                     )
-                    sent_start_sidecar_path = True
+                    sent_start_path = True
 
                 start_kwargs: dict[str, Any] = {
                     "run_id": run_id,
@@ -1262,14 +1274,10 @@ class RecordingCoordinator:
                     "traceparent": episode_traceparent,
                     "require_action_source": bool(rec.require_action_source),
                 }
-                if rec.task is not None:
-                    start_kwargs["task"] = rec.task
-                if rec.task_id is not None:
-                    start_kwargs["task_id"] = rec.task_id
-                if rec.operator_id is not None:
-                    start_kwargs["operator_id"] = rec.operator_id
-
                 for key, value in (
+                    ("task", rec.task),
+                    ("task_id", rec.task_id),
+                    ("operator_id", rec.operator_id),
                     (
                         "episode_kind",
                         episode_kind if episode_kind is not None else rec.episode_kind,
@@ -1308,79 +1316,79 @@ class RecordingCoordinator:
                     or f"episode_{self._stats.episodes_started + 1}"
                 )
 
+                if self._is_generation_stale(expected_generation):
+                    self._reconcile_stale_start(effective_run_id)
+                    return None
+
                 staging_dir: Path | None = None
-                if use_stream_sidecar:
+                if use_stream:
                     sidecar_dir = rec.sidecar_dir
-                    if sidecar_dir is not None and not _is_run_dir_sentinel(
-                        sidecar_dir
-                    ):
-                        local_sidecar_path: Path | None = (
+                    if sidecar_dir is not None and not is_run_dir_sentinel(sidecar_dir):
+                        local_path: Path | None = (
                             Path(sidecar_dir) / f"{effective_run_id}.jsonl"
                         ).resolve()
-                    elif use_live_sidecar:
-                        local_sidecar_path = None
+                    elif use_live:
+                        local_path = None
                     else:
                         staging_dir = Path(
                             tempfile.mkdtemp(prefix="stator_teleop_sidecar_")
                         )
-                        local_sidecar_path = (
+                        local_path = (
                             staging_dir / DEFAULT_RUN_DIR_SIDECAR_FILENAME
                         ).resolve()
-                    manifest_sidecar_path: str | None = None
-                    sidecar_origin: str | None = None
-                    clear_start_path = False
+                    manifest_path, sidecar_origin, clear_start_path = None, None, False
                 else:
-                    (
-                        local_sidecar_path,
-                        manifest_sidecar_path,
-                        sidecar_origin,
-                        clear_start_path,
-                    ) = self._resolve_sidecar_placement(
-                        effective_run_id=effective_run_id,
-                        raw_run_dir=res.get("run_dir"),
-                        sent_start_sidecar_path=sent_start_sidecar_path,
+                    local_path, manifest_path, sidecar_origin, clear_start_path = (
+                        resolve_sidecar_placement(
+                            rec,
+                            effective_run_id=effective_run_id,
+                            raw_run_dir=res.get("run_dir"),
+                            sent_start_sidecar_path=sent_start_path,
+                        )
                     )
 
-                raw_episode_uuid = res.get("episode_uuid")
+                raw_uuid = res.get("episode_uuid")
                 episode_uuid = (
-                    raw_episode_uuid.strip()
-                    if isinstance(raw_episode_uuid, str) and raw_episode_uuid.strip()
+                    raw_uuid.strip()
+                    if isinstance(raw_uuid, str) and raw_uuid.strip()
                     else None
                 )
 
                 new_sidecar: JsonlInputSidecar | None = None
                 new_live: LiveSidecarStream | None = None
-                if local_sidecar_path is not None or use_live_sidecar:
-                    sidecar_metadata = dict(metadata)
-                    if manifest_sidecar_path is not None:
-                        sidecar_metadata["teleop_sidecar_path"] = manifest_sidecar_path
+                if local_path is not None or use_live:
+                    sidecar_meta = dict(metadata)
+                    if manifest_path is not None:
+                        sidecar_meta["teleop_sidecar_path"] = manifest_path
                     elif clear_start_path:
-                        sidecar_metadata.pop("teleop_sidecar_path", None)
+                        sidecar_meta.pop("teleop_sidecar_path", None)
                     if sidecar_origin is not None:
-                        sidecar_metadata["teleop_sidecar_origin"] = sidecar_origin
+                        sidecar_meta["teleop_sidecar_origin"] = sidecar_origin
                     try:
-                        if use_live_sidecar:
-                            new_sidecar, new_live = self._open_live_sidecar_for_run(
+                        if use_live:
+                            new_sidecar, new_live = open_live_sidecar_for_run(
                                 effective_run_id,
-                                local_path=local_sidecar_path,
-                                metadata=sidecar_metadata,
+                                local_path=local_path,
+                                metadata=sidecar_meta,
+                                producer_id=self._sink_sidecar_producer_id(),
+                                stream_sidecar_fn=self._sink_stream_sidecar,
                                 episode_uuid=episode_uuid,
+                                traceparent=episode_traceparent,
                             )
                         else:
-                            assert local_sidecar_path is not None
+                            assert local_path is not None
                             new_sidecar = JsonlInputSidecar(
-                                local_sidecar_path,
+                                local_path,
                                 run_id=effective_run_id,
-                                metadata=sidecar_metadata,
+                                metadata=sidecar_meta,
                                 episode_uuid=episode_uuid,
                             )
                     except Exception as exc:
-                        if staging_dir is not None:
-                            self._cleanup_sidecar_staging_dir(staging_dir)
+                        cleanup_staging_dir(staging_dir)
                         logger.error(
                             "Sidecar init failed for %s at %s (%s); rolling back remote recording",
                             effective_run_id,
-                            local_sidecar_path,
+                            local_path,
                             exc,
                         )
                         try:
@@ -1389,11 +1397,11 @@ class RecordingCoordinator:
                                 outcome_reason="sidecar_init_failed",
                                 expected_run_id=effective_run_id,
                             )
-                        except Exception as rollback_exc:
+                        except Exception as rb_exc:
                             logger.warning(
                                 "Rollback stop_recording failed for %s: %s",
                                 effective_run_id,
-                                rollback_exc,
+                                rb_exc,
                             )
                         self._record_event(
                             "ERROR",
@@ -1402,41 +1410,54 @@ class RecordingCoordinator:
                         )
                         raise
 
+                prev_sidecar: JsonlInputSidecar | None = None
+                prev_live: LiveSidecarStream | None = None
+                prev_staging: Path | None = None
                 with self.sidecar_lock:
-                    prev_sidecar = self.sidecar
-                    prev_live = self.live_sidecar
-                    self.sidecar = new_sidecar
-                    self.live_sidecar = new_live
-                    self._last_sidecar_arm_stamp.clear()
-                    prev_staging = self._sidecar_staging_dir
-                    self._sidecar_staging_dir = staging_dir
-                    self._sidecar_stream_enabled = use_stream_sidecar
-                    self._active_sidecar_manifest_path = manifest_sidecar_path
-                    self._active_sidecar_origin = sidecar_origin
-                    self._clear_start_sidecar_path = clear_start_path
-                    self._interrupted_run_id = None
-                    self.recording_active = True
-                    self.active_run_id = effective_run_id
-                    self.active_episode_uuid = episode_uuid
-                    self.active_traceparent = episode_traceparent
-                if prev_sidecar is not None:
-                    prev_sidecar.close()
-                if prev_live is not None:
-                    prev_live.abort(join_timeout_s=0.5)
-                if prev_staging is not None and prev_staging != staging_dir:
-                    self._cleanup_sidecar_staging_dir(prev_staging)
+                    stale_at_publish = self._is_generation_stale(expected_generation)
+                    if not stale_at_publish:
+                        prev_sidecar = self.sidecar
+                        prev_live = self.live_sidecar
+                        prev_staging = self._sidecar_staging_dir
+                        self.sidecar = new_sidecar
+                        self.live_sidecar = new_live
+                        self._last_sidecar_arm_stamp.clear()
+                        self._sidecar_staging_dir = staging_dir
+                        self._sidecar_stream_enabled = use_stream
+                        self._active_sidecar_manifest_path = manifest_path
+                        self._active_sidecar_origin = sidecar_origin
+                        self._clear_start_sidecar_path = clear_start_path
+                        self._interrupted_run_ids.clear()
+                        self.recording_active = True
+                        self.active_run_id = effective_run_id
+                        self.active_episode_uuid = episode_uuid
+                        self.active_traceparent = episode_traceparent
+                        self._active_episode_token = episode_token
+                        published = True
+
+                if stale_at_publish:
+                    close_detached_sidecar_resources(new_sidecar, new_live, staging_dir)
+                    self._reconcile_stale_start(effective_run_id)
+                    return None
+
+                close_detached_sidecar_resources(
+                    prev_sidecar,
+                    prev_live,
+                    prev_staging if prev_staging != staging_dir else None,
+                )
             finally:
                 with self.sidecar_lock:
                     self._teleop_starting_recording = False
+                if not published and episode_token is not None:
+                    self._reconcile_failed_start_intent(episode_token)
 
             self._set_recording_started(time.monotonic())
             self._stats.episodes_started += 1
             self._record_event(
                 "INFO", "recorder", f"Episode started: {effective_run_id}"
             )
-
             try:
-                self._sink_mark_recording(
+                self._sink.mark_recording(
                     "episode_start",
                     {
                         "collection_mode": rec.collection_mode,
@@ -1447,14 +1468,32 @@ class RecordingCoordinator:
             except Exception as exc:
                 logger.warning("Failed to emit episode_start marker: %s", exc)
                 self._record_event(
-                    "WARN",
-                    "recorder",
-                    f"Marker episode_start failed: {exc}",
+                    "WARN", "recorder", f"Marker episode_start failed: {exc}"
                 )
-
             return res
 
     def stop_episode(
+        self,
+        *,
+        outcome: EpisodeOutcome = "success",
+        outcome_reason: str | None = None,
+        **kwargs: Any,
+    ) -> dict[str, Any] | None:
+        return self._submit_sync_op(
+            context="stop_episode",
+            fn_factory=lambda gen, tok: (
+                lambda: self._stop_episode_impl(
+                    outcome=outcome,
+                    outcome_reason=outcome_reason,
+                    expected_generation=gen,
+                    expected_token=tok,
+                    **kwargs,
+                )
+            ),
+            consume_stop_token=True,
+        )
+
+    def _stop_episode_impl(
         self,
         *,
         outcome: EpisodeOutcome = "success",
@@ -1464,14 +1503,25 @@ class RecordingCoordinator:
         failure_mode: str | None = None,
         retention_policy: RetentionPolicy | None = None,
         assignment_id: str | None = None,
+        expected_generation: int | None = None,
+        expected_token: int | None = None,
     ) -> dict[str, Any] | None:
         with self._op_exec_lock:
-            if not self.recording_active:
+            if expected_generation is not None and self._is_generation_stale(
+                expected_generation
+            ):
                 return None
-
-            run_id = self.active_run_id
-            active_traceparent = self.active_traceparent
             with self.sidecar_lock:
+                if not self.recording_active:
+                    return None
+                if (
+                    expected_token is not None
+                    and self._active_episode_token is not None
+                    and self._active_episode_token != expected_token
+                ):
+                    return None
+                run_id = self.active_run_id
+                active_traceparent = self.active_traceparent
                 sidecar = self.sidecar
                 live_stream = self.live_sidecar
                 sidecar_path = (
@@ -1479,10 +1529,10 @@ class RecordingCoordinator:
                     if sidecar is not None and sidecar.path is not None
                     else None
                 )
-                manifest_sidecar_path = self._active_sidecar_manifest_path
+                manifest_path = self._active_sidecar_manifest_path
                 sidecar_origin = self._active_sidecar_origin
-                clear_start_sidecar_path = self._clear_start_sidecar_path
-                use_stream_sidecar = self._sidecar_stream_enabled
+                clear_start_path = self._clear_start_sidecar_path
+                use_stream = self._sidecar_stream_enabled
                 staging_dir = self._sidecar_staging_dir
 
             mark_payload: dict[str, Any] = {"outcome": outcome}
@@ -1491,139 +1541,56 @@ class RecordingCoordinator:
             if run_id is not None:
                 mark_payload["run_id"] = run_id
 
-            res: dict[str, Any]
-            upload_res: dict[str, Any] | None = None
-            sidecar_stats: dict[str, Any] | None = None
+            fin = SidecarFinalizeResult(sidecar_origin=sidecar_origin)
             try:
                 self.flush_markers(timeout_s=1.0)
                 try:
-                    self._sink_mark_recording(
-                        "episode_end",
-                        mark_payload,
-                        expected_run_id=run_id,
+                    self._sink.mark_recording(
+                        "episode_end", mark_payload, expected_run_id=run_id
                     )
                 except Exception as exc:
                     logger.warning("Failed to emit episode_end marker: %s", exc)
                     self._record_event(
-                        "WARN",
-                        "recorder",
-                        f"Marker episode_end failed: {exc}",
+                        "WARN", "recorder", f"Marker episode_end failed: {exc}"
                     )
                 finally:
-                    self._reset_hand_retargeters(None)
+                    self._request_hand_retargeter_reset()
                     with self.sidecar_lock:
                         self.sidecar = None
                         self.live_sidecar = None
                         if run_id is not None:
                             self._completed_sidecar_runs.append(run_id)
-                    if sidecar is not None:
-                        sidecar.close()
 
-                if live_stream is not None and run_id is not None:
-                    sidecar_stats = live_stream.stats()
-                    dropped = int(sidecar_stats.get("dropped_chunks", 0))
-                    local_fallback = (
-                        sidecar.path
-                        if sidecar is not None
-                        and sidecar.path is not None
-                        and sidecar.path.is_file()
-                        else None
-                    )
-                    if dropped > 0 and local_fallback is not None:
-                        live_stream.abort(join_timeout_s=1.0)
-                        try:
-                            upload_res = self._sink_upload_sidecar(
-                                run_id=run_id,
-                                payload=local_fallback.read_bytes(),
-                                stream_name=DEFAULT_RUN_DIR_SIDECAR_FILENAME,
-                            )
-                            sidecar_stats["fallback_uploaded"] = True
-                            sidecar_stats["complete"] = True
-                            manifest_sidecar_path = str(
-                                upload_res.get("relative_path") or ""
-                            )
-                            if not manifest_sidecar_path:
-                                manifest_sidecar_path = None
-                            self._record_event(
-                                "WARN",
-                                "recorder",
-                                f"Live sidecar dropped {dropped} lines for {run_id}; "
-                                "uploaded complete local fallback file",
-                            )
-                        except Exception as exc:
-                            sidecar_stats["fallback_uploaded"] = False
-                            logger.warning(
-                                "Fallback local sidecar upload failed for %s: %s",
-                                run_id,
-                                exc,
-                            )
-                            self._record_event(
-                                "WARN",
-                                "recorder",
-                                f"Fallback sidecar upload failed for {run_id}: {exc}",
-                            )
-                            if staging_dir is None:
-                                sidecar_origin = "remote_host"
-                    else:
-                        try:
-                            upload_res = live_stream.finish(timeout_s=10.0)
-                            sidecar_stats = live_stream.stats()
-                            if int(sidecar_stats.get("dropped_chunks", 0)) > 0:
-                                self._record_event(
-                                    "WARN",
-                                    "recorder",
-                                    f"Live sidecar dropped {sidecar_stats['dropped_chunks']} "
-                                    f"lines for {run_id} (no local fallback file)",
-                                )
-                            manifest_sidecar_path = str(
-                                upload_res.get("relative_path") or ""
-                            )
-                            if not manifest_sidecar_path:
-                                manifest_sidecar_path = None
-                        except Exception as exc:
-                            sidecar_stats = live_stream.stats()
-                            sidecar_stats["complete"] = False
-                            logger.warning(
-                                "Live StreamSidecar finish failed for %s: %s",
-                                run_id,
-                                exc,
-                            )
-                            self._record_event(
-                                "WARN",
-                                "recorder",
-                                f"StreamSidecar upload failed for {run_id}: {exc}",
-                            )
-                            if staging_dir is None:
-                                sidecar_origin = "remote_host"
-                elif (
-                    use_stream_sidecar
-                    and sidecar is not None
-                    and sidecar.path is not None
-                    and run_id is not None
+                if run_id is not None and (
+                    live_stream is not None
+                    or sidecar is not None
+                    or staging_dir is not None
                 ):
-                    try:
-                        payload = sidecar.path.read_bytes()
-                        upload_res = self._sink_upload_sidecar(
-                            run_id=run_id,
-                            payload=payload,
-                            stream_name=DEFAULT_RUN_DIR_SIDECAR_FILENAME,
-                        )
-                        manifest_sidecar_path = str(
-                            upload_res.get("relative_path") or ""
-                        )
-                        if not manifest_sidecar_path:
-                            manifest_sidecar_path = None
-                    except Exception as exc:
+                    fin = self._run_finalize_sidecar(
+                        run_id=run_id,
+                        sidecar=sidecar,
+                        live_stream=live_stream,
+                        staging_dir=staging_dir,
+                        use_stream_sidecar=use_stream,
+                        abort=False,
+                        traceparent=active_traceparent,
+                        event_source="recorder",
+                        sidecar_origin=sidecar_origin,
+                    )
+                    if fin.manifest_path is not None:
+                        manifest_path = fin.manifest_path
+                    sidecar_origin = fin.sidecar_origin
+                    if fin.error is not None:
                         logger.warning(
-                            "StreamSidecar upload failed for %s: %s", run_id, exc
+                            "StreamSidecar upload failed for %s: %s", run_id, fin.error
                         )
                         self._record_event(
                             "WARN",
                             "recorder",
-                            f"StreamSidecar upload failed for {run_id}: {exc}",
+                            f"StreamSidecar upload failed for {run_id}: {fin.error}",
                         )
-                        if staging_dir is None:
-                            sidecar_origin = "remote_host"
+                elif sidecar is not None:
+                    sidecar.close()
 
                 metadata_update: dict[str, Any] = {
                     "hand_retargeters": self._hand_retargeter_metadata(),
@@ -1631,9 +1598,9 @@ class RecordingCoordinator:
                 time_sync_meta = self._sink_time_sync_metadata()
                 if time_sync_meta is not None:
                     metadata_update.update(time_sync_meta)
-                if manifest_sidecar_path is not None:
-                    metadata_update["teleop_sidecar_path"] = manifest_sidecar_path
-                elif clear_start_sidecar_path:
+                if manifest_path is not None:
+                    metadata_update["teleop_sidecar_path"] = manifest_path
+                elif clear_start_path:
                     metadata_update["teleop_sidecar_path"] = None
                 elif (
                     sidecar_path is not None
@@ -1641,22 +1608,22 @@ class RecordingCoordinator:
                     and staging_dir is None
                 ):
                     metadata_update["teleop_sidecar_path"] = sidecar_path
-                if upload_res is not None:
-                    if upload_res.get("sha256_hex"):
-                        metadata_update["teleop_sidecar_sha256"] = upload_res[
+                if fin.upload_res is not None:
+                    if fin.upload_res.get("sha256_hex"):
+                        metadata_update["teleop_sidecar_sha256"] = fin.upload_res[
                             "sha256_hex"
                         ]
-                    if "bytes_written" in upload_res:
+                    if "bytes_written" in fin.upload_res:
                         metadata_update["teleop_sidecar_bytes"] = int(
-                            upload_res["bytes_written"]
+                            fin.upload_res["bytes_written"]
                         )
-                if sidecar_stats is not None:
-                    metadata_update["teleop_sidecar_stats"] = dict(sidecar_stats)
+                if fin.sidecar_stats is not None:
+                    metadata_update["teleop_sidecar_stats"] = dict(fin.sidecar_stats)
                     metadata_update["teleop_sidecar_dropped_chunks"] = int(
-                        sidecar_stats.get("dropped_chunks", 0)
+                        fin.sidecar_stats.get("dropped_chunks", 0)
                     )
                     metadata_update["teleop_sidecar_complete"] = bool(
-                        sidecar_stats.get("complete", True)
+                        fin.sidecar_stats.get("complete", True)
                     )
                 if sidecar_origin is not None:
                     metadata_update["teleop_sidecar_origin"] = sidecar_origin
@@ -1674,14 +1641,7 @@ class RecordingCoordinator:
                 )
             finally:
                 with self.sidecar_lock:
-                    self.recording_active = False
-                    self.active_run_id = None
-                    self.active_episode_uuid = None
-                    self.active_traceparent = None
-                    self._active_sidecar_manifest_path = None
-                    self._active_sidecar_origin = None
-                    self._clear_start_sidecar_path = False
-                    self._sidecar_stream_enabled = False
+                    self._clear_active_recording_state_locked()
                 self._cleanup_sidecar_staging_dir(staging_dir)
                 self._set_recording_started(None)
 
@@ -1693,21 +1653,23 @@ class RecordingCoordinator:
             summary["outcome"] = outcome
             if outcome_reason is not None:
                 summary["outcome_reason"] = outcome_reason
-            if upload_res is not None:
-                summary["sidecar_upload"] = dict(upload_res)
+            if fin.upload_res is not None:
+                summary["sidecar_upload"] = dict(fin.upload_res)
                 summary["sidecar_path"] = (
-                    upload_res.get("relative_path") or sidecar_path
+                    fin.upload_res.get("relative_path") or sidecar_path
                 )
                 with self.sidecar_lock:
-                    self._sidecar_uploads.append(dict(upload_res))
+                    self._sidecar_uploads.append(dict(fin.upload_res))
             elif sidecar_path is not None and staging_dir is None:
                 summary["sidecar_path"] = sidecar_path
-            if sidecar_stats is not None:
-                summary["sidecar_stats"] = dict(sidecar_stats)
+            if fin.sidecar_stats is not None:
+                summary["sidecar_stats"] = dict(fin.sidecar_stats)
                 summary["sidecar_dropped_chunks"] = int(
-                    sidecar_stats.get("dropped_chunks", 0)
+                    fin.sidecar_stats.get("dropped_chunks", 0)
                 )
-                summary["sidecar_complete"] = bool(sidecar_stats.get("complete", True))
+                summary["sidecar_complete"] = bool(
+                    fin.sidecar_stats.get("complete", True)
+                )
             self._stats.recording_runs.append(summary)
 
             if outcome == "discard":
@@ -1725,41 +1687,106 @@ class RecordingCoordinator:
             )
             return res
 
-    def cancel_episode(self, *, reason: str | None = None) -> dict[str, Any] | None:
-        with self._op_exec_lock:
-            if not self.recording_active:
-                return None
+    def _is_backend_run_confirmed_terminal(self, run_id: str | None) -> bool:
+        try:
+            status = self._sink_status_recording()
+        except Exception:
+            return False
+        if not isinstance(status, Mapping) or not status:
+            return False
+        raw_state = (
+            str(status.get("state") or status.get("status") or "").strip().lower()
+        )
+        if status.get("recording") is False or raw_state in _TERMINAL_ACQ_STATES:
+            return True
+        remote_run_id = status.get("active_run_id") or status.get("run_id")
+        return bool(
+            run_id is not None
+            and isinstance(remote_run_id, str)
+            and remote_run_id.strip()
+            and remote_run_id.strip() != run_id
+        )
 
+    def cancel_episode(self, *, reason: str | None = None) -> dict[str, Any] | None:
+        return self._submit_sync_op(
+            context="cancel_episode",
+            fn_factory=lambda gen, tok: (
+                lambda: self._cancel_episode_impl(
+                    reason=reason, expected_generation=gen, expected_token=tok
+                )
+            ),
+            consume_stop_token=True,
+        )
+
+    def _cancel_episode_impl(
+        self,
+        *,
+        reason: str | None = None,
+        expected_generation: int | None = None,
+        expected_token: int | None = None,
+    ) -> dict[str, Any] | None:
+        with self._op_exec_lock:
+            if expected_generation is not None and self._is_generation_stale(
+                expected_generation
+            ):
+                return None
             with self.sidecar_lock:
+                if not self.recording_active:
+                    return None
+                if (
+                    expected_token is not None
+                    and self._active_episode_token is not None
+                    and self._active_episode_token != expected_token
+                ):
+                    return None
                 run_id = self.active_run_id
+                active_token = self._active_episode_token
                 sidecar = self.sidecar
                 live_stream = self.live_sidecar
                 staging_dir = self._sidecar_staging_dir
                 self.sidecar = None
                 self.live_sidecar = None
+                self._sidecar_staging_dir = None
                 if run_id is not None:
                     self._completed_sidecar_runs.append(run_id)
-            try:
-                self.discard_queued_markers()
-                self._reset_hand_retargeters(None)
-                if sidecar is not None:
-                    sidecar.close()
-                if live_stream is not None:
-                    live_stream.abort(join_timeout_s=1.0)
-                res = self._sink_cancel_recording(expected_run_id=run_id, reason=reason)
-            finally:
-                with self.sidecar_lock:
-                    self.recording_active = False
-                    self.active_run_id = None
-                    self.active_episode_uuid = None
-                    self.active_traceparent = None
-                    self._active_sidecar_manifest_path = None
-                    self._active_sidecar_origin = None
-                    self._clear_start_sidecar_path = False
-                    self._sidecar_stream_enabled = False
-                self._cleanup_sidecar_staging_dir(staging_dir)
-                self._set_recording_started(None)
 
+            self.discard_queued_markers()
+            self._request_hand_retargeter_reset()
+            close_detached_sidecar_resources(
+                sidecar, live_stream, staging_dir, live_join_timeout_s=1.0
+            )
+
+            try:
+                res = self._sink_cancel_recording(expected_run_id=run_id, reason=reason)
+            except Exception as cancel_exc:
+                # R07: Reconcile backend state before forgetting the run.
+                if self._is_backend_run_confirmed_terminal(run_id):
+                    with self.sidecar_lock:
+                        self._clear_active_recording_state_locked()
+                    self._set_recording_started(None)
+                    self._release_recording_lease_best_effort()
+                    self._record_event(
+                        "WARN",
+                        "recorder",
+                        f"Cancel failed for {run_id or 'unknown'} ({cancel_exc}); "
+                        "backend confirmed terminal state",
+                    )
+                else:
+                    with self._op_cond:
+                        if self._intended_episode_token is None:
+                            self._intended_active = True
+                            self._intended_episode_token = active_token
+                    self._record_event(
+                        "WARN",
+                        "recorder",
+                        f"Cancel failed for {run_id or 'unknown'} ({cancel_exc}); "
+                        "retaining active run tracking for retry",
+                    )
+                raise
+
+            with self.sidecar_lock:
+                self._clear_active_recording_state_locked()
+            self._set_recording_started(None)
             self._record_event(
                 "WARN",
                 "recorder",
@@ -1778,6 +1805,7 @@ class RecordingCoordinator:
         cleaned_run_id = run_id.strip() if isinstance(run_id, str) else ""
         if not cleaned_run_id:
             raise ValueError("run_id must be a non-empty string")
+        attach_gen = self.session_generation
         with self.sidecar_lock:
             if self.recording_active:
                 raise RuntimeError(
@@ -1791,27 +1819,30 @@ class RecordingCoordinator:
         use_live = self._is_connected() and self._should_stream_live_sidecar()
         staging_dir: Path | None = None
         sidecar_dir = self._get_config().recording.sidecar_dir
-        local_path: Path | None
-        if sidecar_dir is not None and not _is_run_dir_sentinel(sidecar_dir):
-            local_path = (Path(sidecar_dir) / f"{cleaned_run_id}.jsonl").resolve()
+        if sidecar_dir is not None and not is_run_dir_sentinel(sidecar_dir):
+            local_path: Path | None = (
+                Path(sidecar_dir) / f"{cleaned_run_id}.jsonl"
+            ).resolve()
         elif use_live:
             local_path = None
         else:
             staging_dir = Path(tempfile.mkdtemp(prefix="stator_teleop_sidecar_"))
             local_path = (staging_dir / DEFAULT_RUN_DIR_SIDECAR_FILENAME).resolve()
 
-        sidecar_metadata, _ = self._build_sidecar_metadata(
-            extra_metadata=metadata,
-            traceparent=traceparent,
+        sidecar_metadata, attached_traceparent = self._build_sidecar_metadata(
+            extra_metadata=metadata, traceparent=traceparent
         )
         new_live: LiveSidecarStream | None = None
         try:
             if use_live:
-                new_sidecar, new_live = self._open_live_sidecar_for_run(
+                new_sidecar, new_live = open_live_sidecar_for_run(
                     cleaned_run_id,
                     local_path=local_path,
                     metadata=sidecar_metadata,
+                    producer_id=self._sink_sidecar_producer_id(),
+                    stream_sidecar_fn=self._sink_stream_sidecar,
                     episode_uuid=episode_uuid,
+                    traceparent=attached_traceparent,
                 )
             else:
                 assert local_path is not None
@@ -1822,14 +1853,15 @@ class RecordingCoordinator:
                     episode_uuid=episode_uuid,
                 )
         except Exception:
-            if staging_dir is not None:
-                self._cleanup_sidecar_staging_dir(staging_dir)
+            cleanup_staging_dir(staging_dir)
             raise
 
         race_error: str | None = None
         with self.sidecar_lock:
-            if self._is_closed():
-                race_error = "Cannot attach external sidecar after session close"
+            if self._is_generation_stale(attach_gen):
+                race_error = (
+                    "Cannot attach external sidecar after session close or disconnect"
+                )
             elif self.recording_active or self._teleop_starting_recording:
                 race_error = "Cannot attach external sidecar while teleop owns an active recording"
             elif self._attached_run_id is not None:
@@ -1840,17 +1872,11 @@ class RecordingCoordinator:
                 self._last_sidecar_arm_stamp.clear()
                 self._attached_run_id = cleaned_run_id
                 self._attached_episode_uuid = episode_uuid
+                self._attached_traceparent = attached_traceparent
                 self._attached_seen_active = False
                 self._sidecar_staging_dir = staging_dir
         if race_error is not None:
-            try:
-                new_sidecar.close()
-            except Exception:
-                pass
-            if new_live is not None:
-                new_live.abort(join_timeout_s=0.5)
-            if staging_dir is not None:
-                self._cleanup_sidecar_staging_dir(staging_dir)
+            close_detached_sidecar_resources(new_sidecar, new_live, staging_dir)
             raise RuntimeError(race_error)
         self._record_event(
             "INFO",
@@ -1871,84 +1897,58 @@ class RecordingCoordinator:
             sidecar = self.sidecar
             live_stream = self.live_sidecar
             staging_dir = self._sidecar_staging_dir
+            attached_tp = self._attached_traceparent
             if sidecar is None or not target_run_id:
                 return None
             self.sidecar = None
             self.live_sidecar = None
             self._attached_run_id = None
             self._attached_episode_uuid = None
+            self._attached_traceparent = None
             self._attached_seen_active = False
             self._sidecar_staging_dir = None
             self._completed_sidecar_runs.append(target_run_id)
 
-        sidecar_stats: dict[str, Any] | None = None
-        try:
-            sidecar.close()
-            if (
-                live_stream is not None
-                and target_run_id == live_stream.run_id
-                and stream_name == DEFAULT_RUN_DIR_SIDECAR_FILENAME
-            ):
-                sidecar_stats = live_stream.stats()
-                dropped = int(sidecar_stats.get("dropped_chunks", 0))
-                local_fallback = (
-                    sidecar.path
-                    if sidecar.path is not None and sidecar.path.is_file()
-                    else None
-                )
-                if dropped > 0 and local_fallback is not None:
-                    live_stream.abort(join_timeout_s=0.5)
-                    upload_res = self._sink_upload_sidecar(
-                        run_id=target_run_id,
-                        payload=local_fallback.read_bytes(),
-                        stream_name=stream_name,
-                    )
-                    sidecar_stats["fallback_uploaded"] = True
-                    sidecar_stats["complete"] = True
-                else:
-                    upload_res = live_stream.finish(timeout_s=timeout_s)
-                    sidecar_stats = live_stream.stats()
-            else:
-                if live_stream is not None:
-                    sidecar_stats = live_stream.stats()
-                    live_stream.abort(join_timeout_s=0.5)
-                if sidecar.path is None:
-                    raise RuntimeError(
-                        "Cannot re-upload live-only sidecar to a different run_id or stream_name"
-                    )
-                payload = sidecar.path.read_bytes()
-                upload_res = self._sink_upload_sidecar(
-                    run_id=target_run_id,
-                    payload=payload,
-                    stream_name=stream_name,
-                )
-                if sidecar_stats is not None:
-                    sidecar_stats["fallback_uploaded"] = True
-                    sidecar_stats["complete"] = True
-        finally:
-            self._cleanup_sidecar_staging_dir(staging_dir)
-
-        if sidecar_stats is not None:
-            upload_res = dict(upload_res)
-            upload_res["sidecar_stats"] = dict(sidecar_stats)
-            upload_res["dropped_chunks"] = int(sidecar_stats.get("dropped_chunks", 0))
-            upload_res["complete"] = bool(sidecar_stats.get("complete", True))
+        fin = self._run_finalize_sidecar(
+            run_id=target_run_id,
+            sidecar=sidecar,
+            live_stream=live_stream,
+            staging_dir=staging_dir,
+            stream_name=stream_name,
+            use_stream_sidecar=True,
+            abort=False,
+            timeout_s=timeout_s,
+            traceparent=attached_tp,
+            event_source="sidecar",
+            require_upload_on_mismatch=True,
+        )
+        if fin.error is not None:
+            raise fin.error
+        if fin.upload_res is None:
+            return None
         with self.sidecar_lock:
-            self._sidecar_uploads.append(dict(upload_res))
+            self._sidecar_uploads.append(dict(fin.upload_res))
         self._record_event(
             "INFO",
             "sidecar",
-            f"Pushed sidecar for {target_run_id} ({upload_res.get('bytes_written', 0)} bytes)",
+            f"Pushed sidecar for {target_run_id} ({fin.upload_res.get('bytes_written', 0)} bytes)",
         )
-        return upload_res
+        return fin.upload_res
 
     # ------------------------------------------------------------------
     # Transport-drop & close cleanup
     # ------------------------------------------------------------------
 
     def on_transport_drop(self) -> None:
+        """Non-blocking disconnect handler: fences generation & queues file cleanup off-tick."""
         self.stop_acquisition_watcher(join_timeout_s=0.0)
-        self._discard_queued_ops()
+        with self._op_cond:
+            self._session_generation += 1
+            self._intended_active = False
+            self._intended_episode_token = None
+            self._pending_errors.clear()
+        self._discard_queued_ops(reason="transport disconnected")
+
         with self.sidecar_lock:
             dropped_sidecar = self.sidecar
             dropped_live = self.live_sidecar
@@ -1960,57 +1960,52 @@ class RecordingCoordinator:
             was_attached = self._attached_run_id is not None
             interrupted_run_id = self.active_run_id
             if was_recording:
-                self._active_sidecar_manifest_path = None
-                self._active_sidecar_origin = None
-                self._clear_start_sidecar_path = False
-                self._sidecar_stream_enabled = False
-                self._interrupted_run_id = interrupted_run_id
-                self.recording_active = False
-                self.active_run_id = None
-                self.active_episode_uuid = None
+                self._clear_active_recording_state_locked()
+                self._record_interrupted_run_id(interrupted_run_id)
             if was_attached:
                 self._attached_run_id = None
                 self._attached_episode_uuid = None
+                self._attached_traceparent = None
                 self._attached_seen_active = False
+
         if was_recording:
             self.discard_queued_markers()
             self._set_recording_started(None)
             self._record_event(
                 "WARN",
                 "recorder",
-                "Recording interrupted by server disconnect; local sidecar closed",
+                "Recording interrupted by server disconnect; local sidecar detached for cleanup",
             )
-        if dropped_sidecar is not None:
-            try:
-                dropped_sidecar.close()
-            except Exception:
-                pass
+        # R24: Never call sidecar.close() (fsync) or rmtree synchronously on the 60 Hz tick.
         if dropped_live is not None:
             dropped_live.abort(join_timeout_s=0.0)
-        if dropped_staging is not None:
-            self._cleanup_sidecar_staging_dir(dropped_staging)
+        self._cleanup_worker.enqueue(dropped_sidecar, dropped_live, dropped_staging)
 
     def close(self, *, is_connected: bool) -> None:
         self.stop_acquisition_watcher(join_timeout_s=1.0)
+        self._discard_queued_ops(reason="session closed")
         self.stop_worker(timeout_s=2.0)
+
+        with self._op_cond:
+            self._intended_active = False
+            self._intended_episode_token = None
+            self._pending_errors.clear()
 
         if self.recording_active:
             if is_connected:
                 try:
-                    self.stop_episode(
+                    self._stop_episode_impl(
                         outcome="aborted",
                         outcome_reason="session_closed",
+                        expected_generation=None,
+                        expected_token=None,
                     )
                 except Exception:
-                    self.recording_active = False
-                    self.active_run_id = None
-                    self.active_episode_uuid = None
-                    self.active_traceparent = None
+                    with self.sidecar_lock:
+                        self._clear_active_recording_state_locked()
             else:
-                self.recording_active = False
-                self.active_run_id = None
-                self.active_episode_uuid = None
-                self.active_traceparent = None
+                with self.sidecar_lock:
+                    self._clear_active_recording_state_locked()
         elif self._attached_run_id is not None and self.sidecar is not None:
             if is_connected and (
                 self.live_sidecar is not None or self._sink_supports_upload_sidecar()
@@ -2023,21 +2018,21 @@ class RecordingCoordinator:
                 with self.sidecar_lock:
                     self._attached_run_id = None
                     self._attached_episode_uuid = None
+                    self._attached_traceparent = None
                     self._attached_seen_active = False
 
-        self.stop_marker_worker(timeout_s=0.5)
-        self._interrupted_run_id = None
-
+        # R08: Advance generation & mark closed so any late unjoined worker cannot publish.
         with self.sidecar_lock:
+            with self._op_cond:
+                self._session_closed = True
+                self._session_generation += 1
+            self._interrupted_run_ids.clear()
             rem_sidecar = self.sidecar
             rem_live = self.live_sidecar
             self.sidecar = None
             self.live_sidecar = None
-        if rem_sidecar is not None:
-            try:
-                rem_sidecar.close()
-            except Exception:
-                pass
-        if rem_live is not None:
-            rem_live.abort(join_timeout_s=0.5)
+
+        self.stop_marker_worker(timeout_s=0.5)
+        close_detached_sidecar_resources(rem_sidecar, rem_live, None)
         self._cleanup_sidecar_staging_dir()
+        self.stop_cleanup_worker(timeout_s=1.0)

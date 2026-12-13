@@ -5,11 +5,7 @@ from __future__ import annotations
 import argparse
 from collections.abc import Sequence
 
-from stator_teleop.cli.cmd_calibrate import (
-    GelloPreset,
-    cmd_calibrate_gello,
-    run_calibrate_gello,
-)
+from stator_teleop.cli.cmd_calibrate import cmd_calibrate_gello
 from stator_teleop.cli.cmd_inspect import (
     cmd_check_station,
     cmd_list_devices,
@@ -56,13 +52,11 @@ def main(argv: Sequence[str] | None = None) -> int:
 
 
 __all__ = [
-    "GelloPreset",
     "StatorControlSink",
     "TeleopSession",
     "TeleopTui",
     "build_parser",
     "main",
-    "run_calibrate_gello",
 ]
 
 

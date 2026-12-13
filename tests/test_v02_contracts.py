@@ -115,7 +115,8 @@ class _FakeServo:
     def send(self, command: ServoCommand) -> None:
         self.sent.append(command)
 
-    def close(self) -> None:
+    def close(self, *, cancel: bool = False) -> None:
+        del cancel
         self.closed = True
 
 
@@ -281,7 +282,8 @@ class _JointCapableFakeSink:
         del outcome_reason, tags_update, metadata_update, expected_run_id, _extra
         return {"status": "stopped", "outcome": outcome}
 
-    def close(self) -> None:
+    def close(self, *, cancel: bool = False) -> None:
+        del cancel
         self.closed = True
 
 

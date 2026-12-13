@@ -895,7 +895,9 @@ def test_c40_external_traceparent_override_in_session_and_attach_sidecar(
             run_id: str,
             payload: bytes,
             stream_name: str = "teleop_input.jsonl",
+            traceparent: str | None = None,
         ) -> dict[str, Any]:
+            del traceparent
             return {
                 "run_id": run_id,
                 "relative_path": f"sidecars/test/{stream_name}",

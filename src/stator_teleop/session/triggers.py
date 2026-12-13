@@ -468,27 +468,32 @@ def handle_trigger(
         )
         return True
 
-    # F5: Recording start/stop triggers enqueue onto the dedicated recording worker
-    # instead of blocking the 60 Hz step() tick on RPCs and sidecar drains.
-    rec_active_or_starting = session._recording.recording_active_or_starting
-    if kind == "episode_start" or (
-        kind == "record_toggle" and not rec_active_or_starting
-    ):
-        if not rec_active_or_starting:
-            payload = event.payload
-            run_id = payload.get("run_id")
-            extra_tags = payload.get("tags")
-            extra_metadata = payload.get("metadata")
-            session._recording.enqueue_start_episode(
-                run_id=str(run_id) if run_id is not None else None,
-                extra_tags=extra_tags if isinstance(extra_tags, Mapping) else None,
-                extra_metadata=(
-                    extra_metadata if isinstance(extra_metadata, Mapping) else None
-                ),
-                trigger_event=event,
-            )
-        else:
+    # F5 / R09: Recording start/stop triggers enqueue ordered, run-identified intents
+    # onto the single serialized recording worker without blocking the 60 Hz tick.
+    if kind == "episode_start":
+        payload = event.payload
+        run_id = payload.get("run_id")
+        extra_tags = payload.get("tags")
+        extra_metadata = payload.get("metadata")
+        enqueued = session._recording.enqueue_start_episode(
+            run_id=str(run_id) if run_id is not None else None,
+            extra_tags=extra_tags if isinstance(extra_tags, Mapping) else None,
+            extra_metadata=(
+                extra_metadata if isinstance(extra_metadata, Mapping) else None
+            ),
+            trigger_event=event,
+        )
+        if not enqueued:
             session._write_sidecar_trigger(event)
+        return True
+
+    if kind == "record_toggle":
+        reason = event.payload.get("outcome_reason")
+        session._recording.enqueue_toggle_recording(
+            outcome="success",
+            outcome_reason=str(reason) if reason is not None else None,
+            trigger_event=event,
+        )
         return True
 
     session._write_sidecar_trigger(event)
@@ -581,13 +586,6 @@ def handle_trigger(
                     "source": normalize_marker_source(event.source),
                 },
             )
-    elif kind == "record_toggle":
-        if rec_active_or_starting:
-            reason = event.payload.get("outcome_reason")
-            session._recording.enqueue_stop_episode(
-                outcome="success",
-                outcome_reason=str(reason) if reason is not None else None,
-            )
     elif kind == "takeover":
         try:
             epoch = session._connection.acquire_body_lease(
@@ -613,21 +611,17 @@ def handle_trigger(
             session._handle_sink_error(exc, tick_s=now_s, context="takeover")
             return True
     elif kind == "episode_success":
-        if rec_active_or_starting:
-            reason = event.payload.get("outcome_reason")
-            session._recording.enqueue_stop_episode(
-                outcome="success",
-                outcome_reason=str(reason) if reason is not None else None,
-            )
+        reason = event.payload.get("outcome_reason")
+        session._recording.enqueue_stop_episode(
+            outcome="success",
+            outcome_reason=str(reason) if reason is not None else None,
+        )
     elif kind == "episode_discard":
-        if rec_active_or_starting:
-            reason = event.payload.get("outcome_reason")
-            session._recording.enqueue_stop_episode(
-                outcome="discard",
-                outcome_reason=(
-                    str(reason) if reason is not None else "operator_discard"
-                ),
-            )
+        reason = event.payload.get("outcome_reason")
+        session._recording.enqueue_stop_episode(
+            outcome="discard",
+            outcome_reason=(str(reason) if reason is not None else "operator_discard"),
+        )
     elif kind == "mode_next":
         session._emit_recording_marker(
             "mode_next",

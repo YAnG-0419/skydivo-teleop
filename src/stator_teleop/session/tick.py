@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
 import logging
+import threading
 import time
 from typing import Any
 
@@ -161,9 +162,13 @@ class HandRetargeterManager:
                     raise ValueError(f"Invalid hand_retargeters side: {side!r}")
                 self._explicit_by_side[side] = retargeter
         self._cached: dict[tuple[ArmSide, type], HandRetargeter] = {}
+        self._meta_lock = threading.Lock()
+        self._resolved_names: dict[ArmSide, str] = {}
 
     def clear_cache(self) -> None:
         self._cached.clear()
+        with self._meta_lock:
+            self._resolved_names = {}
 
     def reset(
         self,
@@ -214,13 +219,10 @@ class HandRetargeterManager:
             return explicit_side.name
         if self._explicit is not None:
             return self._explicit.name
-        cached = [
-            ret.name
-            for (cached_side, _), ret in self._cached.items()
-            if cached_side == side
-        ]
-        if cached:
-            return cached[-1]
+        with self._meta_lock:
+            cached_name = self._resolved_names.get(side)
+        if cached_name is not None:
+            return cached_name
         return config.hand_retargeter_overrides.get(side, config.hand_retargeter)
 
     def metadata(
@@ -269,6 +271,8 @@ class HandRetargeterManager:
                 config=retargeter_cfg or None,
             )
             self._cached[key] = retargeter
+            with self._meta_lock:
+                self._resolved_names = {**self._resolved_names, side: retargeter.name}
         return retargeter
 
 
@@ -282,11 +286,13 @@ def execute_control_tick(
     step_t0 = time.perf_counter()
     try:
         tick_s = time.monotonic() if now_s is None else float(now_s)
+        session._tick_thread_id = threading.get_ident()
         session.stats.ticks += 1
 
         session._drain_connect_result(tick_s)
         session._drain_tool_result(tick_s)
         session._drain_recording_errors(tick_s)
+        session._drain_hand_retargeter_reset()
 
         if session._connection_state == "connected":
             lease_err = session._sink_lease_error()

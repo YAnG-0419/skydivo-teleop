@@ -77,16 +77,7 @@ class StatorServo:
             return
         try:
             if cancel:
-                try:
-                    servo.close(cancel=True)
-                except TypeError:
-                    cancel_fn = getattr(servo, "cancel", None)
-                    if callable(cancel_fn):
-                        try:
-                            cancel_fn()
-                        except Exception:
-                            pass
-                    servo.close()
+                servo.close(cancel=True)
             else:
                 servo.close()
         except Exception:

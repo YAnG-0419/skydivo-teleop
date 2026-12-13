@@ -1462,8 +1462,9 @@ def test_f7_live_sidecar_drop_stats_and_local_fallback_in_session(
             *,
             live: bool = False,
             on_cancel_handle: Any = None,
+            traceparent: str | None = None,
         ) -> dict[str, Any]:
-            del live, on_cancel_handle
+            del live, on_cancel_handle, traceparent
             buf = bytearray()
             rid = "ep_f7"
             for ch in chunks:
@@ -1483,7 +1484,9 @@ def test_f7_live_sidecar_drop_stats_and_local_fallback_in_session(
             run_id: str,
             payload: bytes,
             stream_name: str = "teleop_input.jsonl",
+            traceparent: str | None = None,
         ) -> dict[str, Any]:
+            del traceparent
             self.uploaded_payloads.append((run_id, payload))
             return {
                 "run_id": run_id,
@@ -1569,3 +1572,232 @@ def test_f7_live_sidecar_drop_stats_and_local_fallback_in_session(
         assert summary_b["sidecar_stats"]["fallback_uploaded"] is True
     finally:
         sess_b.close()
+
+
+def test_r07_cancel_recording_retains_auto_lease_on_failure_until_retry_succeeds() -> (
+    None
+):
+    """R07: StatorControlSink.cancel_recording keeps auto_recording_lease held on failure."""
+    fake = FakeRobotClient(spec=_make_spec())
+    sink = StatorControlSink(target="localhost:50051", client_factory=fake)
+    sink.connect()
+    try:
+        sink.start_recording(run_id="run-r07")
+        assert sink._transport.auto_recording_lease is True
+        assert fake.lease_for("recording") is not None
+
+        # Inject rejection on first cancel -> auto_recording_lease MUST remain held
+        orig_cancel = fake.acquisition.cancel
+
+        def _reject_once(**_kwargs: Any) -> Any:
+            raise RuntimeError("backend cancel rejected")
+
+        fake.acquisition.cancel = _reject_once  # type: ignore[method-assign]
+        with pytest.raises(RuntimeError, match="backend cancel rejected"):
+            sink.cancel_recording(expected_run_id="run-r07", reason="abort")
+        assert sink._transport.auto_recording_lease is True
+        assert fake.lease_for("recording") is not None
+        assert "client.release_lease(resource=recording)" not in fake.events
+
+        # Retry succeeds -> now auto_recording_lease is released
+        fake.acquisition.cancel = orig_cancel  # type: ignore[method-assign]
+        res = sink.cancel_recording(expected_run_id="run-r07", reason="abort_retry")
+        assert res["state"] == "canceled"
+        assert res["recording"] is False
+        assert sink._transport.auto_recording_lease is False
+        assert fake.lease_for("recording") is None
+        assert "client.release_lease(resource=recording)" in fake.events
+    finally:
+        sink.close()
+
+
+def test_r13_r14_eof_failure_with_zero_drops_retries_local_fallback_with_traceparent(
+    tmp_path: Path,
+) -> None:
+    """R13 + R14 + R19: 0-drop EOF commit failure retries complete local copy and forwards traceparent."""
+    from stator_teleop.core import (
+        TIANJI_SHARPA_PROFILE,
+        RecordingConfig,
+        SessionConfig,
+        TriggerEvent,
+    )
+    from stator_teleop.session import TeleopSession
+
+    class _EofFailSink:
+        supports_live_sidecar = True
+        sidecar_producer_id = "teleop_r14"
+
+        def __init__(self, *, fail_fallback: bool = False) -> None:
+            self.fail_fallback = fail_fallback
+            self.stream_traceparents: list[str | None] = []
+            self.upload_calls: list[tuple[str, bytes, str | None]] = []
+            self.stop_metadata_updates: list[dict[str, Any]] = []
+
+        def connect(self) -> None:
+            return None
+
+        def check_capabilities(self, *_a: Any, **_kw: Any) -> dict[str, Any]:
+            return {"ok": True}
+
+        def acquire_lease(self, **_kw: Any) -> int:
+            return 1
+
+        def release_lease(self, **_kw: Any) -> None:
+            return None
+
+        def observe(self, *_a: Any, **_kw: Any) -> Any:
+            return {}
+
+        def start_servo(self, *_a: Any, **_kw: Any) -> None:
+            return None
+
+        def send_servo(self, *_a: Any, **_kw: Any) -> None:
+            return None
+
+        def stop(self, *_a: Any, **_kw: Any) -> None:
+            return None
+
+        def start_recording(self, **kw: Any) -> dict[str, Any]:
+            return {"run_id": kw.get("run_id") or "ep_r14"}
+
+        def mark_recording(self, *_a: Any, **_kw: Any) -> dict[str, Any]:
+            return {"ok": True}
+
+        def stop_recording(self, **kw: Any) -> dict[str, Any]:
+            self.stop_metadata_updates.append(dict(kw.get("metadata_update") or {}))
+            return {"ok": True, "status": "complete"}
+
+        def stream_sidecar(
+            self,
+            chunks: Iterable[SidecarChunk],
+            *,
+            live: bool = False,
+            on_cancel_handle: Any = None,
+            traceparent: str | None = None,
+        ) -> dict[str, Any]:
+            del live, on_cancel_handle
+            self.stream_traceparents.append(traceparent)
+            for ch in chunks:
+                if ch.eof:
+                    raise RuntimeError("EOF commit rejected by server")
+            raise RuntimeError("stream closed before EOF")
+
+        def upload_sidecar(
+            self,
+            *,
+            run_id: str,
+            payload: bytes,
+            stream_name: str = "teleop_input.jsonl",
+            traceparent: str | None = None,
+        ) -> dict[str, Any]:
+            self.upload_calls.append((run_id, payload, traceparent))
+            if self.fail_fallback:
+                raise RuntimeError("fallback upload rejected")
+            return {
+                "run_id": run_id,
+                "relative_path": f"sidecars/teleop_r14/{stream_name}",
+                "bytes_written": len(payload),
+                "sha256_hex": hashlib.sha256(payload).hexdigest(),
+            }
+
+        def close(self) -> None:
+            return None
+
+    tp = "00-11111111111111111111111111111111-2222222222222222-01"
+    sidecar_dir = tmp_path / "r14_sidecars"
+
+    # Case 1: Owned episode — 0-drop EOF failure falls back to complete local file & forwards traceparent
+    sink1 = _EofFailSink(fail_fallback=False)
+    sess1 = TeleopSession(
+        TIANJI_SHARPA_PROFILE,
+        SessionConfig(
+            recording=RecordingConfig(
+                enabled=False,
+                sidecar_dir=sidecar_dir,
+                sidecar_in_run_dir=True,
+                stream_sidecar=True,
+            )
+        ),
+        sink1,
+    )
+    sess1.start()
+    try:
+        sess1.start_episode(run_id="ep_r14_owned", traceparent=tp)
+        assert sess1.sidecar is not None
+        sess1.sidecar.write_trigger(TriggerEvent(kind="mark", stamp_s=2.5))
+        sess1.stop_episode(outcome="success")
+
+        assert sink1.stream_traceparents == [tp]
+        assert len(sink1.upload_calls) == 1
+        up_id, up_bytes, up_tp = sink1.upload_calls[0]
+        assert up_id == "ep_r14_owned"
+        assert up_tp == tp
+        assert up_bytes == (sidecar_dir / "ep_r14_owned.jsonl").read_bytes()
+        meta = sink1.stop_metadata_updates[-1]
+        assert meta["teleop_sidecar_dropped_chunks"] == 0
+        assert meta["teleop_sidecar_complete"] is True
+        assert meta["teleop_sidecar_stats"]["fallback_uploaded"] is True
+        assert (
+            "EOF commit rejected" in meta["teleop_sidecar_stats"]["live_finish_error"]
+        )
+    finally:
+        sess1.close()
+
+    # Case 2: Both live EOF and fallback fail -> failure stats preserved & marked incomplete
+    sink2 = _EofFailSink(fail_fallback=True)
+    sess2 = TeleopSession(
+        TIANJI_SHARPA_PROFILE,
+        SessionConfig(
+            recording=RecordingConfig(
+                enabled=False,
+                sidecar_dir=sidecar_dir,
+                sidecar_in_run_dir=True,
+                stream_sidecar=True,
+            )
+        ),
+        sink2,
+    )
+    sess2.start()
+    try:
+        sess2.start_episode(run_id="ep_r14_both_fail", traceparent=tp)
+        sess2.stop_episode(outcome="success")
+        meta2 = sink2.stop_metadata_updates[-1]
+        assert meta2["teleop_sidecar_complete"] is False
+        assert meta2["teleop_sidecar_stats"]["fallback_uploaded"] is False
+        assert (
+            "EOF commit rejected" in meta2["teleop_sidecar_stats"]["live_finish_error"]
+        )
+        assert (
+            "fallback upload rejected"
+            in meta2["teleop_sidecar_stats"]["fallback_error"]
+        )
+    finally:
+        sess2.close()
+
+    # Case 3: Explicitly attached sidecar (push_sidecar) uses same shared finalizer & recovers on 0-drop EOF
+    sink3 = _EofFailSink(fail_fallback=False)
+    sess3 = TeleopSession(
+        TIANJI_SHARPA_PROFILE,
+        SessionConfig(
+            recording=RecordingConfig(
+                enabled=False,
+                sidecar_dir=sidecar_dir,
+                sidecar_in_run_dir=True,
+                stream_sidecar=True,
+            )
+        ),
+        sink3,
+    )
+    sess3.start()
+    try:
+        sc = sess3.attach_sidecar("ep_r14_attached", traceparent=tp)
+        sc.write_trigger(TriggerEvent(kind="mark", stamp_s=3.5))
+        pushed = sess3.push_sidecar()
+        assert pushed is not None
+        assert pushed["complete"] is True
+        assert pushed["sidecar_stats"]["fallback_uploaded"] is True
+        assert sink3.stream_traceparents == [tp]
+        assert len(sink3.upload_calls) == 1
+        assert sink3.upload_calls[0][2] == tp
+    finally:
+        sess3.close()

@@ -238,13 +238,23 @@ class StatorAcquisition:
             self._transport.lease_epochs["recording"] = int(info.lease_epoch)
             acquired_temp = True
 
+        succeeded = False
+        terminal = False
         try:
             status = client.acquisition.cancel(
                 expected_run_id=expected_run_id or "",
                 reason=reason or "",
             )
+            succeeded = True
+            terminal = status.summary.state not in (
+                "starting",
+                "recording",
+                "finalizing",
+            )
         finally:
-            if acquired_temp or self._transport.auto_recording_lease:
+            if (succeeded and terminal and self._transport.auto_recording_lease) or (
+                acquired_temp and not self._transport.auto_recording_lease
+            ):
                 self._transport.release_recording_lease_best_effort(client)
         return acquisition_status_to_dict(status)
 

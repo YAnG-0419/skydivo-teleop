@@ -561,6 +561,7 @@ def test_takeover_trigger_reacquires_lease_restarts_servo_and_marks_recording() 
         "epoch": 2,
     }
     assert len(sink.servo_starts) == 2
+    assert session._recording.flush_markers(timeout_s=1.0)
     assert any(m["kind"] == "takeover" for m in sink.recording_marks)
     # Re-anchored cleanly to post-takeover robot pose.
     assert len(sink.observe_calls) == 2
@@ -2369,4 +2370,607 @@ def test_f5_request_hold_and_close_cancel_stalled_servo_lock_free() -> None:
         assert sink.cancel_calls >= 1
         assert elapsed < 0.5
     finally:
+        session.close()
+
+
+def test_r07_cancel_episode_reconciles_backend_state_and_retains_uncertain_run() -> (
+    None
+):
+    """R07: Failed cancel retains run tracking when backend is still active or unknown, clears if terminal."""
+
+    class _CancelReconcileSink(FakeControlSink):
+        def __init__(self) -> None:
+            super().__init__()
+            self.fail_cancel: bool = True
+            self.backend_status: dict[str, Any] | None = {
+                "recording": True,
+                "state": "recording",
+                "active_run_id": "ep_r07",
+            }
+            self.cancel_calls: list[tuple[str | None, str | None]] = []
+            self.released_resources: list[str] = []
+
+        def cancel_recording(
+            self, *, expected_run_id: str | None = None, reason: str | None = None
+        ) -> dict[str, Any]:
+            self.cancel_calls.append((expected_run_id, reason))
+            if self.fail_cancel:
+                raise RuntimeError("backend rejected cancel")
+            return {"ok": True, "state": "canceled", "run_id": expected_run_id}
+
+        def status_recording(self, *, run_id: str = "") -> dict[str, Any]:
+            del run_id
+            if self.backend_status is None:
+                raise RuntimeError("status unavailable")
+            return dict(self.backend_status)
+
+        def release_lease(self, *, resource: str = "body") -> None:
+            self.released_resources.append(resource)
+            super().release_lease(resource=resource)
+
+    sink = _CancelReconcileSink()
+    session = TeleopSession(TIANJI_SHARPA_PROFILE, SessionConfig(), sink)
+    session.start()
+    try:
+        session.start_episode(run_id="ep_r07")
+        assert session.recording_active is True
+        assert session.active_run_id == "ep_r07"
+
+        # 1. Cancel fails while backend still reports ep_r07 active -> retained for retry
+        with pytest.raises(RuntimeError, match="backend rejected cancel"):
+            session.cancel_episode(reason="op_abort")
+        assert session.recording_active is True
+        assert session.active_run_id == "ep_r07"
+        with pytest.raises(RuntimeError, match="already active"):
+            session.start_episode(run_id="ep_blocked")
+
+        # 2. Cancel fails and status check raises (unknown) -> still retained
+        sink.backend_status = None
+        with pytest.raises(RuntimeError, match="backend rejected cancel"):
+            session.cancel_episode(reason="op_abort_2")
+        assert session.recording_active is True
+        assert session.active_run_id == "ep_r07"
+
+        # 3. Retry succeeds against the exact same run_id
+        sink.fail_cancel = False
+        res = session.cancel_episode(reason="op_abort_retry")
+        assert res is not None and res["ok"] is True
+        assert session.recording_active is False
+        assert session.active_run_id is None
+        assert [c[0] for c in sink.cancel_calls] == ["ep_r07", "ep_r07", "ep_r07"]
+
+        # 4. Cancel fails when backend already confirmed terminal -> clears local run & releases lease
+        session.start_episode(run_id="ep_r07_terminal")
+        sink.fail_cancel = True
+        sink.backend_status = {
+            "recording": False,
+            "state": "canceled",
+            "active_run_id": None,
+        }
+        with pytest.raises(RuntimeError, match="backend rejected cancel"):
+            session.cancel_episode(reason="late_abort")
+        assert session.recording_active is False
+        assert session.active_run_id is None
+        assert "recording" in sink.released_resources
+    finally:
+        session.close()
+
+
+def test_r08_late_start_and_stale_error_fenced_across_drop_reconnect_and_close() -> (
+    None
+):
+    """R08: Stale start_recording result/error from an old generation never publishes or kills replacement."""
+    import threading
+    import time
+
+    from stator.core.errors import StatorTransportError
+
+    class _BlockedStartSink(FakeControlSink):
+        def __init__(self) -> None:
+            super().__init__()
+            self.start_entered = threading.Event()
+            self.start_gate = threading.Event()
+            self.start_error: Exception | None = None
+            self.remote_active: str | None = None
+            self.stopped_expected_ids: list[str | None] = []
+            self._lease_error: Exception | None = None
+
+        @property
+        def lease_error(self) -> Exception | None:
+            return self._lease_error
+
+        def start_recording(self, **kwargs: Any) -> dict[str, Any]:
+            self.start_entered.set()
+            self.start_gate.wait(timeout=3.0)
+            if self.start_error is not None:
+                raise self.start_error
+            run_id = str(kwargs.get("run_id") or "ep_stale")
+            self.remote_active = run_id
+            return super().start_recording(**kwargs)
+
+        def status_recording(self, *, run_id: str = "") -> dict[str, Any]:
+            del run_id
+            return {
+                "recording": self.remote_active is not None,
+                "state": "recording" if self.remote_active else "idle",
+                "active_run_id": self.remote_active,
+            }
+
+        def stop_recording(self, **kwargs: Any) -> dict[str, Any]:
+            self.stopped_expected_ids.append(kwargs.get("expected_run_id"))
+            if kwargs.get("expected_run_id") == self.remote_active:
+                self.remote_active = None
+            return super().stop_recording(**kwargs)
+
+    # Case A: Late start result after transport drop + reconnect never publishes & gets reconciled
+    sink = _BlockedStartSink()
+    trig = FakeTriggerSource()
+    session = TeleopSession(
+        TIANJI_SHARPA_PROFILE,
+        SessionConfig(reconnect_interval_s=0.02),
+        sink,
+        triggers=(trig,),
+    )
+    session.start()
+    try:
+        trig.emit(
+            TriggerEvent(
+                kind="episode_start",
+                stamp_s=1.0,
+                payload={"run_id": "ep_stale_gen0"},
+            )
+        )
+        session.step(1.0)
+        assert sink.start_entered.wait(timeout=2.0)
+
+        # Drop transport while start_recording is blocked
+        sink._lease_error = StatorTransportError("gen0 link lost")
+        session.step(1.1)
+        assert session.connection_state == "reconnecting"
+
+        # Clear fault and reconnect onto gen1
+        sink._lease_error = None
+        deadline = time.monotonic() + 2.0
+        now = 1.2
+        while session.connection_state != "connected" and time.monotonic() < deadline:
+            now += 0.05
+            session.step(now)
+            time.sleep(0.005)
+        assert session.connection_state == "connected"
+
+        # Now unblock gen0's late start_recording() -> MUST NOT publish on gen1!
+        sink.start_gate.set()
+        assert session.flush_recording_ops(timeout_s=2.0)
+        assert session.recording_active is False
+        assert session.active_run_id is None
+        assert session.sidecar is None
+        # Exact stale run was reconciled/aborted
+        assert sink.remote_active is None
+        assert "ep_stale_gen0" in sink.stopped_expected_ids
+    finally:
+        sink.start_gate.set()
+        session.close()
+
+    # Case B: Late transport error from gen0 never tears down replacement gen1 connection
+    sink_err = _BlockedStartSink()
+    sink_err.start_error = StatorTransportError("stale gen0 rpc error")
+    trig_err = FakeTriggerSource()
+    session_err = TeleopSession(
+        TIANJI_SHARPA_PROFILE,
+        SessionConfig(reconnect_interval_s=0.02),
+        sink_err,
+        triggers=(trig_err,),
+    )
+    session_err.start()
+    try:
+        trig_err.emit(
+            TriggerEvent(
+                kind="episode_start", stamp_s=1.0, payload={"run_id": "ep_err_gen0"}
+            )
+        )
+        session_err.step(1.0)
+        assert sink_err.start_entered.wait(timeout=2.0)
+
+        sink_err._lease_error = StatorTransportError("gen0 drop")
+        session_err.step(1.1)
+        assert session_err.connection_state == "reconnecting"
+
+        sink_err._lease_error = None
+        deadline = time.monotonic() + 2.0
+        now = 1.2
+        while (
+            session_err.connection_state != "connected" and time.monotonic() < deadline
+        ):
+            now += 0.05
+            session_err.step(now)
+            time.sleep(0.005)
+        assert session_err.connection_state == "connected"
+
+        sink_err.start_gate.set()
+        assert session_err.flush_recording_ops(timeout_s=2.0)
+        session_err.step(now + 0.05)
+        assert session_err.connection_state == "connected"
+    finally:
+        sink_err.start_gate.set()
+        session_err.close()
+
+    # Case C: Late start returning after session.close() never marks closed session active
+    sink_cls = _BlockedStartSink()
+    trig_cls = FakeTriggerSource()
+    session_cls = TeleopSession(
+        TIANJI_SHARPA_PROFILE,
+        SessionConfig(),
+        sink_cls,
+        triggers=(trig_cls,),
+    )
+    session_cls.start()
+    trig_cls.emit(
+        TriggerEvent(
+            kind="episode_start", stamp_s=1.0, payload={"run_id": "ep_late_close"}
+        )
+    )
+    session_cls.step(1.0)
+    assert sink_cls.start_entered.wait(timeout=2.0)
+
+    close_done = threading.Event()
+
+    def _do_close() -> None:
+        session_cls.close()
+        close_done.set()
+
+    closer = threading.Thread(target=_do_close, daemon=True)
+    closer.start()
+    time.sleep(0.05)
+    sink_cls.start_gate.set()
+    assert close_done.wait(timeout=3.0)
+    assert session_cls.recording_active is False
+    assert session_cls.active_run_id is None
+    assert session_cls.sidecar is None
+
+
+def test_r09_ordered_recording_intents_pending_stop_never_drops_start_or_stops_wrong_run() -> (
+    None
+):
+    """R09: While A is stopping, explicit B start and record_toggle queue cleanly behind STOP(A)."""
+    import threading
+
+    class _SlowStopSink(FakeControlSink):
+        def __init__(self) -> None:
+            super().__init__()
+            self.stop_entered = threading.Event()
+            self.stop_gate = threading.Event()
+            self.timeline: list[tuple[str, str | None]] = []
+
+        def start_recording(self, **kwargs: Any) -> dict[str, Any]:
+            res = super().start_recording(**kwargs)
+            self.timeline.append(("start", str(res["run_id"])))
+            return res
+
+        def stop_recording(self, **kwargs: Any) -> dict[str, Any]:
+            exp = kwargs.get("expected_run_id")
+            if exp == "ep_A":
+                self.stop_entered.set()
+                self.stop_gate.wait(timeout=3.0)
+            self.timeline.append(("stop", exp))
+            return super().stop_recording(**kwargs)
+
+    # Sequence 1: STOP(A) in flight -> explicit episode_start(B) queued behind it
+    sink = _SlowStopSink()
+    trig = FakeTriggerSource()
+    session = TeleopSession(
+        TIANJI_SHARPA_PROFILE, SessionConfig(), sink, triggers=(trig,)
+    )
+    session.start()
+    try:
+        session.start_episode(run_id="ep_A")
+        assert session.active_run_id == "ep_A"
+
+        trig.emit(TriggerEvent(kind="episode_success", stamp_s=1.0))
+        session.step(1.0)
+        assert sink.stop_entered.wait(timeout=2.0)
+
+        # While STOP(A) is blocked, explicit start B MUST be queued (not swallowed!)
+        trig.emit(
+            TriggerEvent(kind="episode_start", stamp_s=1.1, payload={"run_id": "ep_B"})
+        )
+        session.step(1.1)
+        assert session._recording.intended_recording_active is True
+
+        # Unblock STOP(A) -> STOP(A) completes, then START(B) runs!
+        sink.stop_gate.set()
+        assert session.flush_recording_ops(timeout_s=3.0)
+        assert sink.timeline == [
+            ("start", "ep_A"),
+            ("stop", "ep_A"),
+            ("start", "ep_B"),
+        ]
+        assert session.recording_active is True
+        assert session.active_run_id == "ep_B"
+    finally:
+        sink.stop_gate.set()
+        session.close()
+
+    # Sequence 2: STOP(A) in flight -> record_toggle starts B (instead of queuing a second stop)
+    sink2 = _SlowStopSink()
+    trig2 = FakeTriggerSource()
+    session2 = TeleopSession(
+        TIANJI_SHARPA_PROFILE, SessionConfig(), sink2, triggers=(trig2,)
+    )
+    session2.start()
+    try:
+        session2.start_episode(run_id="ep_A")
+        trig2.emit(TriggerEvent(kind="record_toggle", stamp_s=1.0))
+        session2.step(1.0)
+        assert sink2.stop_entered.wait(timeout=2.0)
+
+        trig2.emit(
+            TriggerEvent(
+                kind="record_toggle",
+                stamp_s=1.1,
+                payload={"run_id": "ep_B_toggle"},
+            )
+        )
+        session2.step(1.1)
+
+        sink2.stop_gate.set()
+        assert session2.flush_recording_ops(timeout_s=3.0)
+        assert sink2.timeline == [
+            ("start", "ep_A"),
+            ("stop", "ep_A"),
+            ("start", "ep_B_toggle"),
+        ]
+        assert session2.recording_active is True
+        assert session2.active_run_id == "ep_B_toggle"
+    finally:
+        sink2.stop_gate.set()
+        session2.close()
+
+    # Sequence 3: Direct sync start_episode("ep_B_sync") serializes behind queued STOP(A)
+    sink3 = _SlowStopSink()
+    trig3 = FakeTriggerSource()
+    session3 = TeleopSession(
+        TIANJI_SHARPA_PROFILE, SessionConfig(), sink3, triggers=(trig3,)
+    )
+    session3.start()
+    try:
+        session3.start_episode(run_id="ep_A")
+        trig3.emit(TriggerEvent(kind="episode_success", stamp_s=1.0))
+        session3.step(1.0)
+        assert sink3.stop_entered.wait(timeout=2.0)
+
+        sync_res: list[dict[str, Any]] = []
+
+        def _direct_start() -> None:
+            sync_res.append(session3.start_episode(run_id="ep_B_sync"))
+
+        th = threading.Thread(target=_direct_start, daemon=True)
+        th.start()
+        sink3.stop_gate.set()
+        th.join(timeout=3.0)
+        assert len(sync_res) == 1
+        assert sink3.timeline == [
+            ("start", "ep_A"),
+            ("stop", "ep_A"),
+            ("start", "ep_B_sync"),
+        ]
+        assert session3.recording_active is True
+        assert session3.active_run_id == "ep_B_sync"
+    finally:
+        sink3.stop_gate.set()
+        session3.close()
+
+
+def test_r10_recording_worker_never_resets_live_retargeters_off_tick() -> None:
+    """R10: Live hand retargeter resets execute strictly on the 60 Hz tick thread, never on worker."""
+    import threading
+
+    class _ThreadCheckingRetargeter:
+        name = "thread_checked_hand"
+
+        def __init__(self) -> None:
+            self.retarget_threads: list[int] = []
+            self.reset_threads: list[int] = []
+
+        def retarget(self, sample: Any, profile: Any) -> tuple[float, ...]:
+            del sample
+            self.retarget_threads.append(threading.get_ident())
+            return (0.1,) * len(profile.canonical_joints)
+
+        def reset(self) -> None:
+            self.reset_threads.append(threading.get_ident())
+
+    retargeter = _ThreadCheckingRetargeter()
+    sink = FakeControlSink()
+    arm_in = FakeArmInput()
+    hand_in = FakeHandInput()
+    trig = FakeTriggerSource()
+    session = TeleopSession(
+        TIANJI_SHARPA_PROFILE,
+        SessionConfig(require_grip=True, start_clutched=False),
+        sink,
+        arm_input=arm_in,
+        hand_input=hand_in,
+        triggers=(trig,),
+        hand_retargeter=retargeter,
+    )
+    tick_tid = threading.get_ident()
+    session.start()
+    try:
+        # Step on main/tick thread so tick_thread_id is bound
+        arm_in.samples = {
+            "left": ArmInputSample(
+                "left", Pose("torso", 0.3, 0.2, 0.4), gripped=True, stamp_s=1.0
+            )
+        }
+        hand_in.samples = {
+            "left": HandInputSample(
+                side="left",
+                joint_names=TIANJI_SHARPA_PROFILE.hands["left"].canonical_joints,
+                positions=(0.1,) * 22,
+                stamp_s=1.0,
+            )
+        }
+        session.step(1.0)
+        session.step(1.02)
+        assert retargeter.retarget_threads
+
+        # Trigger start & stop via async recording worker
+        trig.emit(
+            TriggerEvent(
+                kind="episode_start", stamp_s=1.04, payload={"run_id": "ep_r10"}
+            )
+        )
+        session.step(1.04)
+        assert session.flush_recording_ops(timeout_s=2.0)
+        # Worker MUST NOT have called reset() directly!
+        assert retargeter.reset_threads == []
+
+        # Next tick drains the reset strictly on the tick thread
+        session.step(1.06)
+        assert retargeter.reset_threads == [tick_tid]
+
+        trig.emit(TriggerEvent(kind="episode_success", stamp_s=1.08))
+        session.step(1.08)
+        assert session.flush_recording_ops(timeout_s=2.0)
+        assert len(retargeter.reset_threads) == 1
+
+        session.step(1.10)
+        assert retargeter.reset_threads == [tick_tid, tick_tid]
+        assert set(retargeter.reset_threads) == {tick_tid}
+        assert set(retargeter.retarget_threads) == {tick_tid}
+    finally:
+        session.close()
+
+
+def test_r24_disconnect_detaches_sidecar_and_never_fsyncs_on_tick(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R24: Slow os.fsync during transport drop runs off-tick and never delays HOLD drop wakeup."""
+    import os
+    import threading
+    import time
+
+    from stator.core.errors import StatorTransportError
+
+    fsync_calls: list[int] = []
+    orig_fsync = os.fsync
+
+    def _slow_fsync(fd: int) -> None:
+        fsync_calls.append(threading.get_ident())
+        time.sleep(0.25)
+        orig_fsync(fd)
+
+    class _LeaseDropSink(FakeControlSink):
+        def __init__(self) -> None:
+            super().__init__()
+            self._lease_error: Exception | None = None
+
+        @property
+        def lease_error(self) -> Exception | None:
+            return self._lease_error
+
+    sink = _LeaseDropSink()
+    session = TeleopSession(
+        TIANJI_SHARPA_PROFILE,
+        SessionConfig(
+            reconnect_interval_s=60.0,
+            recording=RecordingConfig(
+                enabled=True,
+                run_id="ep_r24",
+                sidecar_dir=tmp_path / "sidecars",
+            ),
+        ),
+        sink,
+    )
+    session.start()
+    try:
+        sidecar = session.sidecar
+        assert sidecar is not None and not sidecar.closed
+
+        # Queue a HOLD waiter so we prove drop notification isn't delayed by fsync
+        hold_res: list[dict[str, Any]] = []
+        hold_thread = threading.Thread(
+            target=lambda: hold_res.append(
+                session.request_hold(reason="r24_check", timeout_s=3.0)
+            ),
+            daemon=True,
+        )
+        hold_thread.start()
+        deadline = time.monotonic() + 1.0
+        while not session._hold.needs_apply and time.monotonic() < deadline:
+            time.sleep(0.002)
+        assert session._hold.needs_apply
+
+        monkeypatch.setattr(os, "fsync", _slow_fsync)
+        tick_tid = threading.get_ident()
+        sink._lease_error = StatorTransportError("transport dropped")
+
+        t0 = time.perf_counter()
+        session.step(1.0)
+        step_elapsed_s = time.perf_counter() - t0
+
+        hold_thread.join(timeout=1.0)
+        wake_elapsed_s = time.perf_counter() - t0
+
+        # Tick and HOLD wakeup complete immediately without waiting for 250ms fsync!
+        assert step_elapsed_s < 0.1
+        assert wake_elapsed_s < 0.1
+        assert len(hold_res) == 1
+        assert hold_res[0]["ok"] is False
+        assert hold_res[0]["status_code"] == 503
+        assert session.sidecar is None
+
+        # Off-tick cleanup worker finishes closing/fsyncing the detached sidecar cleanly
+        assert session._recording.flush_cleanup(timeout_s=2.0)
+        assert sidecar.closed is True
+        assert fsync_calls and all(tid != tick_tid for tid in fsync_calls)
+    finally:
+        session.close()
+
+
+def test_r09_emit_marker_never_emits_unscoped_expected_run_id_across_transitions() -> (
+    None
+):
+    """R09: Atomic ownership capture prevents emit_marker from ever sending expected_run_id=None."""
+    import threading
+
+    class _MarkerCaptureSink(FakeControlSink):
+        def __init__(self) -> None:
+            super().__init__()
+            self.seen_expected_ids: list[str | None] = []
+
+        def mark_recording(
+            self,
+            kind: str,
+            payload: Any = None,
+            *,
+            expected_run_id: str | None = None,
+        ) -> dict[str, Any]:
+            self.seen_expected_ids.append(expected_run_id)
+            return super().mark_recording(
+                kind, payload, expected_run_id=expected_run_id
+            )
+
+    sink = _MarkerCaptureSink()
+    session = TeleopSession(TIANJI_SHARPA_PROFILE, SessionConfig(), sink)
+    session.start()
+    stop_flag = threading.Event()
+    try:
+
+        def _spam_markers() -> None:
+            while not stop_flag.is_set():
+                session._emit_recording_marker("ping", {"k": 1})
+
+        t = threading.Thread(target=_spam_markers, daemon=True)
+        t.start()
+        for i in range(15):
+            session.start_episode(run_id=f"ep_marker_{i}")
+            session.stop_episode(outcome="success")
+        stop_flag.set()
+        t.join(timeout=2.0)
+        assert session._recording.flush_markers(timeout_s=2.0)
+        assert sink.seen_expected_ids
+        assert all(isinstance(rid, str) and bool(rid) for rid in sink.seen_expected_ids)
+    finally:
+        stop_flag.set()
         session.close()

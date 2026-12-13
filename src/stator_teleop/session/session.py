@@ -141,6 +141,8 @@ class TeleopSession:
         self._free_drive_active: bool = False
         self._pending_action: str | None = None
         self._stop_event = threading.Event()
+        self._pending_hand_reset_event = threading.Event()
+        self._tick_thread_id: int | None = None
 
         self._recording = RecordingCoordinator(
             sink=sink,
@@ -156,7 +158,7 @@ class TeleopSession:
             hand_retargeter_metadata=lambda: self._hand_retargeter_mgr.metadata(
                 self.profile, self.config
             ),
-            reset_hand_retargeters=self._reset_hand_retargeters,
+            request_hand_retargeter_reset=self._request_hand_retargeter_reset,
         )
 
     def _init_profile_state(self) -> None:
@@ -497,6 +499,22 @@ class TeleopSession:
     def _reset_hand_retargeters(self, sides: Sequence[ArmSide] | None = None) -> None:
         self._hand_retargeter_mgr.reset(sides, self.profile.hands)
 
+    def _request_hand_retargeter_reset(self) -> None:
+        """Schedule a hand retargeter reset to run strictly on the 60 Hz tick thread."""
+        self._pending_hand_reset_event.set()
+
+    def _drain_hand_retargeter_reset(self) -> None:
+        if self._pending_hand_reset_event.is_set():
+            self._pending_hand_reset_event.clear()
+            self._reset_hand_retargeters(None)
+
+    def _maybe_drain_hand_retargeter_reset_on_caller(self) -> None:
+        if (
+            self._tick_thread_id is None
+            or threading.get_ident() == self._tick_thread_id
+        ):
+            self._drain_hand_retargeter_reset()
+
     def _close_local_adapters(self) -> None:
         for adapter in (self._arm_input, self._hand_input, *self._triggers):
             if adapter is not None:
@@ -632,8 +650,7 @@ class TeleopSession:
                 len(result.tools),
             )
             if was_reconnect:
-                orphaned = self._recording.pop_interrupted_run_id()
-                if orphaned is not None:
+                for orphaned in self._recording.pop_interrupted_run_ids():
                     self._recording.enqueue_cleanup_orphaned(orphaned)
             if (
                 not was_reconnect
@@ -1183,18 +1200,21 @@ class TeleopSession:
         scene_id: str | None = None,
         traceparent: str | None = None,
     ) -> dict[str, Any]:
-        return self._recording.start_episode(
-            run_id=run_id,
-            extra_tags=extra_tags,
-            extra_metadata=extra_metadata,
-            episode_kind=episode_kind,
-            contains_recovery=contains_recovery,
-            failure_mode=failure_mode,
-            retention_policy=retention_policy,
-            assignment_id=assignment_id,
-            scene_id=scene_id,
-            traceparent=traceparent,
-        )
+        try:
+            return self._recording.start_episode(
+                run_id=run_id,
+                extra_tags=extra_tags,
+                extra_metadata=extra_metadata,
+                episode_kind=episode_kind,
+                contains_recovery=contains_recovery,
+                failure_mode=failure_mode,
+                retention_policy=retention_policy,
+                assignment_id=assignment_id,
+                scene_id=scene_id,
+                traceparent=traceparent,
+            )
+        finally:
+            self._maybe_drain_hand_retargeter_reset_on_caller()
 
     def stop_episode(
         self,
@@ -1207,18 +1227,24 @@ class TeleopSession:
         retention_policy: RetentionPolicy | None = None,
         assignment_id: str | None = None,
     ) -> dict[str, Any] | None:
-        return self._recording.stop_episode(
-            outcome=outcome,
-            outcome_reason=outcome_reason,
-            episode_kind=episode_kind,
-            contains_recovery=contains_recovery,
-            failure_mode=failure_mode,
-            retention_policy=retention_policy,
-            assignment_id=assignment_id,
-        )
+        try:
+            return self._recording.stop_episode(
+                outcome=outcome,
+                outcome_reason=outcome_reason,
+                episode_kind=episode_kind,
+                contains_recovery=contains_recovery,
+                failure_mode=failure_mode,
+                retention_policy=retention_policy,
+                assignment_id=assignment_id,
+            )
+        finally:
+            self._maybe_drain_hand_retargeter_reset_on_caller()
 
     def cancel_episode(self, *, reason: str | None = None) -> dict[str, Any] | None:
-        return self._recording.cancel_episode(reason=reason)
+        try:
+            return self._recording.cancel_episode(reason=reason)
+        finally:
+            self._maybe_drain_hand_retargeter_reset_on_caller()
 
     def attach_sidecar(
         self,
