@@ -21,6 +21,7 @@ dependencies = [
 zenoh = ["eclipse-zenoh>=1.0"]
 pedal = ["evdev>=1.7; sys_platform == 'linux'"]
 gello = ["dynamixel-sdk>=3.7"]
+pico = ["xrobotoolkit-sdk>=1.1.0,<2"]
 manus = [
     "litchi-hardware-core==0.3.1; sys_platform == 'linux'",
     "litchi-hardware-manus==0.3.1; sys_platform == 'linux'",
@@ -29,6 +30,7 @@ all = [
     "eclipse-zenoh>=1.0",
     "evdev>=1.7; sys_platform == 'linux'",
     "dynamixel-sdk>=3.7",
+    "xrobotoolkit-sdk>=1.1.0,<2",
     "litchi-hardware-core==0.3.1; sys_platform == 'linux'",
     "litchi-hardware-manus==0.3.1; sys_platform == 'linux'",
 ]
