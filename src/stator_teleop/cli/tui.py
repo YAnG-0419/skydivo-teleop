@@ -31,6 +31,7 @@ def format_controls_legend(
     *,
     pedal_keymap: Literal["default", "colleague"] = "default",
     use_colleague_keyboard: bool = False,
+    pico_calibrate_heading: bool = False,
     compact: bool = False,
 ) -> str:
     """Build a concise legend matching the active trigger and pedal keymap config."""
@@ -48,6 +49,14 @@ def format_controls_legend(
                 if compact
                 else "Pedals: A/Space=clutch B=start C=ok D=disc"
             )
+    pico_items: list[str] = []
+    if pico_calibrate_heading:
+        pico_items.append("A/B=Head" if compact else "A=cal-head B=recal")
+    if "pico" in trigger_names:
+        pico_items.append("X=Rec Y=Disc" if compact else "X=rec Y=disc")
+    if pico_items:
+        prefix = "Pico:" if compact else "PICO:"
+        parts.append(f"{prefix} {' '.join(pico_items)}")
     if "keyboard" in trigger_names:
         if pedal_keymap == "colleague" or use_colleague_keyboard:
             parts.append(

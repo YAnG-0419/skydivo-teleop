@@ -66,6 +66,7 @@ def _build_arm_input(
     gello_config: Path | None = None,
     profile: EmbodimentProfile | None = None,
     start_clutched: bool = False,
+    pico_calibrate_heading: bool = False,
 ) -> ArmInputAdapter | None:
     is_gello = kind in ("gello", "gello-franka", "gello-ur")
     if gello_config is not None and not is_gello:
@@ -81,6 +82,8 @@ def _build_arm_input(
             kwargs["profile"] = profile
         if start_clutched:
             kwargs["default_gripped"] = False
+    elif kind == "pico":
+        kwargs["calibrate_heading"] = pico_calibrate_heading
     elif kind == "synthetic-joint":
         if profile is not None:
             kwargs["profile"] = profile
@@ -422,11 +425,13 @@ def _cmd_run(args: argparse.Namespace) -> int:
         )
 
     start_clutched = bool(getattr(args, "start_clutched", False))
+    pico_calibrate_heading = bool(getattr(args, "pico_calibrate_heading", False))
     arm_input = _build_arm_input(
         args.arm_input,
         gello_config=getattr(args, "gello_config", None),
         profile=profile,
         start_clutched=start_clutched,
+        pico_calibrate_heading=pico_calibrate_heading,
     )
     hand_input = _build_hand_input(
         args.hand_input,
@@ -559,15 +564,18 @@ def _cmd_run(args: argparse.Namespace) -> int:
         triggers=triggers,
     )
     trigger_names = [t.name for t in triggers]
+    pico_heading_active = args.arm_input == "pico" and pico_calibrate_heading
     controls_legend = format_controls_legend(
         trigger_names,
         pedal_keymap=pedal_keymap,
         use_colleague_keyboard=start_clutched,
+        pico_calibrate_heading=pico_heading_active,
     )
     compact_controls_legend = format_controls_legend(
         trigger_names,
         pedal_keymap=pedal_keymap,
         use_colleague_keyboard=start_clutched,
+        pico_calibrate_heading=pico_heading_active,
         compact=True,
     )
     if use_tui:
@@ -946,6 +954,14 @@ def build_parser() -> argparse.ArgumentParser:
         type=Path,
         default=None,
         help="Path to calibrated GELLO YAML config (for --arm-input gello/gello-franka/gello-ur).",
+    )
+    run_parser.add_argument(
+        "--pico-calibrate-heading",
+        action="store_true",
+        help=(
+            "Require PICO headset yaw heading calibration (right A to calibrate, "
+            "right B to recalibrate) when --arm-input pico."
+        ),
     )
     run_parser.add_argument(
         "--hand-input",

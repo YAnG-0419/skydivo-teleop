@@ -36,16 +36,17 @@ L0  _version.py Package version constant
 
 - **Embodiments (`stator-teleop list-profiles`)**:
   - `tianji-sharpa`: Tianji dual-arm Cartesian (`servo_pose` in `torso`) + dual 22-DOF Sharpa hands (`servo_joint`).
+  - `tianji-wuji`: Tianji dual-arm Cartesian (`servo_pose` in `torso`) + dual 20-DOF Wuji Hand 2 hands (`servo_joint` in `rad` with Wuji Hand 2 URDF joint limits).
   - `franka-sharpa`: Dual FR3 7-DOF joint-space (`servo_joint`) + dual 22-DOF Sharpa hands.
-  - `franka-wuji`: Dual FR3 7-DOF joint-space (`servo_joint`) + dual 20-DOF Wuji hands (`rad`).
+  - `franka-wuji`: Dual FR3 7-DOF joint-space (`servo_joint`) + dual 20-DOF Wuji Hand 2 hands (`rad`).
   - `franka-lsharpa-rg20`: Dual FR3 7-DOF joint-space (`servo_joint`) + left 22-DOF Sharpa (`rad`) + right 16-DOF Linker G20 (`normalized [0,1]`).
   - `ur6-joint`: Dual UR 6-DOF joint-space (`servo_joint`).
   - `ur5e-o30i` / `ur7e-o30i`: Dual UR5e/UR7e 6-DOF joint-space (`servo_joint`) + dual 20-DOF LinkerHand O30i (`normalized [0,1]`).
   - `ur5e-left-o30i` / `ur5e-right-o30i`: Single-arm UR5e 6-DOF joint-space + single 20-DOF LinkerHand O30i.
-- **Arm Inputs**: Pico VR (`xrobotoolkit_sdk`), GELLO (`gello` / `gello-franka` 7-DOF & `gello-ur` 6-DOF read-only Dynamixel Protocol 2.0 with `BackgroundPoller`, startup torque-disable `TORQUE_ENABLE=0`, optional gripper channel, YAML calibration via `calibrate-gello`, and leader/follower alignment gate), Synthetic Cartesian & Joint operators.
+- **Arm Inputs**: Pico VR (`xrobotoolkit-sdk` via `--extra pico`, optional headset yaw heading calibration with `--pico-calibrate-heading`: right `A` calibrates, right `B` recalibrates), GELLO (`gello` / `gello-franka` 7-DOF & `gello-ur` 6-DOF read-only Dynamixel Protocol 2.0 with `BackgroundPoller`, startup torque-disable `TORQUE_ENABLE=0`, optional gripper channel, YAML calibration via `calibrate-gello`, and leader/follower alignment gate), Synthetic Cartesian & Joint operators.
 - **Hand Inputs**: AvatarEXO wireless Sharpa glove (`zenoh`), Manus MetaGlove (`litchi-hardware-manus` → 25-keypoint `HumanHandFrame`), Litchi self-developed glove (`litchi_glove_sdk` 21/25-keypoint → `HumanHandFrame`), Synthetic Sharpa & Synthetic Skeleton hands.
 - **Hand Retargeters (`stator-teleop list-devices`)**: `auto`, `sharpa-direct`, `direct-joint`, `sharpa-skeleton` (22-DOF rad), `wuji-skeleton` (20-DOF rad), `linker_g20-skeleton` (16-DOF `[0,1]`), `linker_o30i-skeleton` (20-DOF `[0,1]`).
-- **Trigger Sources**: USB foot pedal (`evdev`), Keyboard, Scripted triggers (`CLUTCH_HOLD`, `CLUTCH_RELEASE`, `EPISODE_START`, `EPISODE_SUCCESS`, `EPISODE_DISCARD`, `TAKEOVER`, `STOP`, `MODE_NEXT`).
+- **Trigger Sources**: PICO VR buttons (`--trigger pico`: `X=record_toggle`, `Y=episode_discard`), USB foot pedal (`evdev`), Keyboard, Scripted triggers (`CLUTCH_HOLD`, `CLUTCH_RELEASE`, `RECORD_TOGGLE`, `EPISODE_START`, `EPISODE_SUCCESS`, `EPISODE_DISCARD`, `TAKEOVER`, `STOP`, `MODE_NEXT`).
 
 ## Quickstart
 
@@ -92,4 +93,18 @@ uv run --frozen stator-teleop run \
   --arm-input gello \
   --gello-config configs/my_gello.yaml \
   --hand-input manus
+```
+
+Run Tianji-Wuji teleop with PICO VR controllers (headset yaw heading calibration via `A`/`B`, recording toggle/discard via `X`/`Y`) and Manus MetaGloves:
+
+```bash
+uv sync --frozen --extra pico --extra manus
+uv run --frozen stator-teleop run \
+  --target localhost:50051 \
+  --profile tianji-wuji \
+  --arm-input pico \
+  --pico-calibrate-heading \
+  --hand-input manus \
+  --trigger pico \
+  --trigger keyboard
 ```

@@ -32,6 +32,7 @@ from stator_teleop.core import (
     SessionSnapshot,
     TeleopCommand,
 )
+from stator_teleop.inputs.pico import PicoArmInput, PicoTriggerSource
 from stator_teleop.inputs.triggers import KeyboardTriggerSource
 from stator_teleop.session import TeleopSession
 
@@ -481,6 +482,111 @@ class TestCliTuiFlags:
         assert parser.parse_args(["run"]).tui is None
         assert parser.parse_args(["run", "--tui"]).tui is True
         assert parser.parse_args(["run", "--no-tui"]).tui is False
+        assert parser.parse_args(["run"]).pico_calibrate_heading is False
+        parsed = parser.parse_args(
+            [
+                "run",
+                "--profile",
+                "tianji-wuji",
+                "--arm-input",
+                "pico",
+                "--pico-calibrate-heading",
+                "--trigger",
+                "pico",
+                "--trigger",
+                "keyboard",
+            ]
+        )
+        assert parsed.profile == "tianji-wuji"
+        assert parsed.arm_input == "pico"
+        assert parsed.pico_calibrate_heading is True
+        assert parsed.trigger == ["pico", "keyboard"]
+
+    def test_cli_wires_pico_heading_calibration_triggers_and_legend(
+        self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        captured: dict[str, Any] = {}
+
+        class _CapturingSession:
+            def __init__(
+                self,
+                profile: Any,
+                config: SessionConfig,
+                sink: Any,
+                **kwargs: Any,
+            ) -> None:
+                captured["profile"] = profile
+                captured["arm_input"] = kwargs.get("arm_input")
+                captured["triggers"] = kwargs.get("triggers")
+
+            def run(self, **kwargs: Any) -> Any:
+                from stator_teleop.session.session import SessionStats
+
+                return SessionStats(ticks=1)
+
+        monkeypatch.setattr(cli_main_module, "TeleopSession", _CapturingSession)
+        monkeypatch.setattr(
+            cli_main_module, "StatorControlSink", lambda **_: _TuiFakeSink()
+        )
+
+        rc = main(
+            [
+                "run",
+                "--profile",
+                "tianji-wuji",
+                "--arm-input",
+                "pico",
+                "--pico-calibrate-heading",
+                "--trigger",
+                "pico",
+                "--trigger",
+                "keyboard",
+                "--no-tui",
+                "--max-ticks",
+                "1",
+            ]
+        )
+        assert rc == 0
+        capsys.readouterr()
+        assert captured["profile"].name == "tianji-wuji"
+        assert isinstance(captured["arm_input"], PicoArmInput)
+        assert captured["arm_input"].heading_ready is False
+        triggers = captured["triggers"]
+        assert len(triggers) == 2
+        assert isinstance(triggers[0], PicoTriggerSource)
+        assert isinstance(triggers[1], KeyboardTriggerSource)
+
+        rc_plain = main(
+            [
+                "run",
+                "--profile",
+                "tianji-wuji",
+                "--arm-input",
+                "pico",
+                "--no-tui",
+                "--max-ticks",
+                "1",
+            ]
+        )
+        assert rc_plain == 0
+        capsys.readouterr()
+        assert isinstance(captured["arm_input"], PicoArmInput)
+        assert captured["arm_input"].heading_ready is True
+
+        rc_dev = main(["list-devices"])
+        assert rc_dev == 0
+        devices = json.loads(capsys.readouterr().out)
+        assert "pico" in devices["arm_inputs"]
+        assert "pico" in devices["trigger_sources"]
+
+        legend = format_controls_legend(
+            ["pico", "keyboard"], pico_calibrate_heading=True
+        )
+        assert "PICO: A=cal-head B=recal X=rec Y=disc" in legend
+        compact = format_controls_legend(
+            ["pico", "keyboard"], pico_calibrate_heading=True, compact=True
+        )
+        assert "Pico: A/B=Head X=Rec Y=Disc" in compact
 
     def test_cli_run_no_tui_skips_tui_and_outputs_json_stats(
         self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
