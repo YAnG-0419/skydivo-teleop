@@ -19,7 +19,7 @@ from .gello import (
 )
 from .litchi_glove import LitchiGloveHandInput
 from .manus import ManusHandInput
-from .pico import PicoArmInput
+from .pico import PicoArmInput, PicoTriggerSource
 from .synthetic import (
     SyntheticArmInput,
     SyntheticHandInput,
@@ -259,3 +259,4 @@ register_hand_input("litchi-glove", LitchiGloveHandInput)
 
 register_trigger_source("keyboard", KeyboardTriggerSource)
 register_trigger_source("pedal", UsbPedalTriggerSource)
+register_trigger_source("pico", PicoTriggerSource)

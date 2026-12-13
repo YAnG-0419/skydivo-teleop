@@ -20,16 +20,20 @@ from stator_teleop.inputs import (
     COLLEAGUE_PEDAL_KEYCODE_MAP,
     DEFAULT_KEYBOARD_KEY_MAP,
     DEFAULT_PEDAL_KEYCODE_MAP,
+    DEFAULT_PICO_BUTTON_MAP,
     ArmInputAdapter,
     AvatarExoHandInput,
     HandInputAdapter,
     KeyboardTriggerSource,
     PicoArmInput,
+    PicoTriggerSource,
     ScriptedTriggerSource,
     SyntheticArmInput,
     SyntheticHandInput,
     TriggerSource,
     UsbPedalTriggerSource,
+    create_trigger_source,
+    list_trigger_sources,
 )
 from stator_teleop.mapping import openxr_to_torso_pose
 
@@ -161,8 +165,13 @@ class _MockPicoSDK:
         self.stamp_ns = 0
         self.left_pose: Any = [0.1, 1.2, -0.4, 0.0, 0.0, 0.0, 1.0]
         self.right_pose: Any = [-0.1, 1.2, -0.4, 0.0, 0.0, 0.0, 1.0]
+        self.headset_pose: Any = [0.0, 1.6, 0.0, 0.0, 0.0, 0.0, 1.0]
         self.left_grip: float | None = 0.0
         self.right_grip: float | None = 0.0
+        self.a_button = False
+        self.b_button = False
+        self.x_button = False
+        self.y_button = False
 
     def init(self) -> None:
         self.inited = True
@@ -175,6 +184,9 @@ class _MockPicoSDK:
     def get_time_stamp_ns(self) -> int:
         return self.stamp_ns
 
+    def get_headset_pose(self) -> Any:
+        return self.headset_pose
+
     def get_left_controller_pose(self) -> Any:
         return self.left_pose
 
@@ -186,6 +198,18 @@ class _MockPicoSDK:
 
     def get_right_grip(self) -> float | None:
         return self.right_grip
+
+    def get_A_button(self) -> bool:
+        return self.a_button
+
+    def get_B_button(self) -> bool:
+        return self.b_button
+
+    def get_X_button(self) -> bool:
+        return self.x_button
+
+    def get_Y_button(self) -> bool:
+        return self.y_button
 
 
 class TestPicoArmInput:
@@ -291,6 +315,183 @@ class TestPicoArmInput:
         adapter = PicoArmInput(sdk=None)
         with pytest.raises(RuntimeError, match="xrobotoolkit_sdk"):
             adapter.start()
+
+    def test_heading_calibration_gates_poses_rotates_yaw_and_recalibrates(self) -> None:
+        sdk = _MockPicoSDK()
+        # OpenXR rotation of +90 deg around OpenXR +Y (up) maps to +90 deg torso yaw (+Z).
+        # openxr_to_torso_pose maps (qx, qy, qz, qw) -> (-qz, -qx, qy, qw).
+        q_yaw90_openxr = [0.0, math.sin(math.pi / 4.0), 0.0, math.cos(math.pi / 4.0)]
+        sdk.headset_pose = [0.0, 1.6, 0.0, *q_yaw90_openxr]
+        # Controller at torso (0.0, 0.5, 1.2) -> OpenXR (-0.5, 1.2, 0.0)
+        sdk.left_pose = [-0.5, 1.2, 0.0, *q_yaw90_openxr]
+        sdk.right_pose = [-0.5, 1.2, 0.0, *q_yaw90_openxr]
+        sdk.left_grip = 0.0
+        sdk.right_grip = 0.0
+
+        plain = PicoArmInput(sdk=sdk, calibrate_heading=False)
+        assert plain.heading_ready is True
+
+        adapter = PicoArmInput(sdk=sdk, sides=("left", "right"), calibrate_heading=True)
+        assert adapter.heading_ready is False
+        adapter.start()
+
+        # Frame 1: idle -> still uncalibrated, returns {}
+        sdk.stamp_ns = 100
+        assert adapter.poll(1.0) == {}
+        assert adapter.heading_ready is False
+
+        # Frame 2: press A -> captured, awaiting release, returns {}
+        sdk.stamp_ns = 200
+        sdk.a_button = True
+        assert adapter.poll(1.02) == {}
+        assert adapter.heading_ready is False
+
+        # Frame 3: release A with neutral grips -> ready and emits calibrated poses
+        sdk.stamp_ns = 300
+        sdk.a_button = False
+        samples = adapter.poll(1.04)
+        assert adapter.heading_ready is True
+        assert set(samples) == {"left", "right"}
+        # Torso (0.0, 0.5, 1.2) rotated by -90 deg around Z -> (0.5, 0.0, 1.2)
+        assert samples["left"].pose.x == pytest.approx(0.5, abs=1e-6)
+        assert samples["left"].pose.y == pytest.approx(0.0, abs=1e-6)
+        assert samples["left"].pose.z == pytest.approx(1.2, abs=1e-6)
+        assert samples["left"].gripped is False
+
+        # Frame 4: squeeze grip -> gripped True
+        sdk.stamp_ns = 400
+        sdk.left_grip = 0.9
+        assert adapter.poll(1.06)["left"].gripped is True
+
+        # Frame 5: press B -> clears heading and resets grip hysteresis
+        sdk.stamp_ns = 500
+        sdk.b_button = True
+        assert adapter.poll(1.08) == {}
+        assert adapter.heading_ready is False
+
+        # Frame 6-8: release B & grips, look straight ahead (yaw 0), press & release B
+        sdk.headset_pose = [0.0, 1.6, 0.0, 0.0, 0.0, 0.0, 1.0]
+        sdk.left_grip = 0.0
+        sdk.stamp_ns = 600
+        sdk.b_button = False
+        assert adapter.poll(1.10) == {}
+        sdk.stamp_ns = 700
+        sdk.b_button = True
+        assert adapter.poll(1.12) == {}
+        sdk.stamp_ns = 800
+        sdk.b_button = False
+        recal_samples = adapter.poll(1.14)
+        assert adapter.heading_ready is True
+        # Now yaw=0 -> torso (0.0, 0.5, 1.2) stays unchanged
+        assert recal_samples["left"].pose.x == pytest.approx(0.0, abs=1e-6)
+        assert recal_samples["left"].pose.y == pytest.approx(0.5, abs=1e-6)
+        adapter.close()
+        assert adapter.heading_ready is False
+
+
+class TestPicoTriggerSource:
+    def test_rising_edge_startup_suppression_and_registry(self) -> None:
+        assert "pico" in list_trigger_sources()
+        assert DEFAULT_PICO_BUTTON_MAP == {
+            "X": "record_toggle",
+            "Y": "episode_discard",
+        }
+
+        sdk = _MockPicoSDK()
+        src = create_trigger_source("pico", sdk=sdk)
+        assert isinstance(src, PicoTriggerSource)
+        assert src.name == "pico"
+        src.start()
+        assert sdk.init_calls == 1
+
+        # No fresh frame yet (stamp_ns == 0)
+        assert src.poll(1.0) == []
+
+        # Frame 1: X held at startup -> suppressed; Y released -> armed
+        sdk.stamp_ns = 100
+        sdk.x_button = True
+        sdk.y_button = False
+        assert src.poll(1.02) == []
+
+        # Cached frame -> empty
+        assert src.poll(1.03) == []
+
+        # Frame 2: X still held -> still suppressed; Y pressed -> emits episode_discard
+        sdk.stamp_ns = 200
+        sdk.y_button = True
+        ev2 = src.poll(1.04)
+        assert [(e.kind, e.side, e.source, dict(e.payload)) for e in ev2] == [
+            ("episode_discard", None, "pico", {"button": "Y"})
+        ]
+        assert ev2[0].stamp_s == 1.04
+
+        # Frame 3: Y stays held -> no repeat; X released -> arms X
+        sdk.stamp_ns = 300
+        sdk.x_button = False
+        assert src.poll(1.06) == []
+
+        # Frame 4: X pressed -> emits record_toggle
+        sdk.stamp_ns = 400
+        sdk.x_button = True
+        sdk.y_button = False
+        ev4 = src.poll(1.08)
+        assert [(e.kind, dict(e.payload)) for e in ev4] == [
+            ("record_toggle", {"button": "X"})
+        ]
+
+        src.close()
+        assert sdk.close_calls == 1
+        assert src.poll(1.10) == []
+
+        with pytest.raises(ValueError, match="Unknown PICO button"):
+            PicoTriggerSource(sdk=sdk, button_map={"NOPE": "stop"})
+
+    def test_shared_sdk_refcount_between_arm_input_and_trigger_source(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        fake_sdk = _MockPicoSDK()
+        monkeypatch.setitem(sys.modules, "xrobotoolkit_sdk", fake_sdk)
+
+        arm = PicoArmInput(sdk=None)
+        trig = PicoTriggerSource(sdk=None)
+
+        arm.start()
+        assert fake_sdk.init_calls == 1
+        assert fake_sdk.close_calls == 0
+
+        trig.start()
+        assert fake_sdk.init_calls == 1
+        assert fake_sdk.close_calls == 0
+
+        # Starting again on an already-started instance must not leak refcount
+        arm.start()
+        trig.start()
+        assert fake_sdk.init_calls == 1
+
+        trig.close()
+        assert fake_sdk.close_calls == 0
+
+        arm.close()
+        assert fake_sdk.close_calls == 1
+
+        # Idempotent extra closes do not double-close SDK
+        arm.close()
+        trig.close()
+        assert fake_sdk.close_calls == 1
+
+        # Re-starting acquires and initializes SDK cleanly again
+        trig.start()
+        assert fake_sdk.init_calls == 2
+        trig.close()
+        assert fake_sdk.close_calls == 2
+
+    def test_trigger_missing_sdk_raises_clear_runtime_error(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _block_import(monkeypatch, "xrobotoolkit_sdk")
+        src = PicoTriggerSource(sdk=None)
+        with pytest.raises(RuntimeError, match="xrobotoolkit_sdk"):
+            src.start()
 
 
 class _FakeZenohPayload:
@@ -890,6 +1091,7 @@ def test_inputs_exports_and_readonly_surface() -> None:
 
     for cls in (
         PicoArmInput,
+        PicoTriggerSource,
         AvatarExoHandInput,
         SyntheticArmInput,
         SyntheticHandInput,

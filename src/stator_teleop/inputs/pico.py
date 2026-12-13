@@ -1,13 +1,102 @@
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
+import logging
 import math
+import threading
 from typing import Any
 
-from stator_teleop.core import ArmInputSample, ArmSide
-from stator_teleop.mapping import GripHysteresis, openxr_to_torso_pose
+from stator_teleop.core import ArmInputSample, ArmSide, TriggerEvent, TriggerKind
+from stator_teleop.mapping import (
+    GripHysteresis,
+    HeadingCalibrationEvent,
+    PicoHeadingCalibrator,
+    openxr_to_torso_pose,
+)
+
+logger = logging.getLogger(__name__)
 
 _VALID_SIDES: tuple[ArmSide, ...] = ("left", "right")
+
+DEFAULT_PICO_BUTTON_MAP: dict[str, TriggerKind] = {
+    "X": "record_toggle",
+    "Y": "episode_discard",
+}
+
+_PICO_BUTTON_GETTERS: dict[str, str] = {
+    "A": "get_A_button",
+    "B": "get_B_button",
+    "X": "get_X_button",
+    "Y": "get_Y_button",
+    "LEFT_MENU": "get_left_menu_button",
+    "RIGHT_MENU": "get_right_menu_button",
+    "LEFT_AXIS_CLICK": "get_left_axis_click",
+    "RIGHT_AXIS_CLICK": "get_right_axis_click",
+}
+
+_HEADING_EVENT_MESSAGES: dict[HeadingCalibrationEvent, tuple[int, str]] = {
+    "first_a_required": (
+        logging.WARNING,
+        "PICO heading not calibrated yet: face forward and press right A first (B recalibrates after initial A).",
+    ),
+    "a_held_at_start": (
+        logging.WARNING,
+        "PICO right A button was held at startup: release A, face forward, and press A to calibrate heading.",
+    ),
+    "grips_held": (
+        logging.WARNING,
+        "PICO heading capture blocked: release controller grips before pressing %s.",
+    ),
+    "invalid_head": (
+        logging.WARNING,
+        "PICO heading capture rejected: headset orientation missing or pitched too steeply; look forward and retry.",
+    ),
+    "captured_release_button": (
+        logging.INFO,
+        "PICO heading captured: release %s (with grips neutral) to engage.",
+    ),
+    "ready": (
+        logging.INFO,
+        "PICO heading calibration ready (press right B anytime to recalibrate).",
+    ),
+    "recalibrating": (
+        logging.INFO,
+        "PICO heading cleared: face forward and press right B to recalibrate.",
+    ),
+}
+
+_SDK_LOCK = threading.Lock()
+_SHARED_SDK: Any | None = None
+_SHARED_SDK_REFCOUNT: int = 0
+
+
+def _acquire_shared_sdk() -> Any:
+    global _SHARED_SDK, _SHARED_SDK_REFCOUNT
+    with _SDK_LOCK:
+        if _SHARED_SDK_REFCOUNT == 0:
+            try:
+                import xrobotoolkit_sdk as sdk_module
+            except ImportError as exc:
+                raise RuntimeError(
+                    "xrobotoolkit_sdk is required for Pico adapters when no sdk is "
+                    "injected. Install with: uv sync --extra pico"
+                ) from exc
+            sdk_module.init()
+            _SHARED_SDK = sdk_module
+        _SHARED_SDK_REFCOUNT += 1
+        return _SHARED_SDK
+
+
+def _release_shared_sdk() -> None:
+    global _SHARED_SDK, _SHARED_SDK_REFCOUNT
+    with _SDK_LOCK:
+        if _SHARED_SDK_REFCOUNT <= 0:
+            return
+        _SHARED_SDK_REFCOUNT -= 1
+        if _SHARED_SDK_REFCOUNT == 0 and _SHARED_SDK is not None:
+            sdk = _SHARED_SDK
+            _SHARED_SDK = None
+            sdk.close()
 
 
 class PicoArmInput:
@@ -21,6 +110,7 @@ class PicoArmInput:
         low: float = 0.35,
         high: float = 0.65,
         stale_timeout_s: float = 0.2,
+        calibrate_heading: bool = False,
     ) -> None:
         if not operator_frame:
             raise ValueError("operator_frame must be non-empty")
@@ -36,6 +126,7 @@ class PicoArmInput:
             if side not in validated_sides:
                 validated_sides.append(side)
 
+        self._injected_sdk: Any | None = sdk
         self._sdk: Any | None = sdk
         self._sides: tuple[ArmSide, ...] = tuple(validated_sides)
         self._operator_frame = operator_frame
@@ -48,6 +139,11 @@ class PicoArmInput:
             )
             for side in self._sides
         }
+        self._heading: PicoHeadingCalibrator | None = (
+            PicoHeadingCalibrator(grip_neutral_threshold=low)
+            if calibrate_heading
+            else None
+        )
         self._started = False
         self._last_stamp_ns: int = 0
         self._last_fresh_s: float | None = None
@@ -56,28 +152,78 @@ class PicoArmInput:
     def name(self) -> str:
         return "pico"
 
-    def start(self) -> None:
-        if self._sdk is None:
-            try:
-                import xrobotoolkit_sdk as sdk_module
-            except ImportError as exc:
-                raise RuntimeError(
-                    "xrobotoolkit_sdk is required for PicoArmInput when no sdk is "
-                    "injected. Install the Pico XRoboToolkit Python SDK on the "
-                    "operator host."
-                ) from exc
-            self._sdk = sdk_module
+    @property
+    def heading_ready(self) -> bool:
+        return True if self._heading is None else self._heading.ready
 
-        self._sdk.init()
-        self._started = True
+    def start(self) -> None:
+        if not self._started:
+            if self._injected_sdk is None:
+                self._sdk = _acquire_shared_sdk()
+            else:
+                self._sdk = self._injected_sdk
+                self._sdk.init()
+            self._started = True
+
         self._last_stamp_ns = 0
         self._last_fresh_s = None
         for hyst in self._hysteresis.values():
             hyst.reset()
+        if self._heading is not None:
+            self._heading.reset()
+            logger.info(
+                "PICO heading calibration enabled: face forward with grips released and press right A."
+            )
 
     def _mark_all_stale(self) -> None:
         for hyst in self._hysteresis.values():
             hyst.mark_stale()
+
+    def _reset_all_hysteresis(self) -> None:
+        for hyst in self._hysteresis.values():
+            hyst.reset()
+
+    def _read_raw_grip(self, side: ArmSide) -> float | None:
+        raw_grip_obj = (
+            self._sdk.get_left_grip() if side == "left" else self._sdk.get_right_grip()
+        )
+        return None if raw_grip_obj is None else float(raw_grip_obj)
+
+    def _log_heading_event(
+        self, event: HeadingCalibrationEvent, active_key: str
+    ) -> None:
+        level, msg = _HEADING_EVENT_MESSAGES[event]
+        if "%s" in msg:
+            logger.log(level, msg, active_key)
+        else:
+            logger.log(level, msg)
+
+    def _update_heading(self, raw_grips: Mapping[ArmSide, float | None]) -> bool:
+        assert self._heading is not None
+        assert self._sdk is not None
+        a_down = bool(self._sdk.get_A_button())
+        b_down = bool(self._sdk.get_B_button())
+        grip_values = tuple(
+            float("nan") if raw_grips[side] is None else raw_grips[side]
+            for side in self._sides
+        )
+
+        head_quat: tuple[float, float, float, float] | None = None
+        raw_head = self._sdk.get_headset_pose()
+        if raw_head is not None:
+            try:
+                head_pose = openxr_to_torso_pose(
+                    raw_head, frame_id=self._operator_frame
+                )
+            except (TypeError, ValueError):
+                head_quat = None
+            else:
+                head_quat = (head_pose.qx, head_pose.qy, head_pose.qz, head_pose.qw)
+
+        event = self._heading.observe(a_down, b_down, grip_values, head_quat)
+        if event is not None:
+            self._log_heading_event(event, self._heading.active_key)
+        return self._heading.ready
 
     def poll(self, now_s: float) -> dict[ArmSide, ArmInputSample]:
         if self._sdk is None:
@@ -100,17 +246,17 @@ class PicoArmInput:
         self._last_stamp_ns = stamp_ns
         self._last_fresh_s = now_f
 
+        raw_grips = {side: self._read_raw_grip(side) for side in self._sides}
+        if self._heading is not None and not self._update_heading(raw_grips):
+            self._reset_all_hysteresis()
+            return {}
+
         samples: dict[ArmSide, ArmInputSample] = {}
         for side in self._sides:
             raw_pose = (
                 self._sdk.get_left_controller_pose()
                 if side == "left"
                 else self._sdk.get_right_controller_pose()
-            )
-            raw_grip_obj = (
-                self._sdk.get_left_grip()
-                if side == "left"
-                else self._sdk.get_right_grip()
             )
             if raw_pose is None:
                 self._hysteresis[side].mark_stale()
@@ -121,11 +267,13 @@ class PicoArmInput:
                 self._hysteresis[side].mark_stale()
                 continue
 
-            if raw_grip_obj is None:
-                raw_grip: float | None = None
+            if self._heading is not None:
+                pose = self._heading.transform_pose(pose)
+
+            raw_grip = raw_grips[side]
+            if raw_grip is None:
                 gripped = self._hysteresis[side].update(float("nan"), now_f)
             else:
-                raw_grip = float(raw_grip_obj)
                 gripped = self._hysteresis[side].update(raw_grip, now_f)
 
             samples[side] = ArmInputSample(
@@ -138,10 +286,97 @@ class PicoArmInput:
         return samples
 
     def close(self) -> None:
-        if self._sdk is not None and self._started:
-            self._sdk.close()
+        if self._started:
+            if self._injected_sdk is None:
+                self._sdk = None
+                _release_shared_sdk()
+            elif self._sdk is not None:
+                self._sdk.close()
         self._started = False
         self._last_stamp_ns = 0
         self._last_fresh_s = None
-        for hyst in self._hysteresis.values():
-            hyst.reset()
+        self._reset_all_hysteresis()
+        if self._heading is not None:
+            self._heading.reset()
+
+
+class PicoTriggerSource:
+    """Read-only non-blocking trigger source reading PICO VR controller buttons."""
+
+    def __init__(
+        self,
+        sdk: Any | None = None,
+        button_map: Mapping[str, TriggerKind] | None = None,
+    ) -> None:
+        raw_map = DEFAULT_PICO_BUTTON_MAP if button_map is None else button_map
+        normalized: dict[str, TriggerKind] = {}
+        for btn, kind in raw_map.items():
+            key = str(btn).strip().upper()
+            if key not in _PICO_BUTTON_GETTERS:
+                supported = ", ".join(sorted(_PICO_BUTTON_GETTERS))
+                raise ValueError(f"Unknown PICO button {btn!r}; supported: {supported}")
+            normalized[key] = kind
+
+        self._injected_sdk: Any | None = sdk
+        self._sdk: Any | None = sdk
+        self._button_map: dict[str, TriggerKind] = normalized
+        self._started = False
+        self._last_stamp_ns: int = 0
+        self._prev_pressed: dict[str, bool] = {btn: True for btn in self._button_map}
+
+    @property
+    def name(self) -> str:
+        return "pico"
+
+    def start(self) -> None:
+        if not self._started:
+            if self._injected_sdk is None:
+                self._sdk = _acquire_shared_sdk()
+            else:
+                self._sdk = self._injected_sdk
+                self._sdk.init()
+            self._started = True
+
+        self._last_stamp_ns = 0
+        self._prev_pressed = {btn: True for btn in self._button_map}
+
+    def poll(self, now_s: float) -> list[TriggerEvent]:
+        if not self._started or self._sdk is None or not math.isfinite(now_s):
+            return []
+
+        stamp_ns = int(self._sdk.get_time_stamp_ns())
+        if stamp_ns <= 0 or stamp_ns <= self._last_stamp_ns:
+            return []
+        self._last_stamp_ns = stamp_ns
+
+        now_f = float(now_s)
+        events: list[TriggerEvent] = []
+        for btn, kind in self._button_map.items():
+            getter = getattr(self._sdk, _PICO_BUTTON_GETTERS[btn], None)
+            if not callable(getter):
+                continue
+            pressed = bool(getter())
+            was_pressed = self._prev_pressed.get(btn, True)
+            self._prev_pressed[btn] = pressed
+            if pressed and not was_pressed:
+                events.append(
+                    TriggerEvent(
+                        kind=kind,
+                        stamp_s=now_f,
+                        side=None,
+                        source=self.name,
+                        payload={"button": btn},
+                    )
+                )
+        return events
+
+    def close(self) -> None:
+        if self._started:
+            if self._injected_sdk is None:
+                self._sdk = None
+                _release_shared_sdk()
+            elif self._sdk is not None:
+                self._sdk.close()
+        self._started = False
+        self._last_stamp_ns = 0
+        self._prev_pressed = {btn: True for btn in self._button_map}

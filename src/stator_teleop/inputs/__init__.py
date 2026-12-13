@@ -23,7 +23,7 @@ from .litchi_glove import (
     normalize_glove_skeleton,
 )
 from .manus import ManusHandInput, manus_frame_to_human_hand
-from .pico import PicoArmInput
+from .pico import DEFAULT_PICO_BUTTON_MAP, PicoArmInput, PicoTriggerSource
 from .registry import (
     create_arm_input,
     create_hand_input,
@@ -58,6 +58,7 @@ __all__ = [
     "COLLEAGUE_PEDAL_KEYCODE_MAP",
     "DEFAULT_KEYBOARD_KEY_MAP",
     "DEFAULT_PEDAL_KEYCODE_MAP",
+    "DEFAULT_PICO_BUTTON_MAP",
     "DynamixelBus",
     "DynamixelSdkBus",
     "GelloArmConfig",
@@ -69,6 +70,7 @@ __all__ = [
     "MEDIAPIPE_21_KEYPOINT_NAMES",
     "ManusHandInput",
     "PicoArmInput",
+    "PicoTriggerSource",
     "ScriptedTriggerSource",
     "SyntheticArmInput",
     "SyntheticHandInput",
