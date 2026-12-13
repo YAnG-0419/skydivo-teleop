@@ -12,9 +12,9 @@ dependencies = [
     "numpy>=1.26,<3",
     "pyyaml>=6.0,<7",
     "rich>=13.7,<15",
-    "stator-api==0.7.2",
-    "stator-client==0.7.2",
-    "stator-core==0.7.2",
+    "stator-api==0.8.0",
+    "stator-client==0.8.0",
+    "stator-core==0.8.0",
 ]
 
 [project.optional-dependencies]
@@ -41,6 +41,7 @@ dev = [
     "plumb-arch==0.2.0",
     "pytest>=8.3,<9",
     "ruff>=0.8,<1",
+    "stator-server==0.8.0",
 ]
 
 [tool.hatch.build.targets.wheel]
@@ -61,4 +62,5 @@ litchi-hardware-manus = { index = "litchi" }
 stator-api = { index = "litchi" }
 stator-client = { index = "litchi" }
 stator-core = { index = "litchi" }
+stator-server = { index = "litchi" }
 plumb-arch = { url = "https://github.com/boilcy/plumb/releases/download/v0.2.0/plumb_arch-0.2.0-py3-none-any.whl" }
