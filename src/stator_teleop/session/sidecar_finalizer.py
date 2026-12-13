@@ -182,13 +182,17 @@ def finalize_sidecar(
     manifest_path: str | None = None
     eff_origin = sidecar_origin
     final_error: Exception | None = None
+    local_close_error: Exception | None = None
 
     try:
         if sidecar is not None:
             try:
                 sidecar.close()
-            except Exception:
-                pass
+            except Exception as exc:
+                local_close_error = exc
+                logger.warning(
+                    "Local sidecar close failed for %s: %s", run_id, local_close_error
+                )
 
         if abort:
             if live_stream is not None:
@@ -200,9 +204,11 @@ def finalize_sidecar(
                 )
             return SidecarFinalizeResult(sidecar_origin=eff_origin)
 
+        has_local_path = sidecar is not None and sidecar.path is not None
         local_fallback = (
             sidecar.path
-            if sidecar is not None
+            if local_close_error is None
+            and sidecar is not None
             and sidecar.path is not None
             and sidecar.path.is_file()
             else None
@@ -216,33 +222,63 @@ def finalize_sidecar(
         if live_matches and live_stream is not None:
             sidecar_stats = live_stream.stats()
             dropped = int(sidecar_stats.get("dropped_chunks", 0))
-            if dropped > 0 and local_fallback is not None:
+            if (
+                dropped > 0
+                and has_local_path
+                and (local_fallback is not None or local_close_error is not None)
+            ):
                 live_stream.abort(join_timeout_s=1.0)
-                try:
-                    upload_res = upload_sidecar_fn(
-                        run_id=run_id,
-                        payload=local_fallback.read_bytes(),
-                        stream_name=stream_name,
-                        traceparent=traceparent,
+                if local_close_error is not None or local_fallback is None:
+                    err = local_close_error or RuntimeError(
+                        f"Local sidecar fallback unavailable for {run_id}"
                     )
-                    sidecar_stats["fallback_uploaded"] = True
-                    sidecar_stats["complete"] = True
+                    sidecar_stats["fallback_uploaded"] = False
+                    sidecar_stats["complete"] = False
+                    sidecar_stats["fallback_error"] = str(err)
+                    sidecar_stats["local_close_error"] = str(err)
+                    final_error = err
+                    if staging_dir is None:
+                        eff_origin = "remote_host"
                     record_event(
                         "WARN",
                         event_source,
-                        f"Live sidecar dropped {dropped} lines for {run_id}; "
-                        "uploaded complete local fallback file",
+                        f"Live sidecar dropped {dropped} lines for {run_id} and local "
+                        f"fallback close failed ({err}); marking sidecar incomplete",
                     )
-                except Exception as exc:
-                    sidecar_stats["fallback_uploaded"] = False
-                    sidecar_stats["complete"] = False
-                    final_error = exc
-                    if staging_dir is None:
-                        eff_origin = "remote_host"
+                else:
+                    try:
+                        upload_res = upload_sidecar_fn(
+                            run_id=run_id,
+                            payload=local_fallback.read_bytes(),
+                            stream_name=stream_name,
+                            traceparent=traceparent,
+                        )
+                        sidecar_stats["fallback_uploaded"] = True
+                        sidecar_stats["complete"] = True
+                        record_event(
+                            "WARN",
+                            event_source,
+                            f"Live sidecar dropped {dropped} lines for {run_id}; "
+                            "uploaded complete local fallback file",
+                        )
+                    except Exception as exc:
+                        sidecar_stats["fallback_uploaded"] = False
+                        sidecar_stats["complete"] = False
+                        sidecar_stats["fallback_error"] = str(exc)
+                        final_error = exc
+                        if staging_dir is None:
+                            eff_origin = "remote_host"
             else:
                 try:
                     upload_res = live_stream.finish(timeout_s=timeout_s)
                     sidecar_stats = live_stream.stats()
+                    if local_close_error is not None:
+                        sidecar_stats["local_close_error"] = str(local_close_error)
+                        record_event(
+                            "WARN",
+                            event_source,
+                            f"Local sidecar close failed for {run_id}: {local_close_error}",
+                        )
                     if int(sidecar_stats.get("dropped_chunks", 0)) > 0:
                         record_event(
                             "WARN",
@@ -254,6 +290,8 @@ def finalize_sidecar(
                 except Exception as finish_exc:
                     sidecar_stats = live_stream.stats()
                     sidecar_stats["live_finish_error"] = str(finish_exc)
+                    if local_close_error is not None:
+                        sidecar_stats["local_close_error"] = str(local_close_error)
                     # R14: Even with zero counted drops, retry complete local copy while open.
                     if local_fallback is not None and supports_upload:
                         live_stream.abort(join_timeout_s=0.5)
@@ -281,13 +319,37 @@ def finalize_sidecar(
                                 eff_origin = "remote_host"
                     else:
                         sidecar_stats["complete"] = False
-                        final_error = finish_exc
+                        if (
+                            local_close_error is not None
+                            and has_local_path
+                            and supports_upload
+                        ):
+                            live_stream.abort(join_timeout_s=0.5)
+                            sidecar_stats["fallback_uploaded"] = False
+                            sidecar_stats["fallback_error"] = str(local_close_error)
+                            final_error = local_close_error
+                            record_event(
+                                "WARN",
+                                event_source,
+                                f"Live sidecar finish failed for {run_id} ({finish_exc}) "
+                                f"and local fallback close failed ({local_close_error}); "
+                                "marking sidecar incomplete",
+                            )
+                        else:
+                            final_error = finish_exc
                         if staging_dir is None:
                             eff_origin = "remote_host"
         elif live_stream is not None and require_upload_on_mismatch:
             sidecar_stats = live_stream.stats()
             live_stream.abort(join_timeout_s=0.5)
-            if local_fallback is None:
+            if local_close_error is not None:
+                sidecar_stats["fallback_uploaded"] = False
+                sidecar_stats["complete"] = False
+                sidecar_stats["fallback_error"] = str(local_close_error)
+                sidecar_stats["local_close_error"] = str(local_close_error)
+                final_error = local_close_error
+            elif local_fallback is None:
+                sidecar_stats["complete"] = False
                 final_error = RuntimeError(
                     "Cannot re-upload live-only sidecar to a different run_id or stream_name"
                 )
@@ -304,19 +366,37 @@ def finalize_sidecar(
                 except Exception as exc:
                     sidecar_stats["fallback_uploaded"] = False
                     sidecar_stats["complete"] = False
+                    sidecar_stats["fallback_error"] = str(exc)
                     final_error = exc
-        elif use_stream_sidecar and local_fallback is not None:
-            try:
-                upload_res = upload_sidecar_fn(
-                    run_id=run_id,
-                    payload=local_fallback.read_bytes(),
-                    stream_name=stream_name,
-                    traceparent=traceparent,
-                )
-            except Exception as exc:
-                final_error = exc
+        elif use_stream_sidecar and has_local_path:
+            if local_close_error is not None:
+                sidecar_stats = {
+                    "complete": False,
+                    "fallback_uploaded": False,
+                    "fallback_error": str(local_close_error),
+                    "local_close_error": str(local_close_error),
+                }
+                final_error = local_close_error
                 if staging_dir is None:
                     eff_origin = "remote_host"
+            elif local_fallback is not None:
+                try:
+                    upload_res = upload_sidecar_fn(
+                        run_id=run_id,
+                        payload=local_fallback.read_bytes(),
+                        stream_name=stream_name,
+                        traceparent=traceparent,
+                    )
+                except Exception as exc:
+                    final_error = exc
+                    if staging_dir is None:
+                        eff_origin = "remote_host"
+        elif local_close_error is not None:
+            sidecar_stats = {
+                "complete": False,
+                "local_close_error": str(local_close_error),
+            }
+            final_error = local_close_error
     finally:
         cleanup_staging_dir(staging_dir)
 

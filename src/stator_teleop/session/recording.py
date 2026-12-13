@@ -75,6 +75,13 @@ class _RecordingOp:
     episode_token: int | None = None
 
 
+@dataclass(slots=True)
+class _WorkerQueue:
+    queue: deque[_RecordingOp | None]
+    in_flight: int = 0
+    thread: threading.Thread | None = None
+
+
 class RecordingCoordinator:
     """Owns episode recording, sidecar I/O, marker worker, and acquisition watcher state.
 
@@ -129,7 +136,7 @@ class RecordingCoordinator:
         self._attached_episode_uuid: str | None = None
         self._attached_traceparent: str | None = None
         self._attached_seen_active: bool = False
-        self._teleop_starting_recording: bool = False
+        self._teleop_starting_count: int = 0
         self._completed_sidecar_runs: deque[str] = deque(maxlen=128)
         self._sidecar_uploads: list[dict[str, Any]] = []
         self._interrupted_run_ids: deque[str] = deque(maxlen=32)
@@ -159,18 +166,21 @@ class RecordingCoordinator:
         )
         self._cleanup_worker = DetachedCleanupWorker()
 
-        # F5 / R08 / R09: Single serialized recording worker with intended state & episode tokens.
+        # F5 / R08 / R09 / D01: Single serialized recording worker with per-worker queue,
+        # intended state, and episode tokens.
         self._op_exec_lock = threading.RLock()
         self._op_cond = threading.Condition()
-        self._op_queue: deque[_RecordingOp | None] = deque()
-        self._op_in_flight: int = 0
-        self._op_thread: threading.Thread | None = None
+        self._worker: _WorkerQueue | None = None
         self._op_stopped: bool = False
         self._next_episode_token: int = 0
         self._active_episode_token: int | None = None
         self._intended_active: bool = False
         self._intended_episode_token: int | None = None
         self._pending_errors: deque[RecordingErrorEvent] = deque(maxlen=32)
+
+    @property
+    def _teleop_starting_recording(self) -> bool:
+        return self._teleop_starting_count > 0
 
     @property
     def acq_watch_thread(self) -> threading.Thread | None:
@@ -236,10 +246,18 @@ class RecordingCoordinator:
     def reset_for_start(self) -> None:
         self._marker_worker.reset()
         self._cleanup_worker.reset()
+        self._discard_queued_ops(reason="session restarted")
         with self._op_cond:
+            if self._worker is not None:
+                self._worker.queue.append(None)
+                self._worker = None
+                self._op_cond.notify_all()
+            self._op_exec_lock = threading.RLock()
             self._session_generation += 1
             self._session_closed = False
             self._op_stopped = False
+            self._intended_active = False
+            self._intended_episode_token = None
             self._pending_errors.clear()
 
     def _is_generation_stale(self, expected_generation: int | None) -> bool:
@@ -307,12 +325,12 @@ class RecordingCoordinator:
     # F5 / R08 / R09: Serialized generation-fenced recording worker
     # ------------------------------------------------------------------
 
-    def _op_worker_loop(self) -> None:
+    def _op_worker_loop(self, worker_state: _WorkerQueue) -> None:
         while True:
             with self._op_cond:
-                while not self._op_queue:
+                while not worker_state.queue:
                     self._op_cond.wait()
-                op = self._op_queue.popleft()
+                op = worker_state.queue.popleft()
             if op is None:
                 return
             try:
@@ -348,26 +366,48 @@ class RecordingCoordinator:
                 if op.done is not None:
                     op.done.set()
                 with self._op_cond:
-                    self._op_in_flight = max(0, self._op_in_flight - 1)
-                    if self._op_in_flight == 0:
+                    worker_state.in_flight = max(0, worker_state.in_flight - 1)
+                    if worker_state.in_flight == 0:
                         self._op_cond.notify_all()
 
-    def _reconcile_failed_start_intent(self, episode_token: int) -> None:
-        with self._op_cond:
-            if self._intended_episode_token == episode_token:
-                self._intended_active = False
-                self._intended_episode_token = None
+    def _reconcile_failed_start_intent(
+        self, episode_token: int, expected_generation: int | None = None
+    ) -> None:
+        with self.sidecar_lock:
+            with self._op_cond:
+                stale = (
+                    self._session_closed
+                    or self._is_closed()
+                    or (
+                        expected_generation is not None
+                        and expected_generation != self._session_generation
+                    )
+                )
+                if stale:
+                    return
+                if self._intended_episode_token == episode_token:
+                    if self.recording_active and self._active_episode_token is not None:
+                        self._intended_active = True
+                        self._intended_episode_token = self._active_episode_token
+                    else:
+                        self._intended_active = False
+                        self._intended_episode_token = None
 
     def _enqueue_op_locked(self, op: _RecordingOp) -> None:
-        if self._op_thread is None or not self._op_thread.is_alive():
-            self._op_thread = threading.Thread(
+        worker = self._worker
+        if worker is None or worker.thread is None or not worker.thread.is_alive():
+            worker = _WorkerQueue(queue=deque())
+            thread = threading.Thread(
                 target=self._op_worker_loop,
+                args=(worker,),
                 name="teleop-recording-worker",
                 daemon=True,
             )
-            self._op_thread.start()
-        self._op_queue.append(op)
-        self._op_in_flight += 1
+            worker.thread = thread
+            self._worker = worker
+            thread.start()
+        worker.queue.append(op)
+        worker.in_flight += 1
         self._op_cond.notify_all()
 
     def _enqueue_start_locked(
@@ -457,9 +497,10 @@ class RecordingCoordinator:
         consume_stop_token: bool = False,
     ) -> Any:
         """Execute a synchronous lifecycle call through the single serialized queue."""
-        on_worker = threading.current_thread() is self._op_thread
-        done = None if on_worker else threading.Event()
+        current = threading.current_thread()
         with self._op_cond:
+            on_worker = self._worker is not None and current is self._worker.thread
+            done = None if on_worker else threading.Event()
             if not on_worker and (self._op_stopped or self._session_closed):
                 if consume_stop_token:
                     return None
@@ -607,29 +648,33 @@ class RecordingCoordinator:
     def flush_ops(self, timeout_s: float = 5.0) -> bool:
         deadline = time.monotonic() + max(0.0, float(timeout_s))
         with self._op_cond:
-            while self._op_in_flight > 0:
+            while True:
+                worker = self._worker
+                if worker is None or worker.in_flight <= 0:
+                    return True
                 remaining = deadline - time.monotonic()
                 if remaining <= 0.0:
                     return False
                 self._op_cond.wait(timeout=remaining)
-            return True
 
     def _discard_queued_ops(self, *, reason: str = "transport disconnected") -> None:
         discarded_sync: list[_RecordingOp] = []
         with self._op_cond:
-            dropped = 0
-            kept: deque[_RecordingOp | None] = deque()
-            for item in self._op_queue:
-                if item is None:
-                    kept.append(None)
-                else:
-                    dropped += 1
-                    if item.done is not None:
-                        discarded_sync.append(item)
-            self._op_queue = kept
-            if dropped:
-                self._op_in_flight = max(0, self._op_in_flight - dropped)
-                self._op_cond.notify_all()
+            worker = self._worker
+            if worker is not None:
+                dropped = 0
+                kept: deque[_RecordingOp | None] = deque()
+                for item in worker.queue:
+                    if item is None:
+                        kept.append(None)
+                    else:
+                        dropped += 1
+                        if item.done is not None:
+                            discarded_sync.append(item)
+                worker.queue = kept
+                if dropped:
+                    worker.in_flight = max(0, worker.in_flight - dropped)
+                    self._op_cond.notify_all()
         for op in discarded_sync:
             op.error = RuntimeError(f"Recording operation canceled: {reason}")
             if op.done is not None:
@@ -638,18 +683,16 @@ class RecordingCoordinator:
     def stop_worker(self, timeout_s: float = 2.0) -> bool:
         with self._op_cond:
             self._op_stopped = True
-            worker = self._op_thread
-            if worker is None:
+            worker = self._worker
+            self._worker = None
+            if worker is None or worker.thread is None:
                 return True
-            self._op_queue.append(None)
+            worker.queue.append(None)
             self._op_cond.notify_all()
-        if worker.is_alive() and worker is not threading.current_thread():
-            worker.join(timeout=float(timeout_s))
-        alive = worker.is_alive()
-        with self._op_cond:
-            if self._op_thread is worker and not alive:
-                self._op_thread = None
-        return not alive
+            thread = worker.thread
+        if thread.is_alive() and thread is not threading.current_thread():
+            thread.join(timeout=float(timeout_s))
+        return not thread.is_alive()
 
     # ------------------------------------------------------------------
     # Sink recording & sidecar helpers
@@ -1217,21 +1260,27 @@ class RecordingCoordinator:
                 require_connected and not self._is_connected()
             ):
                 if episode_token is not None:
-                    self._reconcile_failed_start_intent(episode_token)
+                    self._reconcile_failed_start_intent(
+                        episode_token, expected_generation
+                    )
                 return None
 
             with self.sidecar_lock:
                 if self.recording_active:
                     if episode_token is not None:
-                        self._reconcile_failed_start_intent(episode_token)
+                        self._reconcile_failed_start_intent(
+                            episode_token, expected_generation
+                        )
                     raise RuntimeError("Recording episode is already active")
                 if self._attached_run_id is not None:
                     if episode_token is not None:
-                        self._reconcile_failed_start_intent(episode_token)
+                        self._reconcile_failed_start_intent(
+                            episode_token, expected_generation
+                        )
                     raise RuntimeError(
                         "External sidecar is attached; call push_sidecar() before starting a teleop-owned episode"
                     )
-                self._teleop_starting_recording = True
+                self._teleop_starting_count += 1
 
             rec = self._get_config().recording
             published = False
@@ -1447,9 +1496,13 @@ class RecordingCoordinator:
                 )
             finally:
                 with self.sidecar_lock:
-                    self._teleop_starting_recording = False
+                    self._teleop_starting_count = max(
+                        0, self._teleop_starting_count - 1
+                    )
                 if not published and episode_token is not None:
-                    self._reconcile_failed_start_intent(episode_token)
+                    self._reconcile_failed_start_intent(
+                        episode_token, expected_generation
+                    )
 
             self._set_recording_started(time.monotonic())
             self._stats.episodes_started += 1
@@ -1521,6 +1574,7 @@ class RecordingCoordinator:
                 ):
                     return None
                 run_id = self.active_run_id
+                active_token = self._active_episode_token
                 active_traceparent = self.active_traceparent
                 sidecar = self.sidecar
                 live_stream = self.live_sidecar
@@ -1640,10 +1694,22 @@ class RecordingCoordinator:
                     assignment_id=assignment_id,
                 )
             finally:
+                cleared = False
                 with self.sidecar_lock:
-                    self._clear_active_recording_state_locked()
-                self._cleanup_sidecar_staging_dir(staging_dir)
-                self._set_recording_started(None)
+                    stale = expected_generation is not None and (
+                        self._is_generation_stale(expected_generation)
+                    )
+                    if (
+                        not stale
+                        and self.recording_active
+                        and self._active_episode_token == active_token
+                    ):
+                        self._clear_active_recording_state_locked()
+                        cleared = True
+                if staging_dir is not None:
+                    self._cleanup_sidecar_staging_dir(staging_dir)
+                if cleared:
+                    self._set_recording_started(None)
 
             summary: dict[str, Any] = dict(res)
             if run_id is not None:
@@ -1761,37 +1827,123 @@ class RecordingCoordinator:
             except Exception as cancel_exc:
                 # R07: Reconcile backend state before forgetting the run.
                 if self._is_backend_run_confirmed_terminal(run_id):
+                    cleared = False
                     with self.sidecar_lock:
-                        self._clear_active_recording_state_locked()
-                    self._set_recording_started(None)
-                    self._release_recording_lease_best_effort()
-                    self._record_event(
-                        "WARN",
-                        "recorder",
-                        f"Cancel failed for {run_id or 'unknown'} ({cancel_exc}); "
-                        "backend confirmed terminal state",
-                    )
+                        stale = expected_generation is not None and (
+                            self._is_generation_stale(expected_generation)
+                        )
+                        if (
+                            not stale
+                            and self.recording_active
+                            and self._active_episode_token == active_token
+                        ):
+                            self._clear_active_recording_state_locked()
+                            cleared = True
+                    if cleared:
+                        self._set_recording_started(None)
+                        self._release_recording_lease_best_effort()
+                        self._record_event(
+                            "WARN",
+                            "recorder",
+                            f"Cancel failed for {run_id or 'unknown'} ({cancel_exc}); "
+                            "backend confirmed terminal state",
+                        )
                 else:
-                    with self._op_cond:
-                        if self._intended_episode_token is None:
-                            self._intended_active = True
-                            self._intended_episode_token = active_token
-                    self._record_event(
-                        "WARN",
-                        "recorder",
-                        f"Cancel failed for {run_id or 'unknown'} ({cancel_exc}); "
-                        "retaining active run tracking for retry",
-                    )
+                    # R08 + R09: Only restore active intent if this generation and active
+                    # run are still live (never into cleared post-drop/closed state), and
+                    # reject any queued episode ops predicated on this cancel succeeding.
+                    rejected_sync: list[tuple[_RecordingOp, BaseException | None]] = []
+                    restored = False
+                    with self.sidecar_lock:
+                        with self._op_cond:
+                            stale = (
+                                self._session_closed
+                                or self._is_closed()
+                                or (
+                                    expected_generation is not None
+                                    and expected_generation != self._session_generation
+                                )
+                            )
+                            if (
+                                not stale
+                                and self.recording_active
+                                and self._active_episode_token == active_token
+                            ):
+                                restored = True
+                                worker = self._worker
+                                if worker is not None:
+                                    dropped = 0
+                                    kept: deque[_RecordingOp | None] = deque()
+                                    for item in worker.queue:
+                                        if (
+                                            item is not None
+                                            and item.generation
+                                            == self._session_generation
+                                            and item.episode_token is not None
+                                            and item.episode_token != active_token
+                                        ):
+                                            dropped += 1
+                                            if item.context == "start_episode":
+                                                err = RuntimeError(
+                                                    "Recording episode is already active"
+                                                )
+                                                if item.done is not None:
+                                                    rejected_sync.append((item, err))
+                                                else:
+                                                    self._pending_errors.append(
+                                                        RecordingErrorEvent(
+                                                            exc=err,
+                                                            context=item.context,
+                                                            generation=item.generation,
+                                                        )
+                                                    )
+                                            elif item.done is not None:
+                                                rejected_sync.append((item, None))
+                                        else:
+                                            kept.append(item)
+                                    worker.queue = kept
+                                    if dropped:
+                                        worker.in_flight = max(
+                                            0, worker.in_flight - dropped
+                                        )
+                                        self._op_cond.notify_all()
+                                self._intended_active = True
+                                self._intended_episode_token = active_token
+                    for item, err in rejected_sync:
+                        if err is not None:
+                            item.error = err
+                        else:
+                            item.result = None
+                        if item.done is not None:
+                            item.done.set()
+                    if restored:
+                        self._record_event(
+                            "WARN",
+                            "recorder",
+                            f"Cancel failed for {run_id or 'unknown'} ({cancel_exc}); "
+                            "retaining active run tracking for retry",
+                        )
                 raise
 
+            cleared = False
             with self.sidecar_lock:
-                self._clear_active_recording_state_locked()
-            self._set_recording_started(None)
-            self._record_event(
-                "WARN",
-                "recorder",
-                f"Episode canceled: {run_id or 'unknown'} ({reason or 'canceled'})",
-            )
+                stale = expected_generation is not None and self._is_generation_stale(
+                    expected_generation
+                )
+                if (
+                    not stale
+                    and self.recording_active
+                    and self._active_episode_token == active_token
+                ):
+                    self._clear_active_recording_state_locked()
+                    cleared = True
+            if cleared:
+                self._set_recording_started(None)
+                self._record_event(
+                    "WARN",
+                    "recorder",
+                    f"Episode canceled: {run_id or 'unknown'} ({reason or 'canceled'})",
+                )
             return res
 
     def attach_sidecar(

@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 import importlib
 import json
 from pathlib import Path
@@ -2973,4 +2973,370 @@ def test_r09_emit_marker_never_emits_unscoped_expected_run_id_across_transitions
         assert all(isinstance(rid, str) and bool(rid) for rid in sink.seen_expected_ids)
     finally:
         stop_flag.set()
+        session.close()
+
+
+def test_d01_restart_after_timed_out_close_join_uses_fresh_worker_queue(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """D01: Restarting after a timed-out close() join spawns a fresh worker/queue and never hangs."""
+    import threading
+
+    class _HungFirstStartSink(FakeControlSink):
+        def __init__(self) -> None:
+            super().__init__()
+            self.old_start_entered = threading.Event()
+            self.old_start_gate = threading.Event()
+            self.started_ids: list[str] = []
+
+        def start_recording(self, **kwargs: Any) -> dict[str, Any]:
+            rid = str(kwargs.get("run_id") or "")
+            if rid == "ep_d01_old":
+                self.old_start_entered.set()
+                self.old_start_gate.wait(timeout=5.0)
+            self.started_ids.append(rid)
+            return super().start_recording(**kwargs)
+
+    sink = _HungFirstStartSink()
+    trig = FakeTriggerSource()
+    session = TeleopSession(
+        TIANJI_SHARPA_PROFILE,
+        SessionConfig(),
+        sink,
+        triggers=(trig,),
+    )
+    orig_stop_worker = session._recording.stop_worker
+    monkeypatch.setattr(
+        session._recording,
+        "stop_worker",
+        lambda timeout_s=2.0: orig_stop_worker(timeout_s=0.05),
+    )
+
+    session.start()
+    old_worker_thread: threading.Thread | None = None
+    try:
+        trig.emit(
+            TriggerEvent(
+                kind="episode_start",
+                stamp_s=1.0,
+                payload={"run_id": "ep_d01_old"},
+            )
+        )
+        session.step(1.0)
+        assert sink.old_start_entered.wait(timeout=2.0)
+        assert session._recording._worker is not None
+        old_worker_thread = session._recording._worker.thread
+        assert old_worker_thread is not None and old_worker_thread.is_alive()
+
+        # close() times out joining the old worker while its RPC is still blocked
+        session.close()
+        assert old_worker_thread.is_alive()
+
+        # Restart session and run a synchronous start_episode()
+        session.start()
+        restart_res: list[dict[str, Any]] = []
+        restart_err: list[BaseException] = []
+
+        def _sync_start() -> None:
+            try:
+                restart_res.append(session.start_episode(run_id="ep_d01_restarted"))
+            except BaseException as exc:
+                restart_err.append(exc)
+
+        starter = threading.Thread(target=_sync_start, daemon=True)
+        starter.start()
+        starter.join(timeout=2.0)
+
+        assert not starter.is_alive(), (
+            "Restarted start_episode() hung behind old sentinel"
+        )
+        assert restart_err == []
+        assert len(restart_res) == 1
+        assert session.recording_active is True
+        assert session.active_run_id == "ep_d01_restarted"
+        assert session._recording._worker is not None
+        assert session._recording._worker.thread is not old_worker_thread
+
+        # Unblock the old RPC so the retiring worker pops its own sentinel and exits
+        # without corrupting the active episode on the fresh worker.
+        sink.old_start_gate.set()
+        old_worker_thread.join(timeout=2.0)
+        assert not old_worker_thread.is_alive()
+        assert session.recording_active is True
+        assert session.active_run_id == "ep_d01_restarted"
+
+        stopped = session.stop_episode(outcome="success")
+        assert stopped is not None
+        assert session.recording_active is False
+    finally:
+        sink.old_start_gate.set()
+        session.close()
+
+
+def test_r09_failed_cancel_with_queued_start_retains_active_run_for_cleanup() -> None:
+    """R09: Queuing start(B) while cancel(A) fails never loses A's active tracking or retry RPC."""
+    import threading
+    import time
+
+    class _BlockedCancelSink(FakeControlSink):
+        def __init__(self) -> None:
+            super().__init__()
+            self.cancel_entered = threading.Event()
+            self.cancel_gate = threading.Event()
+            self.fail_cancel: bool = True
+            self.started_ids: list[str] = []
+            self.cancel_calls: list[str | None] = []
+            self.stop_calls: list[str | None] = []
+            self.remote_active: str | None = None
+
+        def start_recording(self, **kwargs: Any) -> dict[str, Any]:
+            res = super().start_recording(**kwargs)
+            rid = str(res["run_id"])
+            self.started_ids.append(rid)
+            self.remote_active = rid
+            return res
+
+        def cancel_recording(
+            self, *, expected_run_id: str | None = None, reason: str | None = None
+        ) -> dict[str, Any]:
+            del reason
+            self.cancel_calls.append(expected_run_id)
+            if self.fail_cancel:
+                self.cancel_entered.set()
+                self.cancel_gate.wait(timeout=3.0)
+                raise RuntimeError("backend rejected cancel")
+            if expected_run_id == self.remote_active:
+                self.remote_active = None
+            return {"ok": True, "state": "canceled", "run_id": expected_run_id}
+
+        def stop_recording(self, **kwargs: Any) -> dict[str, Any]:
+            exp = kwargs.get("expected_run_id")
+            self.stop_calls.append(exp)
+            if exp == self.remote_active:
+                self.remote_active = None
+            return super().stop_recording(**kwargs)
+
+        def status_recording(self, *, run_id: str = "") -> dict[str, Any]:
+            del run_id
+            return {
+                "recording": self.remote_active is not None,
+                "state": "recording" if self.remote_active else "idle",
+                "active_run_id": self.remote_active,
+            }
+
+    # Case 1: Async episode_start(B) queued while cancel(A) fails -> retry cancel(A) sends RPC
+    sink = _BlockedCancelSink()
+    trig = FakeTriggerSource()
+    session = TeleopSession(
+        TIANJI_SHARPA_PROFILE, SessionConfig(), sink, triggers=(trig,)
+    )
+    session.start()
+    try:
+        session.start_episode(run_id="ep_A")
+        cancel_errs: list[BaseException] = []
+
+        def _do_cancel() -> None:
+            try:
+                session.cancel_episode(reason="abort_A")
+            except BaseException as exc:
+                cancel_errs.append(exc)
+
+        t_cancel = threading.Thread(target=_do_cancel, daemon=True)
+        t_cancel.start()
+        assert sink.cancel_entered.wait(timeout=2.0)
+
+        # Queue B while cancel(A) is in flight
+        trig.emit(
+            TriggerEvent(kind="episode_start", stamp_s=1.0, payload={"run_id": "ep_B"})
+        )
+        session.step(1.0)
+        assert session._recording.intended_recording_active is True
+
+        # Fail cancel(A)
+        sink.cancel_gate.set()
+        t_cancel.join(timeout=2.0)
+        assert len(cancel_errs) == 1
+        assert session.flush_recording_ops(timeout_s=2.0)
+
+        # B must NOT have started, and A must remain tracked as active/intended
+        assert "ep_B" not in sink.started_ids
+        assert session.recording_active is True
+        assert session.active_run_id == "ep_A"
+        assert session._recording.intended_recording_active is True
+
+        # Subsequent cancel MUST send the RPC for ep_A (never silently return None)
+        sink.fail_cancel = False
+        retry_res = session.cancel_episode(reason="retry_abort_A")
+        assert retry_res is not None and retry_res["ok"] is True
+        assert sink.cancel_calls == ["ep_A", "ep_A"]
+        assert session.recording_active is False
+        assert session.active_run_id is None
+    finally:
+        sink.cancel_gate.set()
+        session.close()
+
+    # Case 2: Sync start_episode(B) queued while cancel(A) fails -> stop_episode(A) sends RPC
+    sink2 = _BlockedCancelSink()
+    session2 = TeleopSession(TIANJI_SHARPA_PROFILE, SessionConfig(), sink2)
+    session2.start()
+    try:
+        session2.start_episode(run_id="ep_A2")
+        cancel_errs2: list[BaseException] = []
+        start_b_errs: list[BaseException] = []
+
+        t_cancel2 = threading.Thread(
+            target=lambda: _capture_error(
+                lambda: session2.cancel_episode(reason="abort_A2"), cancel_errs2
+            ),
+            daemon=True,
+        )
+        t_cancel2.start()
+        assert sink2.cancel_entered.wait(timeout=2.0)
+
+        t_start_b = threading.Thread(
+            target=lambda: _capture_error(
+                lambda: session2.start_episode(run_id="ep_B2"), start_b_errs
+            ),
+            daemon=True,
+        )
+        t_start_b.start()
+        deadline = time.monotonic() + 2.0
+        while not session2._recording.intended_recording_active and (
+            time.monotonic() < deadline
+        ):
+            time.sleep(0.002)
+        assert session2._recording.intended_recording_active is True
+
+        sink2.cancel_gate.set()
+        t_cancel2.join(timeout=2.0)
+        t_start_b.join(timeout=2.0)
+        assert len(cancel_errs2) == 1
+        assert len(start_b_errs) == 1
+        assert "already active" in str(start_b_errs[0])
+        assert "ep_B2" not in sink2.started_ids
+        assert session2.recording_active is True
+        assert session2.active_run_id == "ep_A2"
+        assert session2._recording.intended_recording_active is True
+
+        # Subsequent stop_episode MUST send stop_recording RPC for ep_A2
+        stop_res = session2.stop_episode(outcome="aborted")
+        assert stop_res is not None
+        assert sink2.stop_calls == ["ep_A2"]
+        assert session2.recording_active is False
+    finally:
+        sink2.cancel_gate.set()
+        session2.close()
+
+
+def _capture_error(fn: Callable[[], Any], sink_list: list[BaseException]) -> None:
+    try:
+        fn()
+    except BaseException as exc:
+        sink_list.append(exc)
+
+
+def test_r08_failed_cancel_after_transport_drop_does_not_block_post_reconnect_start() -> (
+    None
+):
+    """R08: Cancel failing after transport drop with unavailable status never restores stale intent."""
+    import threading
+    import time
+
+    from stator.core.errors import StatorTransportError
+
+    class _DropDuringCancelSink(FakeControlSink):
+        def __init__(self) -> None:
+            super().__init__()
+            self.cancel_entered = threading.Event()
+            self.cancel_gate = threading.Event()
+            self._lease_error: Exception | None = None
+            self.status_unavailable: bool = False
+            self.remote_active: str | None = None
+
+        @property
+        def lease_error(self) -> Exception | None:
+            return self._lease_error
+
+        def start_recording(self, **kwargs: Any) -> dict[str, Any]:
+            res = super().start_recording(**kwargs)
+            self.remote_active = str(res["run_id"])
+            return res
+
+        def cancel_recording(
+            self, *, expected_run_id: str | None = None, reason: str | None = None
+        ) -> dict[str, Any]:
+            del expected_run_id, reason
+            self.cancel_entered.set()
+            self.cancel_gate.wait(timeout=3.0)
+            raise StatorTransportError("transport dropped during cancel")
+
+        def status_recording(self, *, run_id: str = "") -> dict[str, Any]:
+            del run_id
+            if self.status_unavailable:
+                raise StatorTransportError("status unavailable while disconnected")
+            return {
+                "recording": self.remote_active is not None,
+                "state": "recording" if self.remote_active else "idle",
+                "active_run_id": self.remote_active,
+            }
+
+        def stop_recording(self, **kwargs: Any) -> dict[str, Any]:
+            if kwargs.get("expected_run_id") == self.remote_active:
+                self.remote_active = None
+            return super().stop_recording(**kwargs)
+
+    sink = _DropDuringCancelSink()
+    session = TeleopSession(
+        TIANJI_SHARPA_PROFILE,
+        SessionConfig(reconnect_interval_s=0.02),
+        sink,
+    )
+    session.start()
+    try:
+        session.start_episode(run_id="ep_r08_A")
+        assert session.recording_active is True
+
+        cancel_errs: list[BaseException] = []
+        t_cancel = threading.Thread(
+            target=lambda: _capture_error(
+                lambda: session.cancel_episode(reason="abort_before_drop"), cancel_errs
+            ),
+            daemon=True,
+        )
+        t_cancel.start()
+        assert sink.cancel_entered.wait(timeout=2.0)
+
+        # Drop transport while cancel_recording() is still in flight
+        sink.status_unavailable = True
+        sink._lease_error = StatorTransportError("gen0 link lost")
+        session.step(1.0)
+        assert session.connection_state == "reconnecting"
+        assert session.recording_active is False
+        assert session._recording.intended_recording_active is False
+
+        # Now let the stale gen0 cancel fail with unavailable status
+        sink.cancel_gate.set()
+        t_cancel.join(timeout=2.0)
+        assert len(cancel_errs) == 1
+        assert session.recording_active is False
+        assert session._recording.intended_recording_active is False
+
+        # Reconnect onto gen1 and start a brand new episode immediately
+        sink.status_unavailable = False
+        sink._lease_error = None
+        deadline = time.monotonic() + 2.0
+        now = 1.1
+        while session.connection_state != "connected" and time.monotonic() < deadline:
+            now += 0.05
+            session.step(now)
+            time.sleep(0.005)
+        assert session.connection_state == "connected"
+        assert session.flush_recording_ops(timeout_s=2.0)
+
+        res = session.start_episode(run_id="ep_r08_B")
+        assert res["run_id"] == "ep_r08_B"
+        assert session.recording_active is True
+        assert session.active_run_id == "ep_r08_B"
+    finally:
+        sink.cancel_gate.set()
         session.close()

@@ -1801,3 +1801,221 @@ def test_r13_r14_eof_failure_with_zero_drops_retries_local_fallback_with_tracepa
         assert sink3.upload_calls[0][2] == tp
     finally:
         sess3.close()
+
+
+def test_d02_local_sidecar_close_error_marks_fallback_incomplete_and_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """D02: Local sidecar close/flush errors are never suppressed and never mark fallback complete."""
+    from stator_teleop.core import (
+        TIANJI_SHARPA_PROFILE,
+        RecordingConfig,
+        SessionConfig,
+        TriggerEvent,
+    )
+    from stator_teleop.session import TeleopSession
+
+    class _FallbackSink:
+        supports_live_sidecar = True
+        sidecar_producer_id = "teleop_d02"
+
+        def __init__(self, *, fail_live_eof: bool = True) -> None:
+            self.fail_live_eof = fail_live_eof
+            self.upload_calls: list[tuple[str, bytes]] = []
+            self.stop_metadata_updates: list[dict[str, Any]] = []
+
+        def connect(self) -> None:
+            return None
+
+        def check_capabilities(self, *_a: Any, **_kw: Any) -> dict[str, Any]:
+            return {"ok": True}
+
+        def acquire_lease(self, **_kw: Any) -> int:
+            return 1
+
+        def release_lease(self, **_kw: Any) -> None:
+            return None
+
+        def observe(self, *_a: Any, **_kw: Any) -> Any:
+            return {}
+
+        def start_servo(self, *_a: Any, **_kw: Any) -> None:
+            return None
+
+        def send_servo(self, _cmd: Any) -> None:
+            return None
+
+        def stop(self, *_a: Any, **_kw: Any) -> None:
+            return None
+
+        def start_recording(self, **kw: Any) -> dict[str, Any]:
+            return {"run_id": kw.get("run_id") or "ep_d02"}
+
+        def mark_recording(self, *_a: Any, **_kw: Any) -> dict[str, Any]:
+            return {"ok": True}
+
+        def stop_recording(self, **kw: Any) -> dict[str, Any]:
+            self.stop_metadata_updates.append(dict(kw.get("metadata_update") or {}))
+            return {"ok": True, "status": "complete"}
+
+        def stream_sidecar(
+            self,
+            chunks: Iterable[SidecarChunk],
+            *,
+            live: bool = False,
+            on_cancel_handle: Any = None,
+            traceparent: str | None = None,
+        ) -> dict[str, Any]:
+            del live, on_cancel_handle, traceparent
+            buf = bytearray()
+            rid = "ep_d02"
+            for ch in chunks:
+                rid = ch.run_id
+                buf.extend(ch.data)
+                if ch.eof and self.fail_live_eof:
+                    raise RuntimeError("EOF commit failed")
+            if self.fail_live_eof:
+                raise RuntimeError("stream aborted before EOF")
+            return {
+                "run_id": rid,
+                "relative_path": "sidecars/teleop_d02/teleop_input.jsonl",
+                "bytes_written": len(buf),
+                "sha256_hex": hashlib.sha256(buf).hexdigest(),
+            }
+
+        def upload_sidecar(
+            self,
+            *,
+            run_id: str,
+            payload: bytes,
+            stream_name: str = "teleop_input.jsonl",
+            traceparent: str | None = None,
+        ) -> dict[str, Any]:
+            del stream_name, traceparent
+            self.upload_calls.append((run_id, payload))
+            return {
+                "run_id": run_id,
+                "relative_path": "sidecars/teleop_d02/teleop_input.jsonl",
+                "bytes_written": len(payload),
+                "sha256_hex": hashlib.sha256(payload).hexdigest(),
+            }
+
+        def close(self) -> None:
+            return None
+
+    sidecar_dir = tmp_path / "d02_sidecars"
+
+    # Case 1: Live EOF fails AND local sidecar.close() fails -> fallback NOT uploaded & marked incomplete
+    sink1 = _FallbackSink(fail_live_eof=True)
+    sess1 = TeleopSession(
+        TIANJI_SHARPA_PROFILE,
+        SessionConfig(
+            recording=RecordingConfig(
+                enabled=False,
+                sidecar_dir=sidecar_dir,
+                sidecar_in_run_dir=True,
+                stream_sidecar=True,
+            )
+        ),
+        sink1,
+    )
+    sess1.start()
+    try:
+        sess1.start_episode(run_id="ep_d02_eof")
+        sc1 = sess1.sidecar
+        assert sc1 is not None and sc1.path is not None and sc1.path.is_file()
+        sc1.write_trigger(TriggerEvent(kind="mark", stamp_s=1.5))
+
+        orig_close_1 = sc1.close
+
+        def _failing_close_1() -> None:
+            orig_close_1()
+            raise OSError("ENOSPC: disk full during flush")
+
+        monkeypatch.setattr(sc1, "close", _failing_close_1)
+        sess1.stop_episode(outcome="success")
+
+        assert sink1.upload_calls == []
+        meta1 = sink1.stop_metadata_updates[-1]
+        assert meta1["teleop_sidecar_complete"] is False
+        assert meta1["teleop_sidecar_stats"]["fallback_uploaded"] is False
+        assert "ENOSPC" in meta1["teleop_sidecar_stats"]["local_close_error"]
+        assert "ENOSPC" in meta1["teleop_sidecar_stats"]["fallback_error"]
+        assert "EOF commit failed" in meta1["teleop_sidecar_stats"]["live_finish_error"]
+        assert sess1.stats.recording_runs[-1]["sidecar_complete"] is False
+    finally:
+        sess1.close()
+
+    # Case 2: Live stream had drops AND local sidecar.close() fails -> fallback NOT uploaded & marked incomplete
+    sink2 = _FallbackSink(fail_live_eof=False)
+    sess2 = TeleopSession(
+        TIANJI_SHARPA_PROFILE,
+        SessionConfig(
+            recording=RecordingConfig(
+                enabled=False,
+                sidecar_dir=sidecar_dir,
+                sidecar_in_run_dir=True,
+                stream_sidecar=True,
+            )
+        ),
+        sink2,
+    )
+    sess2.start()
+    try:
+        sess2.start_episode(run_id="ep_d02_drops")
+        sc2 = sess2.sidecar
+        assert sc2 is not None and sc2.path is not None and sc2.path.is_file()
+        assert sess2._live_sidecar is not None
+        with sess2._live_sidecar._cond:
+            sess2._live_sidecar._lines_attempted += 2
+            sess2._live_sidecar._lines_dropped += 2
+            sess2._live_sidecar._first_drop_seq = 1
+
+        orig_close_2 = sc2.close
+
+        def _failing_close_2() -> None:
+            orig_close_2()
+            raise OSError("EIO: fsync failed")
+
+        monkeypatch.setattr(sc2, "close", _failing_close_2)
+        sess2.stop_episode(outcome="success")
+
+        assert sink2.upload_calls == []
+        meta2 = sink2.stop_metadata_updates[-1]
+        assert meta2["teleop_sidecar_complete"] is False
+        assert meta2["teleop_sidecar_stats"]["fallback_uploaded"] is False
+        assert "EIO" in meta2["teleop_sidecar_stats"]["local_close_error"]
+        assert "EIO" in meta2["teleop_sidecar_stats"]["fallback_error"]
+        assert sess2.stats.recording_runs[-1]["sidecar_complete"] is False
+    finally:
+        sess2.close()
+
+    # Case 3: Attached push_sidecar raises close OSError rather than claiming complete fallback
+    sink3 = _FallbackSink(fail_live_eof=True)
+    sess3 = TeleopSession(
+        TIANJI_SHARPA_PROFILE,
+        SessionConfig(
+            recording=RecordingConfig(
+                enabled=False,
+                sidecar_dir=sidecar_dir,
+                sidecar_in_run_dir=True,
+                stream_sidecar=True,
+            )
+        ),
+        sink3,
+    )
+    sess3.start()
+    try:
+        sc3 = sess3.attach_sidecar("ep_d02_attached")
+        orig_close_3 = sc3.close
+
+        def _failing_close_3() -> None:
+            orig_close_3()
+            raise OSError("ENOSPC: attached close failed")
+
+        monkeypatch.setattr(sc3, "close", _failing_close_3)
+        with pytest.raises(OSError, match="ENOSPC: attached close failed"):
+            sess3.push_sidecar()
+        assert sink3.upload_calls == []
+    finally:
+        sess3.close()
