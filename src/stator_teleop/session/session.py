@@ -4,7 +4,6 @@ from collections import deque
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, field, replace
-import inspect
 import logging
 import os
 from pathlib import Path
@@ -209,22 +208,6 @@ def _is_local_writable_dir(path: Path) -> bool:
     return path.is_dir() and os.access(path, os.W_OK)
 
 
-def _sink_accepts_kwarg(fn: Any, kwarg: str) -> bool:
-    try:
-        sig = inspect.signature(fn)
-    except (TypeError, ValueError):
-        return False
-    for param in sig.parameters.values():
-        if param.kind is inspect.Parameter.VAR_KEYWORD:
-            return True
-        if param.name == kwarg and param.kind in (
-            inspect.Parameter.POSITIONAL_OR_KEYWORD,
-            inspect.Parameter.KEYWORD_ONLY,
-        ):
-            return True
-    return False
-
-
 @dataclass(frozen=True, slots=True)
 class _ConnectResult:
     ok: bool
@@ -348,7 +331,6 @@ class TeleopSession:
         self._sidecar_stream_enabled: bool = False
         self._attached_run_id: str | None = None
         self._attached_episode_uuid: str | None = None
-        self._auto_followed_run_id: str | None = None
         self._attached_seen_active: bool = False
         self._teleop_starting_recording: bool = False
         self._completed_sidecar_runs: deque[str] = deque(maxlen=128)
@@ -413,7 +395,6 @@ class TeleopSession:
         self._hand_last_positions: dict[ArmSide, tuple[float, ...]] = {}
         self._last_sidecar_arm_stamp: dict[ArmSide, float] = {}
         self._stop_event = threading.Event()
-        self._shutdown_signal: int | None = None
 
     def _build_profile_state(
         self,
@@ -432,6 +413,7 @@ class TeleopSession:
         side_max_delta = getattr(arm_input, "side_max_relative_delta", None)
         side_max_vel = getattr(arm_input, "side_max_target_velocity", None)
         side_filter_cutoff = getattr(arm_input, "side_filter_min_cutoff", None)
+        side_mapping_mode = getattr(arm_input, "side_mapping_mode", None)
         for side, arm_prof in profile.arms.items():
             if arm_prof.control_space == "joint":
                 dof = len(arm_prof.joint_names)
@@ -486,15 +468,24 @@ class TeleopSession:
                                 min_cutoff=cutoff, beta=0.3, d_cutoff=1.0
                             )
                         )
+                    mode = side_joint_cfg.mode
+                    if (
+                        not config.explicit_joint_mode
+                        and isinstance(side_mapping_mode, Mapping)
+                        and side in side_mapping_mode
+                    ):
+                        mode = side_mapping_mode[side]
                     if (
                         sens is not side_joint_cfg.joint_sensitivity
                         or max_delta is not side_joint_cfg.max_relative_delta_rad
                         or max_vels is not side_joint_cfg.max_target_velocities_rad_s
                         or one_euro != side_joint_cfg.one_euro
+                        or mode != side_joint_cfg.mode
                     ):
                         side_joint_cfg = replace(
                             side_joint_cfg,
                             one_euro=one_euro,
+                            mode=mode,
                             joint_sensitivity=sens,
                             max_relative_delta_rad=max_delta,
                             max_target_velocities_rad_s=max_vels,
@@ -930,10 +921,11 @@ class TeleopSession:
         *,
         expected_run_id: str | None = None,
     ) -> dict[str, Any]:
-        fn = self.sink.mark_recording
-        if expected_run_id is not None and _sink_accepts_kwarg(fn, "expected_run_id"):
-            return fn(kind, payload, expected_run_id=expected_run_id)
-        return fn(kind, payload)
+        if expected_run_id is not None:
+            return self.sink.mark_recording(
+                kind, payload, expected_run_id=expected_run_id
+            )
+        return self.sink.mark_recording(kind, payload)
 
     def _sink_stop_recording(
         self,
@@ -949,7 +941,6 @@ class TeleopSession:
         retention_policy: RetentionPolicy | None = None,
         assignment_id: str | None = None,
     ) -> dict[str, Any]:
-        fn = self.sink.stop_recording
         kwargs: dict[str, Any] = {
             "outcome": outcome,
             "outcome_reason": outcome_reason,
@@ -966,9 +957,9 @@ class TeleopSession:
             "assignment_id": assignment_id,
         }
         for key, value in optional_fields.items():
-            if value is not None and _sink_accepts_kwarg(fn, key):
+            if value is not None:
                 kwargs[key] = value
-        return fn(**kwargs)
+        return self.sink.stop_recording(**kwargs)
 
     def _sink_acquire_body_lease(
         self,
@@ -976,14 +967,8 @@ class TeleopSession:
         mode: str,
         stop_on_takeover: bool,
     ) -> int:
-        fn = self.sink.acquire_lease
-        if _sink_accepts_kwarg(fn, "resource"):
-            return fn(
-                resource="body",
-                mode=mode,  # type: ignore[arg-type]
-                stop_on_takeover=stop_on_takeover,
-            )
-        return fn(
+        return self.sink.acquire_lease(
+            resource="body",
             mode=mode,  # type: ignore[arg-type]
             stop_on_takeover=stop_on_takeover,
         )
@@ -1013,14 +998,7 @@ class TeleopSession:
         stream_fn = getattr(self.sink, "stream_sidecar", None)
         if not callable(stream_fn):
             raise RuntimeError("ControlSink does not support stream_sidecar()")
-        kwargs: dict[str, Any] = {}
-        if live and _sink_accepts_kwarg(stream_fn, "live"):
-            kwargs["live"] = True
-        if on_cancel_handle is not None and _sink_accepts_kwarg(
-            stream_fn, "on_cancel_handle"
-        ):
-            kwargs["on_cancel_handle"] = on_cancel_handle
-        res = stream_fn(chunks, **kwargs)
+        res = stream_fn(chunks, live=live, on_cancel_handle=on_cancel_handle)
         return dict(res) if isinstance(res, Mapping) else {}
 
     def _should_stream_live_sidecar(self) -> bool:
@@ -1287,7 +1265,6 @@ class TeleopSession:
                 self._sidecar_staging_dir = None
                 self._attached_run_id = None
                 self._attached_episode_uuid = None
-                self._auto_followed_run_id = None
                 self._attached_seen_active = False
                 self._completed_sidecar_runs.append(old_run_id)
 
@@ -1342,7 +1319,6 @@ class TeleopSession:
                 self._last_sidecar_arm_stamp.clear()
                 self._attached_run_id = run_id
                 self._attached_episode_uuid = episode_uuid
-                self._auto_followed_run_id = run_id
                 self._attached_seen_active = True
                 installed = True
 
@@ -1376,7 +1352,6 @@ class TeleopSession:
             self._sidecar_staging_dir = None
             self._attached_run_id = None
             self._attached_episode_uuid = None
-            self._auto_followed_run_id = None
             self._attached_seen_active = False
             self._completed_sidecar_runs.append(target_run_id)
 
@@ -1403,7 +1378,6 @@ class TeleopSession:
             self._sidecar_staging_dir = None
             self._attached_run_id = None
             self._attached_episode_uuid = None
-            self._auto_followed_run_id = None
             self._attached_seen_active = False
             self._completed_sidecar_runs.append(target_run_id)
 
@@ -2044,7 +2018,6 @@ class TeleopSession:
             if was_attached:
                 self._attached_run_id = None
                 self._attached_episode_uuid = None
-                self._auto_followed_run_id = None
                 self._attached_seen_active = False
         if was_recording:
             self._discard_queued_markers()
@@ -3418,7 +3391,6 @@ class TeleopSession:
                     if signum == signal.SIGINT:
                         raise KeyboardInterrupt
                     return
-                self._shutdown_signal = signum
                 self._stop_event.set()
 
             for sig in (signal.SIGINT, signal.SIGTERM):
@@ -3599,9 +3571,8 @@ class TeleopSession:
                 "collection_mode": self.config.recording.collection_mode,
                 "tags": tags,
                 "metadata": metadata,
+                "traceparent": episode_traceparent,
             }
-            if _sink_accepts_kwarg(self.sink.start_recording, "traceparent"):
-                start_kwargs["traceparent"] = episode_traceparent
             if self.config.recording.task is not None:
                 start_kwargs["task"] = self.config.recording.task
             if self.config.recording.task_id is not None:
@@ -3782,7 +3753,7 @@ class TeleopSession:
         preflight_warnings = check_cartesian_action_sources(
             self.profile,
             sidecar_enabled=new_sidecar is not None,
-            action_sources=res.get("action_sources"),
+            action_sources=None,
         )
         for warning in preflight_warnings:
             logger.warning("Action-source preflight: %s", warning)
@@ -4124,7 +4095,6 @@ class TeleopSession:
                 self._last_sidecar_arm_stamp.clear()
                 self._attached_run_id = cleaned_run_id
                 self._attached_episode_uuid = episode_uuid
-                self._auto_followed_run_id = None
                 self._attached_seen_active = False
                 self._sidecar_staging_dir = staging_dir
         if race_error is not None:
@@ -4163,7 +4133,6 @@ class TeleopSession:
             self._live_sidecar = None
             self._attached_run_id = None
             self._attached_episode_uuid = None
-            self._auto_followed_run_id = None
             self._attached_seen_active = False
             self._sidecar_staging_dir = None
             self._completed_sidecar_runs.append(target_run_id)
@@ -4293,7 +4262,6 @@ class TeleopSession:
                 with self._sidecar_lock:
                     self._attached_run_id = None
                     self._attached_episode_uuid = None
-                    self._auto_followed_run_id = None
                     self._attached_seen_active = False
 
         self._stop_marker_worker(timeout_s=0.5)

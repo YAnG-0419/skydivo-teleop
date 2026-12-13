@@ -76,13 +76,6 @@ from stator_teleop.sink import JsonlInputSidecar, StatorControlSink
 cli_main_module = importlib.import_module("stator_teleop.cli.main")
 
 
-def _recorder_tools() -> tuple[ToolSpec, ...]:
-    return tuple(
-        ToolSpec(name=n, description=n, input_schema={}, output_schema={})
-        for n in ("recorder.start", "recorder.mark", "recorder.stop")
-    )
-
-
 class _FakeToolClient:
     def __init__(self, tools: Sequence[ToolSpec] = ()) -> None:
         self._tools = tuple(tools)
@@ -216,13 +209,15 @@ class _JointCapableFakeSink:
     def acquire_lease(
         self,
         *,
+        resource: str = "body",
         mode: AcquireMode = "exclusive",
         stop_on_takeover: bool = True,
     ) -> int:
+        del resource, mode, stop_on_takeover
         return 1
 
-    def release_lease(self) -> None:
-        pass
+    def release_lease(self, *, resource: str = "body") -> None:
+        del resource
 
     def observe(
         self, arm_groups: Sequence[str], hand_groups: Sequence[str]
@@ -255,12 +250,20 @@ class _JointCapableFakeSink:
         collection_mode: str = "teleop",
         tags: Mapping[str, str] | None = None,
         metadata: Mapping[str, Any] | None = None,
+        traceparent: str | None = None,
+        **_extra: Any,
     ) -> dict[str, Any]:
+        del collection_mode, tags, metadata, traceparent, _extra
         return {"run_id": run_id or "run_1", "status": "recording"}
 
     def mark_recording(
-        self, kind: str, payload: Mapping[str, Any] | None = None
+        self,
+        kind: str,
+        payload: Mapping[str, Any] | None = None,
+        *,
+        expected_run_id: str | None = None,
     ) -> dict[str, Any]:
+        del kind, payload, expected_run_id
         return {"ok": True}
 
     def stop_recording(
@@ -270,7 +273,10 @@ class _JointCapableFakeSink:
         outcome_reason: str | None = None,
         tags_update: Mapping[str, str] | None = None,
         metadata_update: Mapping[str, Any] | None = None,
+        expected_run_id: str | None = None,
+        **_extra: Any,
     ) -> dict[str, Any]:
+        del outcome_reason, tags_update, metadata_update, expected_run_id, _extra
         return {"status": "stopped", "outcome": outcome}
 
     def close(self) -> None:
@@ -677,7 +683,6 @@ def test_stator_control_sink_dual_space_capabilities_observe_and_send_servo() ->
 
     fake = _FakeRobotClient(
         spec=_make_joint_arm_spec(arm_caps=("servo_joint",)),
-        tools=_recorder_tools(),
         snapshot=snap,
     )
     sink = StatorControlSink(target="localhost:50051", client_factory=fake)
@@ -704,7 +709,6 @@ def test_stator_control_sink_dual_space_capabilities_observe_and_send_servo() ->
     # Missing servo_joint in joint space reports servo_joint issue.
     fake_no_joint = _FakeRobotClient(
         spec=_make_joint_arm_spec(arm_caps=("move_ptp",)),
-        tools=_recorder_tools(),
     )
     sink_no_joint = StatorControlSink(
         target="localhost:50051", client_factory=fake_no_joint
@@ -1010,7 +1014,10 @@ class _RecordingCaptureSink(_JointCapableFakeSink):
         collection_mode: str = "teleop",
         tags: Mapping[str, str] | None = None,
         metadata: Mapping[str, Any] | None = None,
+        traceparent: str | None = None,
+        **_extra: Any,
     ) -> dict[str, Any]:
+        del traceparent, _extra
         self.started_recordings.append(
             {
                 "run_id": run_id,
@@ -1022,8 +1029,13 @@ class _RecordingCaptureSink(_JointCapableFakeSink):
         return {"run_id": run_id or "run_capture_1", "status": "recording"}
 
     def mark_recording(
-        self, kind: str, payload: Mapping[str, Any] | None = None
+        self,
+        kind: str,
+        payload: Mapping[str, Any] | None = None,
+        *,
+        expected_run_id: str | None = None,
     ) -> dict[str, Any]:
+        del expected_run_id
         self.marks.append((kind, dict(payload) if payload is not None else {}))
         return {"ok": True}
 
@@ -1034,7 +1046,10 @@ class _RecordingCaptureSink(_JointCapableFakeSink):
         outcome_reason: str | None = None,
         tags_update: Mapping[str, str] | None = None,
         metadata_update: Mapping[str, Any] | None = None,
+        expected_run_id: str | None = None,
+        **_extra: Any,
     ) -> dict[str, Any]:
+        del expected_run_id, _extra
         self.stopped_recordings.append(
             {
                 "outcome": outcome,
@@ -1654,7 +1669,11 @@ def test_cli_max_target_velocity_scalar_csv_and_yaml_precedence(
     cfg_none = captured_configs[-1]
     assert cfg_none.joint_arm_mapping.max_target_velocity_rad_s == 0.0
     assert cfg_none.joint_arm_mapping.max_target_velocities_rad_s is None
-    assert "left" not in cfg_none.joint_arm_mapping_overrides
+    assert cfg_none.joint_arm_mapping_overrides["left"].mode == "relative"
+    assert cfg_none.joint_arm_mapping_overrides["left"].max_target_velocity_rad_s == 0.0
+    assert (
+        cfg_none.joint_arm_mapping_overrides["left"].max_target_velocities_rad_s is None
+    )
 
     # 2. CLI omitted + GELLO YAML present -> YAML per-side vectors take effect
     assert (
@@ -1909,3 +1928,164 @@ def test_sink_tool_discovery_call_tool_disconnect_and_transport_error_classifica
     assert len(clients_created) == 2
     assert sink.list_tools() == ("arm.left.recover", "arm.left.free_drive")
     sink.close()
+
+
+def test_cli_gello_mapping_mode_and_arm_input_timeout_precedence(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """D13 + D14 + M08: YAML mapping_mode precedence, deferred auto profile, and --arm-input-timeout-s."""
+    from stator_teleop.core import FRANKA_WUJI_PROFILE
+    from stator_teleop.session import SessionStats
+
+    repo_root = Path(__file__).resolve().parents[1]
+    car_yaml = repo_root / "configs" / "gello_franka_car.yaml"
+    assert car_yaml.is_file()
+
+    captured: list[dict[str, Any]] = []
+
+    class _DummySink:
+        def __init__(self, **_kwargs: Any) -> None:
+            pass
+
+    class _CaptureSession:
+        def __init__(
+            self,
+            profile: Any,
+            config: SessionConfig,
+            sink: Any,
+            **kwargs: Any,
+        ) -> None:
+            captured.append(
+                {
+                    "profile": profile,
+                    "config": config,
+                    "sink": sink,
+                    "kwargs": kwargs,
+                }
+            )
+
+        def run(self, **_kwargs: Any) -> Any:
+            return SessionStats(ticks=0)
+
+    monkeypatch.setattr(cli_main_module, "StatorControlSink", _DummySink)
+    monkeypatch.setattr(cli_main_module, "TeleopSession", _CaptureSession)
+
+    # 1. Omitting --joint-mode honors YAML mapping_mode: relative from configs/gello_franka_car.yaml,
+    #    and --arm-input-timeout-s propagates to both base_joint_cfg and per-side overrides.
+    rc1 = cli_main(
+        [
+            "run",
+            "--profile",
+            "franka-wuji",
+            "--arm-input",
+            "gello",
+            "--gello-config",
+            str(car_yaml),
+            "--arm-input-timeout-s",
+            "0.75",
+            "--start-clutched",
+            "--max-ticks",
+            "1",
+        ]
+    )
+    assert rc1 == 0
+    cfg1: SessionConfig = captured[-1]["config"]
+    assert cfg1.explicit_joint_mode is False
+    assert cfg1.joint_arm_mapping.mode == "absolute"
+    assert cfg1.joint_arm_mapping.input_timeout_s == pytest.approx(0.75)
+    assert cfg1.joint_arm_mapping_overrides["left"].mode == "relative"
+    assert cfg1.joint_arm_mapping_overrides["right"].mode == "relative"
+    assert cfg1.joint_arm_mapping_overrides["left"].input_timeout_s == pytest.approx(
+        0.75
+    )
+    assert cfg1.joint_arm_mapping_overrides["right"].input_timeout_s == pytest.approx(
+        0.75
+    )
+
+    # 2. Explicit --joint-mode absolute overrides YAML mapping_mode: relative.
+    rc2 = cli_main(
+        [
+            "run",
+            "--profile",
+            "franka-wuji",
+            "--arm-input",
+            "gello",
+            "--gello-config",
+            str(car_yaml),
+            "--joint-mode",
+            "absolute",
+            "--max-ticks",
+            "1",
+        ]
+    )
+    assert rc2 == 0
+    cfg2: SessionConfig = captured[-1]["config"]
+    assert cfg2.explicit_joint_mode is True
+    assert cfg2.joint_arm_mapping.mode == "absolute"
+    assert cfg2.joint_arm_mapping_overrides["left"].mode == "absolute"
+    assert cfg2.joint_arm_mapping_overrides["right"].mode == "absolute"
+
+    # 3. Deferred --profile auto honors YAML mapping_mode via GelloArmInput.side_mapping_mode
+    #    when --joint-mode is omitted, and respects explicit --joint-mode absolute when set.
+    rc3 = cli_main(
+        [
+            "run",
+            "--profile",
+            "auto",
+            "--arm-input",
+            "gello",
+            "--gello-config",
+            str(car_yaml),
+            "--arm-input-timeout-s",
+            "0.6",
+            "--max-ticks",
+            "1",
+        ]
+    )
+    assert rc3 == 0
+    run3 = captured[-1]
+    cfg3: SessionConfig = run3["config"]
+    factory3 = run3["kwargs"]["arm_input_factory"]
+    assert factory3 is not None
+    arm_input3 = factory3(FRANKA_WUJI_PROFILE)
+    assert arm_input3.side_mapping_mode == {"left": "relative", "right": "relative"}
+    session3 = TeleopSession(
+        None,
+        cfg3,
+        _DummySink(),
+        arm_input_factory=factory3,  # type: ignore[arg-type]
+    )
+    session3._bind_profile(FRANKA_WUJI_PROFILE, arm_input=arm_input3)
+    assert session3._arm_mappers["left"].config.mode == "relative"
+    assert session3._arm_mappers["right"].config.mode == "relative"
+    assert session3._arm_mappers["left"].config.input_timeout_s == pytest.approx(0.6)
+
+    rc4 = cli_main(
+        [
+            "run",
+            "--profile",
+            "auto",
+            "--arm-input",
+            "gello",
+            "--gello-config",
+            str(car_yaml),
+            "--joint-mode",
+            "absolute",
+            "--max-ticks",
+            "1",
+        ]
+    )
+    assert rc4 == 0
+    run4 = captured[-1]
+    cfg4: SessionConfig = run4["config"]
+    factory4 = run4["kwargs"]["arm_input_factory"]
+    arm_input4 = factory4(FRANKA_WUJI_PROFILE)
+    session4 = TeleopSession(
+        None,
+        cfg4,
+        _DummySink(),
+        arm_input_factory=factory4,  # type: ignore[arg-type]
+    )
+    session4._bind_profile(FRANKA_WUJI_PROFILE, arm_input=arm_input4)
+    assert session4._arm_mappers["left"].config.mode == "absolute"
+    assert session4._arm_mappers["right"].config.mode == "absolute"

@@ -1341,8 +1341,14 @@ def test_auto_follow_polling_fallback_minimal_mock_sink() -> None:
             with self._lock:
                 return dict(self.remote_state)
 
-        def stream_sidecar(self, chunks: Any, *, live: bool = False) -> dict[str, Any]:
-            del live
+        def stream_sidecar(
+            self,
+            chunks: Any,
+            *,
+            live: bool = False,
+            on_cancel_handle: Any = None,
+        ) -> dict[str, Any]:
+            del live, on_cancel_handle
             buf = bytearray()
             run_id = ""
             eof_sha = ""
@@ -1708,11 +1714,19 @@ def test_bind_profile_concurrent_snapshot_no_keyerror_race() -> None:
     )
     stop_readers = threading.Event()
     errors: list[BaseException] = []
+    observed_profiles: set[str] = set()
+    total_snaps = 0
+    obs_lock = threading.Lock()
 
     def _reader() -> None:
+        nonlocal total_snaps
+        local_snaps = 0
+        local_profiles: set[str] = set()
         while not stop_readers.is_set():
             try:
                 snap = session.snapshot()
+                local_snaps += 1
+                local_profiles.add(snap.profile)
                 if snap.profile == TIANJI_SHARPA_PROFILE.name:
                     assert set(snap.arms.keys()) == set(
                         TIANJI_SHARPA_PROFILE.arms.keys()
@@ -1723,6 +1737,9 @@ def test_bind_profile_concurrent_snapshot_no_keyerror_race() -> None:
                 errors.append(exc)
                 stop_readers.set()
                 return
+        with obs_lock:
+            total_snaps += local_snaps
+            observed_profiles.update(local_profiles)
 
     readers = [threading.Thread(target=_reader, daemon=True) for _ in range(2)]
     for r in readers:
@@ -1732,13 +1749,18 @@ def test_bind_profile_concurrent_snapshot_no_keyerror_race() -> None:
             if stop_readers.is_set():
                 break
             session._bind_profile(TIANJI_SHARPA_PROFILE)
+            assert session.profile.name == TIANJI_SHARPA_PROFILE.name
             session._bind_profile(empty_profile)
+            assert session.profile.name == "auto"
     finally:
         stop_readers.set()
         for r in readers:
             r.join(timeout=2.0)
 
+    assert all(not r.is_alive() for r in readers)
     assert errors == []
+    assert total_snaps > 0
+    assert observed_profiles <= {TIANJI_SHARPA_PROFILE.name, "auto"}
 
 
 def test_live_sidecar_abort_cancels_stalled_grpc_stream_immediately(

@@ -3,7 +3,6 @@ from __future__ import annotations
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextvars import ContextVar
 import logging
-from pathlib import Path
 import re
 import threading
 from typing import Any
@@ -293,7 +292,6 @@ class StatorControlSink:
         self._client: Any | None = None
         self._spec: Any | None = None
         self._servo: Any | None = None
-        self._lease_epoch: int | None = None
         self._lease_epochs: dict[str, int] = {}
         self._auto_recording_lease: bool = False
         self._stats_lock = threading.Lock()
@@ -370,17 +368,6 @@ class StatorControlSink:
                     self._target,
                     exc,
                 )
-            return
-        establish_fn = getattr(ts, "establish", None)
-        if callable(establish_fn):
-            try:
-                establish_fn(samples=self._time_sync_initial_samples)
-            except Exception as exc:
-                logger.debug(
-                    "TimeSyncClient establish unavailable for %s (non-fatal): %s",
-                    self._target,
-                    exc,
-                )
 
     @staticmethod
     def _stop_time_sync(client: Any) -> None:
@@ -417,7 +404,7 @@ class StatorControlSink:
             raise
         _install_traceparent_stub_wrapper(client)
         self._client = client
-        self._spec = spec if spec is not None else getattr(client, "spec", None)
+        self._spec = spec
         self._start_time_sync(client)
 
     def disconnect(self) -> None:
@@ -426,7 +413,6 @@ class StatorControlSink:
         client = self._client
         self._client = None
         self._spec = None
-        self._lease_epoch = None
         self._lease_epochs.clear()
         self._auto_recording_lease = False
         if client is not None:
@@ -440,8 +426,7 @@ class StatorControlSink:
         """Return the cached EmbodimentSpec from Describe(), querying if needed."""
         client = self._require_client()
         if self._spec is None:
-            spec = client.describe()
-            self._spec = spec if spec is not None else getattr(client, "spec", None)
+            self._spec = client.describe()
         if self._spec is None:
             raise RuntimeError("Workcell Describe() did not return an EmbodimentSpec")
         return self._spec
@@ -580,16 +565,8 @@ class StatorControlSink:
 
             caps = list(grp.capabilities)
             modes = list(grp.allowed_modes)
-            supports_pose = (
-                bool(grp.supports("servo_pose"))
-                if hasattr(grp, "supports")
-                else "servo_pose" in caps
-            )
-            supports_joint = (
-                bool(grp.supports("servo_joint"))
-                if hasattr(grp, "supports")
-                else "servo_joint" in caps
-            )
+            supports_pose = bool(grp.supports("servo_pose"))
+            supports_joint = bool(grp.supports("servo_joint"))
             arms_info[name] = {
                 "exists": True,
                 "control_space": space,
@@ -623,11 +600,7 @@ class StatorControlSink:
 
             caps = list(grp.capabilities)
             modes = list(grp.allowed_modes)
-            supports_joint = (
-                bool(grp.supports("servo_joint"))
-                if hasattr(grp, "supports")
-                else "servo_joint" in caps
-            )
+            supports_joint = bool(grp.supports("servo_joint"))
             hands_info[name] = {
                 "exists": True,
                 "supports_servo_joint": supports_joint,
@@ -706,8 +679,6 @@ class StatorControlSink:
         )
         epoch = int(info.lease_epoch)
         self._lease_epochs[resource] = epoch
-        if resource in ("body", "all"):
-            self._lease_epoch = epoch
         return epoch
 
     def release_lease(self, *, resource: str = "body") -> None:
@@ -728,8 +699,6 @@ class StatorControlSink:
             )
             had_lease = resource in self._lease_epochs or client_holds
             self._lease_epochs.pop(resource, None)
-            if resource in ("body", "all"):
-                self._lease_epoch = None
             if resource == "recording":
                 self._auto_recording_lease = False
             if client is not None and had_lease:
@@ -1155,27 +1124,6 @@ class StatorControlSink:
         )
         return _sidecar_result_to_dict(res)
 
-    def upload_sidecar_file(
-        self,
-        *,
-        run_id: str,
-        path: Path | str,
-        stream_name: str = DEFAULT_RUN_DIR_SIDECAR_FILENAME,
-        producer_id: str | None = None,
-        media_type: str = "application/jsonl",
-        chunk_size: int = 64 * 1024,
-    ) -> dict[str, Any]:
-        """Read a local sidecar file and push it via StreamSidecar."""
-        payload = Path(path).read_bytes()
-        return self.upload_sidecar(
-            run_id=run_id,
-            payload=payload,
-            stream_name=stream_name,
-            producer_id=producer_id,
-            media_type=media_type,
-            chunk_size=chunk_size,
-        )
-
     @property
     def sidecar_producer_id(self) -> str:
         return _sanitize_producer_id(self._client_id)
@@ -1316,7 +1264,6 @@ class StatorControlSink:
         client = self._client
         self._client = None
         self._spec = None
-        self._lease_epoch = None
         self._lease_epochs.clear()
         self._auto_recording_lease = False
         if client is not None:

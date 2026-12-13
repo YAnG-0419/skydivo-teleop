@@ -460,12 +460,17 @@ class _RecordingV1FakeSink:
         return {"ok": True, "issues": []}
 
     def acquire_lease(
-        self, *, mode: str = "exclusive", stop_on_takeover: bool = True
+        self,
+        *,
+        resource: str = "body",
+        mode: str = "exclusive",
+        stop_on_takeover: bool = True,
     ) -> int:
-        del mode, stop_on_takeover
+        del resource, mode, stop_on_takeover
         return 1
 
-    def release_lease(self) -> None:
+    def release_lease(self, *, resource: str = "body") -> None:
+        del resource
         return None
 
     def observe(
@@ -489,7 +494,7 @@ class _RecordingV1FakeSink:
         del level, groups
 
     def list_tools(self) -> tuple[str, ...]:
-        return ("recorder.start", "recorder.mark", "recorder.stop", "recorder.status")
+        return ()
 
     def call_tool(
         self, name: str, payload: Mapping[str, Any] | None = None
@@ -517,7 +522,9 @@ class _RecordingV1FakeSink:
         retention_policy: RetentionPolicy | None = None,
         assignment_id: str | None = None,
         scene_id: str | None = None,
+        traceparent: str | None = None,
     ) -> dict[str, Any]:
+        del traceparent
         self._run_counter += 1
         effective_id = run_id or f"run_{self._run_counter:03d}"
         entry: dict[str, Any] = {
@@ -1337,13 +1344,7 @@ def test_session_run_graceful_shutdown_on_signal_tears_down_cleanly(
             self.closed = False
 
         def list_tools(self) -> tuple[str, ...]:
-            return (
-                "recorder.start",
-                "recorder.mark",
-                "recorder.stop",
-                "recorder.status",
-                "arm.left.free_drive",
-            )
+            return ("arm.left.free_drive",)
 
         def call_tool(
             self, name: str, payload: Mapping[str, Any] | None = None
@@ -1351,7 +1352,8 @@ def test_session_run_graceful_shutdown_on_signal_tears_down_cleanly(
             self.tool_calls.append((name, dict(payload or {})))
             return {"ok": True}
 
-        def release_lease(self) -> None:
+        def release_lease(self, *, resource: str = "body") -> None:
+            del resource
             self.lease_released = True
 
         def close(self) -> None:

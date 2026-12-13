@@ -173,12 +173,17 @@ class _BaseRecordingFakeSink:
         return {"ok": True, "issues": []}
 
     def acquire_lease(
-        self, *, mode: str = "exclusive", stop_on_takeover: bool = True
+        self,
+        *,
+        resource: str = "body",
+        mode: str = "exclusive",
+        stop_on_takeover: bool = True,
     ) -> int:
-        del mode, stop_on_takeover
+        del resource, mode, stop_on_takeover
         return 1
 
-    def release_lease(self) -> None:
+    def release_lease(self, *, resource: str = "body") -> None:
+        del resource
         return None
 
     def observe(
@@ -224,9 +229,13 @@ class _BaseRecordingFakeSink:
         return {"run_id": run_id or "ep_001", "status": "recording"}
 
     def mark_recording(
-        self, kind: str, payload: Mapping[str, Any] | None = None
+        self,
+        kind: str,
+        payload: Mapping[str, Any] | None = None,
+        *,
+        expected_run_id: str | None = None,
     ) -> dict[str, Any]:
-        del kind, payload
+        del kind, payload, expected_run_id
         return {"ok": True}
 
     def stop_recording(

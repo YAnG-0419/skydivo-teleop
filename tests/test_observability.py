@@ -554,12 +554,17 @@ class _ObsFakeSink:
         return {"ok": True}
 
     def acquire_lease(
-        self, *, mode: str = "exclusive", stop_on_takeover: bool = True
+        self,
+        *,
+        resource: str = "body",
+        mode: str = "exclusive",
+        stop_on_takeover: bool = True,
     ) -> int:
+        del resource, mode, stop_on_takeover
         return 7
 
-    def release_lease(self) -> None:
-        pass
+    def release_lease(self, *, resource: str = "body") -> None:
+        del resource
 
     def observe(
         self, arm_groups: Sequence[str], hand_groups: Sequence[str]
@@ -591,15 +596,23 @@ class _ObsFakeSink:
         collection_mode: str = "teleop",
         tags: Mapping[str, str] | None = None,
         metadata: Mapping[str, Any] | None = None,
+        traceparent: str | None = None,
+        **_extra: Any,
     ) -> dict[str, Any]:
+        del collection_mode, tags, traceparent, _extra
         self.recording_starts.append(
             {"run_id": run_id, "metadata": dict(metadata or {})}
         )
         return {"run_id": run_id or "run_001"}
 
     def mark_recording(
-        self, kind: str, payload: Mapping[str, Any] | None = None
+        self,
+        kind: str,
+        payload: Mapping[str, Any] | None = None,
+        *,
+        expected_run_id: str | None = None,
     ) -> dict[str, Any]:
+        del kind, payload, expected_run_id
         return {"ok": True}
 
     def stop_recording(
@@ -609,7 +622,10 @@ class _ObsFakeSink:
         outcome_reason: str | None = None,
         tags_update: Mapping[str, str] | None = None,
         metadata_update: Mapping[str, Any] | None = None,
+        expected_run_id: str | None = None,
+        **_extra: Any,
     ) -> dict[str, Any]:
+        del outcome_reason, tags_update, metadata_update, expected_run_id, _extra
         return {"outcome": outcome}
 
     def servo_stats(self) -> ServoTelemetry:
@@ -774,23 +790,31 @@ class TestSessionSnapshotAndTraceScope:
         try:
             errors: list[Exception] = []
             stop_reader = threading.Event()
+            reader_started = threading.Event()
+            observed_ticks: list[int] = []
 
             def _ui_reader() -> None:
                 while not stop_reader.is_set():
                     try:
                         snap_inner = session.snapshot()
                         assert snap_inner.profile == FRANKA_WUJI_PROFILE.name
+                        observed_ticks.append(snap_inner.loop.ticks)
+                        reader_started.set()
                     except Exception as exc:  # pragma: no cover
                         errors.append(exc)
+                        reader_started.set()
                         break
 
             reader = threading.Thread(target=_ui_reader, daemon=True)
             reader.start()
+            assert reader_started.wait(timeout=1.0)
             for idx in range(20):
                 session.step(1.0 + idx * 0.016)
             stop_reader.set()
             reader.join(timeout=1.0)
+            assert not reader.is_alive()
             assert not errors
+            assert len(observed_ticks) >= 2
 
             snap = session.snapshot()
             assert snap.profile == FRANKA_WUJI_PROFILE.name

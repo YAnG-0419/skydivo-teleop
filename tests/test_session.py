@@ -36,6 +36,9 @@ from stator_teleop.session import SessionStats, TeleopSession
 cli_main_module = importlib.import_module("stator_teleop.cli.main")
 
 
+_UNSET: Any = object()
+
+
 class FakeControlSink:
     """In-memory ControlSink recording all calls for behavioral verification."""
 
@@ -99,9 +102,11 @@ class FakeControlSink:
     def acquire_lease(
         self,
         *,
+        resource: str = "body",
         mode: AcquireMode = "exclusive",
         stop_on_takeover: bool = True,
     ) -> int:
+        del resource
         self.lease_epoch += 1
         self.lease_held = True
         self.acquire_calls.append(
@@ -113,7 +118,8 @@ class FakeControlSink:
         )
         return self.lease_epoch
 
-    def release_lease(self) -> None:
+    def release_lease(self, *, resource: str = "body") -> None:
+        del resource
         self.lease_held = False
 
     def observe(
@@ -147,12 +153,28 @@ class FakeControlSink:
         *,
         run_id: str | None = None,
         collection_mode: str = "teleop",
-        task: str | None = None,
-        task_id: str | None = None,
-        operator_id: str | None = None,
+        task: str | None = _UNSET,
+        task_id: str | None = _UNSET,
+        operator_id: str | None = _UNSET,
         tags: Mapping[str, str] | None = None,
         metadata: Mapping[str, Any] | None = None,
+        traceparent: str | None = None,
+        episode_kind: Any = None,
+        contains_recovery: Any = None,
+        failure_mode: Any = None,
+        retention_policy: Any = None,
+        assignment_id: Any = None,
+        scene_id: Any = None,
     ) -> dict[str, Any]:
+        del (
+            traceparent,
+            episode_kind,
+            contains_recovery,
+            failure_mode,
+            retention_policy,
+            assignment_id,
+            scene_id,
+        )
         self._run_counter += 1
         effective_id = run_id or f"run_{self._run_counter:03d}"
         entry: dict[str, Any] = {
@@ -161,18 +183,23 @@ class FakeControlSink:
             "tags": dict(tags or {}),
             "metadata": dict(metadata or {}),
         }
-        if task is not None:
+        if task is not _UNSET:
             entry["task"] = task
-        if task_id is not None:
+        if task_id is not _UNSET:
             entry["task_id"] = task_id
-        if operator_id is not None:
+        if operator_id is not _UNSET:
             entry["operator_id"] = operator_id
         self.recording_starts.append(entry)
         return {"run_id": effective_id, "status": "recording"}
 
     def mark_recording(
-        self, kind: str, payload: Mapping[str, Any] | None = None
+        self,
+        kind: str,
+        payload: Mapping[str, Any] | None = None,
+        *,
+        expected_run_id: str | None = None,
     ) -> dict[str, Any]:
+        del expected_run_id
         entry = {"kind": kind, "payload": dict(payload or {})}
         self.recording_marks.append(entry)
         return {"ok": True}
@@ -184,7 +211,21 @@ class FakeControlSink:
         outcome_reason: str | None = None,
         tags_update: Mapping[str, str] | None = None,
         metadata_update: Mapping[str, Any] | None = None,
+        expected_run_id: str | None = None,
+        episode_kind: Any = None,
+        contains_recovery: Any = None,
+        failure_mode: Any = None,
+        retention_policy: Any = None,
+        assignment_id: Any = None,
     ) -> dict[str, Any]:
+        del (
+            expected_run_id,
+            episode_kind,
+            contains_recovery,
+            failure_mode,
+            retention_policy,
+            assignment_id,
+        )
         entry = {
             "outcome": outcome,
             "outcome_reason": outcome_reason,
@@ -1833,7 +1874,7 @@ def test_cli_run_forwards_task_operator_and_sidecar_metadata(
         == expected_sidecar
     )
 
-    # Omitting --task / --task-id / --operator-id omits them from recorder.start (older gateway compat)
+    # Omitting --task / --task-id / --operator-id omits them from start_recording (older gateway compat)
     compat_sink = FakeControlSink()
     monkeypatch.setattr(
         cli_main_module,
@@ -1907,7 +1948,7 @@ def test_sidecar_linkage_for_server_generated_and_explicit_run_ids(
         )
         assert Path(expected_gen).exists()
 
-        # 2. Explicit run_id: linked on both recorder.start metadata and recorder.stop metadata_update
+        # 2. Explicit run_id: linked on both start_recording metadata and stop_recording metadata_update
         session.start_episode(run_id="explicit_42")
         expected_exp = str((sidecar_dir / "explicit_42.jsonl").resolve())
         assert (
@@ -2110,13 +2151,19 @@ def test_recording_marker_failures_and_slow_rpc_never_crash_or_stall_loop() -> N
             self.fail_marks = False
 
         def mark_recording(
-            self, kind: str, payload: Mapping[str, Any] | None = None
+            self,
+            kind: str,
+            payload: Mapping[str, Any] | None = None,
+            *,
+            expected_run_id: str | None = None,
         ) -> dict[str, Any]:
             if self.mark_delay_s > 0.0:
                 time.sleep(self.mark_delay_s)
             if self.fail_marks:
                 raise RuntimeError(f"transient marker RPC failure for {kind}")
-            return super().mark_recording(kind, payload)
+            return super().mark_recording(
+                kind, payload, expected_run_id=expected_run_id
+            )
 
     sink = _SlowFailingMarkSink()
     arm_in = FakeArmInput()

@@ -278,7 +278,6 @@ def _try_get_preset_profile(name: str) -> EmbodimentProfile | None:
 
 def _cmd_check_station(args: argparse.Namespace) -> int:
     preset_profile = _try_get_preset_profile(args.profile)
-    action_sources: Any = None
     inspect_report: dict[str, Any] | None = None
     tls = _build_tls_settings(args)
     sink_kwargs: dict[str, Any] = {
@@ -314,15 +313,6 @@ def _cmd_check_station(args: argparse.Namespace) -> int:
                 raw_inspect = None
             if isinstance(raw_inspect, Mapping) and raw_inspect:
                 inspect_report = dict(raw_inspect)
-        if report.get("recorder_available"):
-            status_fn = getattr(sink, "status_recording", None)
-            if callable(status_fn):
-                try:
-                    status = status_fn()
-                except Exception:
-                    status = None
-                if isinstance(status, Mapping) and "action_sources" in status:
-                    action_sources = status["action_sources"]
 
     sidecar_enabled = bool(
         getattr(args, "sidecar_in_run_dir", True)
@@ -331,13 +321,11 @@ def _cmd_check_station(args: argparse.Namespace) -> int:
     warnings = check_cartesian_action_sources(
         profile,
         sidecar_enabled=sidecar_enabled,
-        action_sources=action_sources,
+        action_sources=None,
     )
     report.setdefault("profile", profile.name)
     report["warnings"] = warnings
     report["action_source_ok"] = not warnings
-    if action_sources is not None:
-        report["action_sources"] = action_sources
     if inspect_report is not None:
         if "active_leases" in inspect_report:
             report["active_leases"] = inspect_report["active_leases"]
@@ -565,11 +553,13 @@ def _cmd_run(args: argparse.Namespace) -> int:
     )
     cli_max_vel_raw = getattr(args, "max_target_velocity", None)
     cli_max_vel_scalar, cli_max_vel_vec = _parse_max_target_velocity(cli_max_vel_raw)
+    cli_joint_mode = getattr(args, "joint_mode", None)
     base_joint_cfg = JointArmMappingConfig(
         start_align_tol_rad=args.align_tol_rad,
         slew_rate_rad_s=args.slew_rate_rad_s,
+        input_timeout_s=arm_input_timeout_s,
         one_euro=base_one_euro,
-        mode=getattr(args, "joint_mode", "absolute"),
+        mode=cli_joint_mode or "absolute",
         max_target_velocity_rad_s=cli_max_vel_scalar,
         max_target_velocities_rad_s=cli_max_vel_vec,
     )
@@ -592,18 +582,24 @@ def _cmd_run(args: argparse.Namespace) -> int:
             if cli_max_vel_raw is None and gello_cfg.max_target_velocity is not None:
                 side_max_vel_scalar = 0.0
                 side_max_vel_vec = gello_cfg.max_target_velocity
+            side_mode = (
+                cli_joint_mode
+                if cli_joint_mode is not None
+                else (gello_cfg.mapping_mode or base_joint_cfg.mode)
+            )
             if (
                 gello_cfg.joint_sensitivity is not None
                 or gello_cfg.max_relative_delta is not None
                 or gello_cfg.filter_min_cutoff is not None
                 or gello_cfg.max_target_velocity is not None
+                or gello_cfg.mapping_mode is not None
             ):
                 joint_overrides[side] = JointArmMappingConfig(
                     start_align_tol_rad=base_joint_cfg.start_align_tol_rad,
                     slew_rate_rad_s=base_joint_cfg.slew_rate_rad_s,
                     input_timeout_s=base_joint_cfg.input_timeout_s,
                     one_euro=side_one_euro,
-                    mode=base_joint_cfg.mode,
+                    mode=side_mode,
                     joint_sensitivity=gello_cfg.joint_sensitivity,
                     max_relative_delta_rad=gello_cfg.max_relative_delta,
                     max_target_velocity_rad_s=side_max_vel_scalar,
@@ -638,6 +634,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
         ),
         joint_arm_mapping=base_joint_cfg,
         joint_arm_mapping_overrides=joint_overrides,
+        explicit_joint_mode=cli_joint_mode is not None,
         hand_retargeter=args.retargeter,
         hand_retargeter_overrides=retargeter_overrides,
         hand_retargeter_config=retargeter_config,
@@ -1356,8 +1353,11 @@ def build_parser() -> argparse.ArgumentParser:
     run_parser.add_argument(
         "--joint-mode",
         choices=("absolute", "relative"),
-        default="absolute",
-        help="Joint-space leader mapping mode: absolute or relative incremental (default: absolute).",
+        default=None,
+        help=(
+            "Joint-space leader mapping mode: absolute or relative incremental "
+            "(default: GELLO YAML mapping_mode if configured, else absolute)."
+        ),
     )
     run_parser.add_argument(
         "--joint-filter-cutoff",

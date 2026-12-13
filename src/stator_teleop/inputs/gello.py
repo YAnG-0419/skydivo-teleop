@@ -874,7 +874,6 @@ class DynamixelSdkBus:
         self._packet_handler = packet_handler
         self._owns_port = owns_port
         self._port_lock = port_lock if port_lock is not None else threading.Lock()
-        self._serial_timeout_s = timeout
         self._closed = False
         self._motor_ids: tuple[int, ...] = config.all_motor_ids
         self._comm_error_count: int = 0
@@ -1267,6 +1266,17 @@ class GelloArmInput:
                 cfg.side: cfg.filter_min_cutoff
                 for cfg in self._arms
                 if cfg.filter_min_cutoff is not None
+            }
+        )
+
+    @property
+    def side_mapping_mode(self) -> Mapping[ArmSide, JointMappingMode]:
+        """Configured per-side joint mapping mode (when present in YAML/config)."""
+        return MappingProxyType(
+            {
+                cfg.side: cfg.mapping_mode
+                for cfg in self._arms
+                if cfg.mapping_mode is not None
             }
         )
 

@@ -2,52 +2,25 @@
 
 Zero-ROS human teleoperation, input retargeting, and operator interaction layer for the Stator stack.
 
-`stator-teleop` runs on the operator host (Linux/macOS/Windows) as a pure-Python `uv` package and communicates with any `stator_control_server` workcell (physical robot or MuJoCo simulation) strictly over `stator.api.v1` gRPC.
+`stator-teleop` runs on the operator host (Linux/macOS) as a pure-Python `uv` package and communicates with any `stator_control_server` workcell (physical robot or MuJoCo simulation) strictly over `stator.api.v1` gRPC.
 
 ## Repository Boundaries
 
 ### In Scope
-- **Read-only human input adapters (`inputs/`)**: Pico VR (`xrobotoolkit_sdk`), AvatarEXO wireless Sharpa glove (`zenoh`), synthetic operator, and unified discrete triggers (USB foot pedal, keyboard, scripted triggers).
-- **Pure retargeting and incremental pose math (`mapping/`)**: OpenXR-to-`torso` basis transform, grip hysteresis, SE(3) One-Euro filter, anchor-based incremental Cartesian mapping, and 22-DOF Sharpa hand joint normalization.
-- **Session state machine & gRPC control sink (`session/`, `sink/`)**: Multi-resource `Lease` (`"body"`, `"recording"`) / `Takeover` management, clutch anchoring via `observe()`, `ServoSession` streaming, Bronze Medallion episode recording via typed `DataAcquisitionService`, and raw-input `teleop_input.jsonl` sidecar streaming via `StreamSidecar`.
+- **Read-only human input adapters (`inputs/`)**: Non-blocking operator arm, hand, and discrete trigger adapters.
+- **Pure retargeting and filtering math (`mapping/`)**: Frame transforms, SE(3)/joint filtering, incremental/joint arm mapping, and hand retargeters.
+- **Session FSM & gRPC control sink (`session/`, `sink/`)**: Multi-resource leasing, clutching/takeover, episode recording, and raw-input sidecar streaming.
 
-### Explicitly Out of Scope (Enforced by `plumb.toml`)
-- **Zero ROS 2**: Never import `rclpy`, `ros2_control`, `sensor_msgs`, or `geometry_msgs` (`TELEOP001`). Hardware bridges, controllers, collision avoidance, and watchdog stops live in `stator-workcell`.
-- **Zero ML / VLM / Perception**: Never import `torch`, `jax`, `transformers`, or perception models (`TELEOP002`). Autonomous orchestration and perception live in `stator-agent`.
-- **No bilateral force-feedback closed loops**: Input adapters are strictly read-only (`TELEOP003` forbids `*.haptic` / `*.force_control` imports). Sub-millisecond 500 Hz–1 kHz bilateral torque/haptic loops must run in C++ `ros2_control` controllers inside `stator-workcell`.
-- **Non-blocking control loop (`TELEOP011`)**: `poll()` and `step()` under `inputs/` and `session/` must never invoke blocking sleeps, serial/Dynamixel I/O, or blocking socket reads (enforced by [tools/teleop_rules.py](tools/teleop_rules.py) and `BackgroundPoller`).
-- **No hardware vendor SDK wrappers**: Low-level vendor drivers live in `litchi_hardware` or dedicated native SDKs (`litchi-glove-sdk`).
-
-## Internal Shearing Layers
-
-Imports flow strictly downward (enforced by `TELEOP004`–`TELEOP010` in [plumb.toml](plumb.toml)):
-
-```text
-L5  cli/        Thin CLI entry point (stator-teleop)
-L4  session/    TeleopSession FSM (clutch, takeover, episode recording)
-    sink/       StatorControlSink (stator-client gRPC) + raw-input sidecar
-L3  inputs/     Read-only InputAdapter & TriggerSource (pico, avatar_exo, pedal, synthetic)
-L2  mapping/    Pure SE(3) One-Euro, incremental pose map, Sharpa 22-DOF map
-L1  core/       Pure immutable domain types, configs, Tianji-Sharpa profile
-L0  _version.py Package version constant
-```
+### Explicitly Out of Scope
+- **ROS 2 & robot controllers**: Hardware bridges, controllers, collision avoidance, and watchdog stops live in `stator-workcell`.
+- **ML / VLM / Perception**: Autonomous orchestration, inference, and perception live in `stator-agent` and Plane 2 services.
+- **Bilateral force-feedback closed loops**: High-rate 500 Hz–1 kHz torque/haptic control loops live in C++ controllers inside `stator-workcell`.
 
 ## Supported Devices & Embodiments
 
-- **Embodiments (`stator-teleop list-profiles`)**:
-  - `tianji-sharpa`: Tianji dual-arm Cartesian (`servo_pose` in `torso`) + dual 22-DOF Sharpa hands (`servo_joint`).
-  - `tianji-wuji`: Tianji dual-arm Cartesian (`servo_pose` in `torso`) + dual 20-DOF Wuji Hand 2 hands (`servo_joint` in `rad` with Wuji Hand 2 URDF joint limits).
-  - `tron2a-wuji`: LimX Dynamics TRON2A dual-arm Cartesian (`servo_pose` in `base_Link` → `TCP_Link_L`/`TCP_Link_R`) + dual 20-DOF Wuji Hand 2 hands (`servo_joint` in `rad` with Wuji Hand 2 URDF joint limits; 54 active DOF; 2-DOF head is held fixed in Phase 1 and head teleop is deferred).
-  - `franka-sharpa`: Dual FR3 7-DOF joint-space (`servo_joint`) + dual 22-DOF Sharpa hands.
-  - `franka-wuji`: Dual FR3 7-DOF joint-space (`servo_joint`) + dual 20-DOF Wuji Hand 2 hands (`rad`).
-  - `franka-lsharpa-rg20`: Dual FR3 7-DOF joint-space (`servo_joint`) + left 22-DOF Sharpa (`rad`) + right 16-DOF Linker G20 (`normalized [0,1]`).
-  - `ur6-joint`: Dual UR 6-DOF joint-space (`servo_joint`).
-  - `ur5e-o30i` / `ur7e-o30i`: Dual UR5e/UR7e 6-DOF joint-space (`servo_joint`) + dual 20-DOF LinkerHand O30i (`normalized [0,1]`).
-  - `ur5e-left-o30i` / `ur5e-right-o30i`: Single-arm UR5e 6-DOF joint-space + single 20-DOF LinkerHand O30i.
-- **Arm Inputs**: Pico VR (`xrobotoolkit-sdk` via `--extra pico`, optional headset yaw heading calibration with `--pico-calibrate-heading`: right `A` calibrates, right `B` recalibrates), GELLO (`gello` / `gello-franka` 7-DOF & `gello-ur` 6-DOF read-only Dynamixel Protocol 2.0 with `BackgroundPoller`, startup torque-disable `TORQUE_ENABLE=0`, optional gripper channel, YAML calibration via `calibrate-gello`, and leader/follower alignment gate), Synthetic Cartesian & Joint operators.
-- **Hand Inputs**: AvatarEXO wireless Sharpa glove (`zenoh`), Manus MetaGlove (`litchi-hardware-manus` → 25-keypoint `HumanHandFrame`), Litchi self-developed glove (`litchi_glove_sdk` 21/25-keypoint → `HumanHandFrame`), Synthetic Sharpa & Synthetic Skeleton hands.
-- **Hand Retargeters (`stator-teleop list-devices`)**: `auto`, `sharpa-direct`, `direct-joint`, `sharpa-skeleton` (22-DOF rad), `wuji-skeleton` (20-DOF rad), `linker_g20-skeleton` (16-DOF `[0,1]`), `linker_o30i-skeleton` (20-DOF `[0,1]`).
-- **Trigger Sources**: PICO VR buttons (`--trigger pico`: `X=record_toggle`, `Y=episode_discard`), USB foot pedal (`evdev`), Keyboard, Scripted triggers (`CLUTCH_HOLD`, `CLUTCH_RELEASE`, `RECORD_TOGGLE`, `EPISODE_START`, `EPISODE_SUCCESS`, `EPISODE_DISCARD`, `TAKEOVER`, `STOP`, `MODE_NEXT`).
+- **Embodiments**: Run `uv run --frozen stator-teleop list-profiles` (or `--profile auto` for dynamic `Describe()` discovery).
+- **Devices & retargeters**: Run `uv run --frozen stator-teleop list-devices` for supported arm inputs, hand inputs, hand retargeters, and triggers.
+- **Operator controls**: PICO VR supports `--pico-calibrate-heading` (right `A`/`B`) and `--trigger pico` (`X=record_toggle`, `Y=episode_discard`); calibrate GELLO leader arms via `stator-teleop calibrate-gello`.
 
 ## Quickstart
 

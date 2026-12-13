@@ -192,7 +192,6 @@ class _BridgeTestSink:
         episode_uuid: str | None = "01945000-0000-7000-8000-000000000001",
         status_response: dict[str, Any] | None = None,
         capabilities_report: dict[str, Any] | None = None,
-        start_action_sources: Mapping[str, Any] | None = None,
     ) -> None:
         self._lock = threading.Lock()
         self.run_dir = run_dir
@@ -207,7 +206,7 @@ class _BridgeTestSink:
             if capabilities_report is not None
             else {"ok": True, "recorder_available": True, "issues": []}
         )
-        self.start_action_sources = start_action_sources
+        self.status_calls = 0
         self.sent_commands: list[TeleopCommand] = []
         self.stop_calls: list[dict[str, Any]] = []
         self.recording_marks: list[dict[str, Any]] = []
@@ -237,12 +236,17 @@ class _BridgeTestSink:
         return dict(self.capabilities_report)
 
     def acquire_lease(
-        self, *, mode: str = "exclusive", stop_on_takeover: bool = True
+        self,
+        *,
+        resource: str = "body",
+        mode: str = "exclusive",
+        stop_on_takeover: bool = True,
     ) -> int:
-        del mode, stop_on_takeover
+        del resource, mode, stop_on_takeover
         return 1
 
-    def release_lease(self) -> None:
+    def release_lease(self, *, resource: str = "body") -> None:
+        del resource
         return None
 
     def observe(
@@ -268,7 +272,7 @@ class _BridgeTestSink:
             self.stop_calls.append({"level": level, "groups": list(groups or ())})
 
     def list_tools(self) -> tuple[str, ...]:
-        return ("recorder.start", "recorder.mark", "recorder.stop", "recorder.status")
+        return ()
 
     def call_tool(
         self, name: str, payload: Mapping[str, Any] | None = None
@@ -296,6 +300,7 @@ class _BridgeTestSink:
         retention_policy: Any = None,
         assignment_id: Any = None,
         scene_id: Any = None,
+        traceparent: str | None = None,
     ) -> dict[str, Any]:
         del (
             collection_mode,
@@ -310,6 +315,7 @@ class _BridgeTestSink:
             retention_policy,
             assignment_id,
             scene_id,
+            traceparent,
         )
         res: dict[str, Any] = {
             "run_id": run_id or "run_control_001",
@@ -319,8 +325,6 @@ class _BridgeTestSink:
             res["run_dir"] = str(self.run_dir)
         if self.episode_uuid is not None:
             res["episode_uuid"] = self.episode_uuid
-        if self.start_action_sources is not None:
-            res["action_sources"] = dict(self.start_action_sources)
         return res
 
     def mark_recording(
@@ -904,19 +908,16 @@ def test_cli_check_station_cartesian_action_source_preflight(
     monkeypatch: pytest.MonkeyPatch, capsys: Any
 ) -> None:
     cli_main_module = importlib.import_module("stator_teleop.cli.main")
-    # 1. Sidecar disabled + workcell lacks ROS target_pose_topic -> warnings surfaced
-    sink_missing = _BridgeTestSink(
-        status_response={
-            "ok": True,
-            "recording": False,
-            "action_sources": {
-                "left_arm": {"active_mode": "cartesian_pose", "needs_sidecar": True},
-                "right_arm": {"active_mode": "cartesian_pose", "needs_sidecar": True},
-            },
-        }
-    )
+
+    # 1. Sidecar disabled on Cartesian profile -> conservative warnings without status_recording() RPC
+    sink_no_sidecar = _BridgeTestSink()
+
+    def _fail_status() -> dict[str, Any]:
+        raise AssertionError("check-station must not call status_recording()")
+
+    monkeypatch.setattr(sink_no_sidecar, "status_recording", _fail_status)
     monkeypatch.setattr(
-        cli_main_module, "StatorControlSink", lambda **_kw: sink_missing
+        cli_main_module, "StatorControlSink", lambda **_kw: sink_no_sidecar
     )
     rc = cli_main(
         [
@@ -930,40 +931,65 @@ def test_cli_check_station_cartesian_action_source_preflight(
     report = json.loads(capsys.readouterr().out)
     assert report["action_source_ok"] is False
     assert len(report["warnings"]) == 2
-    assert "action_sources" in report
+    assert "action_sources" not in report
 
-    # 2. Sidecar disabled + workcell declares ROS target_pose_topic -> clean
-    sink_ros = _BridgeTestSink(
-        status_response={
-            "ok": True,
-            "recording": False,
-            "action_sources": {
-                "left_arm": {"target_pose_topic": "/left_arm/target_pose"},
-                "right_arm": {"target_pose_topic": "/right_arm/target_pose"},
-            },
-        }
+    # 2. Sidecar enabled (default) -> clean
+    sink_default = _BridgeTestSink()
+    monkeypatch.setattr(sink_default, "status_recording", _fail_status)
+    monkeypatch.setattr(
+        cli_main_module, "StatorControlSink", lambda **_kw: sink_default
     )
-    monkeypatch.setattr(cli_main_module, "StatorControlSink", lambda **_kw: sink_ros)
-    rc2 = cli_main(
-        [
-            "check-station",
-            "--profile",
-            "tianji-sharpa",
-            "--no-sidecar-in-run-dir",
-        ]
-    )
+    rc2 = cli_main(["check-station", "--profile", "tianji-sharpa"])
     assert rc2 == 0
     report2 = json.loads(capsys.readouterr().out)
     assert report2["action_source_ok"] is True
     assert report2["warnings"] == []
+    assert "action_sources" not in report2
 
-    # 3. Sidecar enabled (default) -> clean even without workcell action_sources
-    sink_default = _BridgeTestSink()
-    monkeypatch.setattr(
-        cli_main_module, "StatorControlSink", lambda **_kw: sink_default
+
+class _StubControlTarget:
+    def control_status(self) -> dict[str, Any]:
+        return {"state": "execute"}
+
+    def request_hold(
+        self,
+        *,
+        reason: str | None = None,
+        request_id: str | None = None,
+        timeout_s: float = 5.0,
+    ) -> dict[str, Any]:
+        del reason, request_id, timeout_s
+        return {"state": "held"}
+
+    def request_resume(
+        self,
+        *,
+        reason: str | None = None,
+        request_id: str | None = None,
+    ) -> dict[str, Any]:
+        del reason, request_id
+        return {"state": "execute"}
+
+
+def test_session_control_bridge_rejects_non_loopback_tcp() -> None:
+    target = _StubControlTarget()
+    for bad_host in ("0.0.0.0", "192.0.2.1", "::", "example.com"):
+        with pytest.raises(ValueError, match="loopback"):
+            SessionControlBridge(target, tcp_address=(bad_host, 0))
+
+    # Loopback addresses are accepted
+    for ok_host in ("localhost", "127.0.0.1", "::1"):
+        bridge = SessionControlBridge(target, tcp_address=(ok_host, 0))
+        assert bridge.tcp_address == (ok_host, 0)
+
+
+def test_session_control_bridge_unix_unsupported_platform(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    bridge_mod = importlib.import_module("stator_teleop.session.control_bridge")
+    monkeypatch.setattr(bridge_mod, "_ThreadingUnixHTTPServer", None)
+    bridge = SessionControlBridge(
+        _StubControlTarget(), socket_path=tmp_path / "control.sock"
     )
-    rc3 = cli_main(["check-station", "--profile", "tianji-sharpa"])
-    assert rc3 == 0
-    report3 = json.loads(capsys.readouterr().out)
-    assert report3["action_source_ok"] is True
-    assert report3["warnings"] == []
+    with pytest.raises(RuntimeError, match="Unix domain sockets are not supported"):
+        bridge.start()

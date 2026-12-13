@@ -136,11 +136,14 @@ def _keyword_value(call: ast.Call, name: str) -> ast.expr | None:
 
 
 def _expr_has_nonblocking_flag(expr: ast.expr) -> bool:
-    for node in ast.walk(expr):
-        if isinstance(node, ast.Name) and node.id in _NONBLOCKING_FLAG_NAMES:
-            return True
-        if isinstance(node, ast.Attribute) and node.attr in _NONBLOCKING_FLAG_NAMES:
-            return True
+    if isinstance(expr, ast.Name):
+        return expr.id in _NONBLOCKING_FLAG_NAMES
+    if isinstance(expr, ast.Attribute):
+        return expr.attr in _NONBLOCKING_FLAG_NAMES
+    if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.BitOr):
+        return _expr_has_nonblocking_flag(expr.left) or _expr_has_nonblocking_flag(
+            expr.right
+        )
     return False
 
 
@@ -256,7 +259,7 @@ def _check_call(
         flags_kw = _keyword_value(call, "flags")
         if flags_kw is not None and _expr_has_nonblocking_flag(flags_kw):
             return None
-        if any(_expr_has_nonblocking_flag(arg) for arg in call.args):
+        if len(call.args) >= 2 and _expr_has_nonblocking_flag(call.args[1]):
             return None
         return (
             f"blocking recv call '{display}()' without non-blocking flag or "

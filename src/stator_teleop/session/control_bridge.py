@@ -10,6 +10,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from datetime import UTC, datetime
 import http.server
+import ipaddress
 import json
 import logging
 import math
@@ -56,23 +57,27 @@ class SessionControlTarget(Protocol):
     ) -> dict[str, Any]: ...
 
 
-class _ThreadingUnixHTTPServer(
-    socketserver.ThreadingMixIn, socketserver.UnixStreamServer
-):
-    daemon_threads = True
-    allow_reuse_address = True
+if hasattr(socketserver, "UnixStreamServer"):
 
-    def __init__(
-        self,
-        server_address: str,
-        handler_cls: type[http.server.BaseHTTPRequestHandler],
-        *,
-        target: SessionControlTarget,
-        default_hold_timeout_s: float,
-    ) -> None:
-        self.control_target = target
-        self.default_hold_timeout_s = default_hold_timeout_s
-        super().__init__(server_address, handler_cls)
+    class _ThreadingUnixHTTPServer(
+        socketserver.ThreadingMixIn, socketserver.UnixStreamServer
+    ):
+        daemon_threads = True
+        allow_reuse_address = True
+
+        def __init__(
+            self,
+            server_address: str,
+            handler_cls: type[http.server.BaseHTTPRequestHandler],
+            *,
+            target: SessionControlTarget,
+            default_hold_timeout_s: float,
+        ) -> None:
+            self.control_target = target
+            self.default_hold_timeout_s = default_hold_timeout_s
+            super().__init__(server_address, handler_cls)
+else:
+    _ThreadingUnixHTTPServer = None  # type: ignore[assignment,misc]
 
 
 class _ThreadingTCPHTTPServer(http.server.ThreadingHTTPServer):
@@ -101,7 +106,7 @@ class _SessionControlRequestHandler(http.server.BaseHTTPRequestHandler):
             return str(addr[0])
         return "unix"
 
-    def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+    def log_message(self, format: str, *args: Any) -> None:
         logger.debug("control_bridge %s - " + format, self.address_string(), *args)
 
     def _control_target(self) -> SessionControlTarget:
@@ -170,7 +175,7 @@ class _SessionControlRequestHandler(http.server.BaseHTTPRequestHandler):
             return 0.0, "field 'timeout_s' must be finite and > 0"
         return timeout, None
 
-    def do_GET(self) -> None:  # noqa: N802
+    def do_GET(self) -> None:
         path = urlsplit(self.path).path
         if path == "/v1/session/status":
             try:
@@ -220,7 +225,7 @@ class _SessionControlRequestHandler(http.server.BaseHTTPRequestHandler):
             },
         )
 
-    def do_POST(self) -> None:  # noqa: N802
+    def do_POST(self) -> None:
         path = urlsplit(self.path).path
         if path == "/v1/session/status":
             self._send_json(
@@ -402,6 +407,19 @@ class SessionControlBridge:
     ) -> None:
         if (socket_path is None) == (tcp_address is None):
             raise ValueError("Provide exactly one of socket_path or tcp_address")
+        if tcp_address is not None:
+            host = str(tcp_address[0]).strip()
+            if host.lower() != "localhost":
+                try:
+                    addr = ipaddress.ip_address(host)
+                except ValueError as exc:
+                    raise ValueError(
+                        f"tcp_address host must be loopback ('localhost' or loopback IP), got {host!r}"
+                    ) from exc
+                if not addr.is_loopback:
+                    raise ValueError(
+                        f"tcp_address host must be loopback ('localhost' or loopback IP), got {host!r}"
+                    )
         if (
             isinstance(socket_mode, bool)
             or not isinstance(socket_mode, int)
@@ -451,6 +469,10 @@ class SessionControlBridge:
                 return
             server: _ThreadingUnixHTTPServer | _ThreadingTCPHTTPServer
             if self._socket_path is not None:
+                if _ThreadingUnixHTTPServer is None:
+                    raise RuntimeError(
+                        "Unix domain sockets are not supported on this platform"
+                    )
                 self._socket_path.parent.mkdir(parents=True, exist_ok=True)
                 _remove_stale_socket(self._socket_path)
                 server = _ThreadingUnixHTTPServer(

@@ -98,12 +98,15 @@ class _FakeUrO30iSink:
     def acquire_lease(
         self,
         *,
+        resource: str = "body",
         mode: AcquireMode = "exclusive",
         stop_on_takeover: bool = True,
     ) -> int:
+        del resource, mode, stop_on_takeover
         return 1
 
-    def release_lease(self) -> None:
+    def release_lease(self, *, resource: str = "body") -> None:
+        del resource
         return None
 
     def observe(
@@ -138,12 +141,20 @@ class _FakeUrO30iSink:
         collection_mode: str = "teleop",
         tags: Mapping[str, str] | None = None,
         metadata: Mapping[str, Any] | None = None,
+        traceparent: str | None = None,
+        **_extra: Any,
     ) -> dict[str, Any]:
+        del collection_mode, tags, metadata, traceparent, _extra
         return {"run_id": run_id or "run_001", "status": "recording"}
 
     def mark_recording(
-        self, kind: str, payload: Mapping[str, Any] | None = None
+        self,
+        kind: str,
+        payload: Mapping[str, Any] | None = None,
+        *,
+        expected_run_id: str | None = None,
     ) -> dict[str, Any]:
+        del kind, payload, expected_run_id
         return {"ok": True}
 
     def stop_recording(
@@ -153,7 +164,10 @@ class _FakeUrO30iSink:
         outcome_reason: str | None = None,
         tags_update: Mapping[str, str] | None = None,
         metadata_update: Mapping[str, Any] | None = None,
+        expected_run_id: str | None = None,
+        **_extra: Any,
     ) -> dict[str, Any]:
+        del outcome_reason, tags_update, metadata_update, expected_run_id, _extra
         return {"status": "stopped", "outcome": outcome}
 
     def close(self) -> None:

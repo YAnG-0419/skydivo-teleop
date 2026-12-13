@@ -457,6 +457,7 @@ class CleanInput:
         self._ev.wait(timeout=0.0)
         self._sock.recv_multipart(flags=zmq.NOBLOCK)
         self._sock.recv(1024, socket.MSG_DONTWAIT)
+        self._sock.recv(1024, socket.MSG_PEEK | socket.MSG_DONTWAIT)
         self._sock.recv_frame(timeout_s=0.0)
         label = ",".join(["a", "b"])
         raw = b"".join([b"x"])
@@ -475,3 +476,27 @@ class CleanInput:
         assert result.diagnostics == ()
         stats = {s.rule_id: s for s in result.rule_stats}
         assert stats["teleop.nonblocking_poll_step"].files_inspected == 1
+
+    def test_rejects_masked_or_misplaced_nonblocking_flags(
+        self, tmp_path: Path
+    ) -> None:
+        tricky_input = """
+from __future__ import annotations
+import socket
+
+
+class TrickyInput:
+    def poll(self, now_s: float) -> dict:
+        self._sock.recv(1024, 0 & socket.MSG_DONTWAIT)
+        self._sock.recv(1024, flags=0 & socket.MSG_DONTWAIT)
+        self._sock.recv(socket.MSG_DONTWAIT)
+        self._sock.recv(1024, 0, socket.MSG_DONTWAIT)
+        return {}
+""".lstrip()
+
+        result = _run_teleop011_on_tmp_repo(
+            tmp_path,
+            {"src/stator_teleop/inputs/tricky_input.py": tricky_input},
+        )
+        teleop011_diags = [d for d in result.diagnostics if d.code == "TELEOP011"]
+        assert len(teleop011_diags) == 4

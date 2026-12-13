@@ -118,6 +118,7 @@ class SessionConfig:
     joint_arm_mapping_overrides: Mapping[ArmSide, JointArmMappingConfig] = field(
         default_factory=dict
     )
+    explicit_joint_mode: bool = False
     hand_retargeter: str = "auto"
     hand_retargeter_overrides: Mapping[ArmSide, str] = field(default_factory=dict)
     hand_retargeter_config: Mapping[str, Any] = field(default_factory=dict)

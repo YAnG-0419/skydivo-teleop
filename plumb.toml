@@ -9,6 +9,7 @@ type = "python.forbid_imports"
 include_globs = ["src/stator_teleop/**/*.py"]
 forbidden_prefixes = [
     "rclpy",
+    "ros2_control",
     "ros2cli",
     "rosbag2_py",
     "sensor_msgs",
@@ -82,8 +83,11 @@ fix_hint = "Extract shared data types into stator_teleop.core to break the impor
 id = "teleop.layer0_version"
 code = "TELEOP005"
 type = "python.forbid_imports"
+src_root = "src"
 include_globs = ["src/stator_teleop/_version.py"]
-forbidden_prefixes = ["stator_teleop", "stator", "numpy", "yaml"]
+allow_only_stdlib = true
+allowed_prefixes = []
+ignore_type_checking = false
 description = "Layer 0 (_version.py) must have zero internal or third-party imports."
 fix_hint = "Keep src/stator_teleop/_version.py limited to literal version strings."
 
@@ -91,22 +95,25 @@ fix_hint = "Keep src/stator_teleop/_version.py limited to literal version string
 id = "teleop.layer1_core"
 code = "TELEOP006"
 type = "python.forbid_imports"
+src_root = "src"
 include_globs = ["src/stator_teleop/core/**/*.py"]
-forbidden_prefixes = [
-    "stator_teleop.mapping",
-    "stator_teleop.inputs",
-    "stator_teleop.sink",
-    "stator_teleop.session",
-    "stator_teleop.cli",
-    "stator.client",
-    "grpc",
-    "zenoh",
-    "evdev",
-    "xrobotoolkit_sdk",
-    "litchi_hardware",
-    "dynamixel_sdk",
-    "serial",
+allow_only_stdlib = true
+allowed_prefixes = [
+    "stator_teleop.core",
+    "numpy",
 ]
+forbidden_prefixes = [
+    "socket",
+    "subprocess",
+    "http",
+    "urllib",
+    "ssl",
+    "asyncio",
+    "multiprocessing",
+    "select",
+    "selectors",
+]
+ignore_type_checking = false
 description = "Layer 1 (core/) must stay pure domain types/config with zero I/O or gRPC imports."
 fix_hint = "Move math to stator_teleop.mapping, device I/O to stator_teleop.inputs, or gRPC calls to stator_teleop.sink."
 
@@ -114,21 +121,26 @@ fix_hint = "Move math to stator_teleop.mapping, device I/O to stator_teleop.inpu
 id = "teleop.layer2_mapping"
 code = "TELEOP007"
 type = "python.forbid_imports"
+src_root = "src"
 include_globs = ["src/stator_teleop/mapping/**/*.py"]
-forbidden_prefixes = [
-    "stator_teleop.inputs",
-    "stator_teleop.sink",
-    "stator_teleop.session",
-    "stator_teleop.cli",
-    "stator.client",
-    "grpc",
-    "zenoh",
-    "evdev",
-    "xrobotoolkit_sdk",
-    "litchi_hardware",
-    "dynamixel_sdk",
-    "serial",
+allow_only_stdlib = true
+allowed_prefixes = [
+    "stator_teleop.core",
+    "stator_teleop.mapping",
+    "numpy",
 ]
+forbidden_prefixes = [
+    "socket",
+    "subprocess",
+    "http",
+    "urllib",
+    "ssl",
+    "asyncio",
+    "multiprocessing",
+    "select",
+    "selectors",
+]
+ignore_type_checking = false
 description = "Layer 2 (mapping/) must stay pure math/retargeting depending only on core and numpy."
 fix_hint = "Move device adapters to stator_teleop.inputs or gRPC control calls to stator_teleop.sink."
 
@@ -136,6 +148,7 @@ fix_hint = "Move device adapters to stator_teleop.inputs or gRPC control calls t
 id = "teleop.layer3_inputs"
 code = "TELEOP008"
 type = "python.forbid_imports"
+src_root = "src"
 include_globs = ["src/stator_teleop/inputs/**/*.py"]
 forbidden_prefixes = [
     "stator_teleop.sink",
@@ -144,6 +157,7 @@ forbidden_prefixes = [
     "stator.client",
     "grpc",
 ]
+ignore_type_checking = false
 description = "Layer 3 (inputs/) must remain read-only input adapters decoupled from stator-client sinks and session orchestration."
 fix_hint = "Return core input frames/events from stator_teleop.inputs and wire robot dispatch inside stator_teleop.session."
 
@@ -151,12 +165,14 @@ fix_hint = "Return core input frames/events from stator_teleop.inputs and wire r
 id = "teleop.layer4_sink_no_session"
 code = "TELEOP009"
 type = "python.forbid_imports"
+src_root = "src"
 include_globs = ["src/stator_teleop/sink/**/*.py"]
 forbidden_prefixes = [
     "stator_teleop.inputs",
     "stator_teleop.session",
     "stator_teleop.cli",
 ]
+ignore_type_checking = false
 description = "Layer 4 (sink/) must not depend on inputs, session, or cli."
 fix_hint = "Accept core target types in stator_teleop.sink and keep orchestration in stator_teleop.session."
 
@@ -164,12 +180,31 @@ fix_hint = "Accept core target types in stator_teleop.sink and keep orchestratio
 id = "teleop.layer4_session_no_cli"
 code = "TELEOP010"
 type = "python.forbid_imports"
+src_root = "src"
 include_globs = ["src/stator_teleop/session/**/*.py"]
 forbidden_prefixes = [
     "stator_teleop.cli",
 ]
+ignore_type_checking = false
 description = "Layer 4 (session/) must not depend on cli/."
 fix_hint = "Pass parsed configuration objects from stator_teleop.cli into stator_teleop.session."
+
+[[rules]]
+id = "teleop.single_transport_boundary"
+code = "TELEOP012"
+type = "python.forbid_imports"
+src_root = "src"
+include_globs = ["src/stator_teleop/**/*.py"]
+exclude_globs = ["src/stator_teleop/sink/stator_sink.py"]
+forbidden_prefixes = [
+    "stator.client",
+    "stator.api",
+    "grpc",
+]
+ignore_type_checking = false
+description = "All gRPC and stator.client transport imports must stay isolated inside sink/stator_sink.py."
+rationale = "Keeping a single transport boundary prevents bypassing StatorControlSink lease, servo, and recording contracts."
+fix_hint = "Route robot control, observation, and recording through StatorControlSink (src/stator_teleop/sink/stator_sink.py)."
 
 [[rules]]
 id = "teleop.nonblocking_poll_step"

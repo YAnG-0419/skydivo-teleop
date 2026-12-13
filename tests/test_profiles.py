@@ -83,12 +83,15 @@ class _FakeJointHandSink:
     def acquire_lease(
         self,
         *,
+        resource: str = "body",
         mode: AcquireMode = "exclusive",
         stop_on_takeover: bool = True,
     ) -> int:
+        del resource, mode, stop_on_takeover
         return 1
 
-    def release_lease(self) -> None:
+    def release_lease(self, *, resource: str = "body") -> None:
+        del resource
         return None
 
     def observe(
@@ -123,12 +126,20 @@ class _FakeJointHandSink:
         collection_mode: str = "teleop",
         tags: Mapping[str, str] | None = None,
         metadata: Mapping[str, Any] | None = None,
+        traceparent: str | None = None,
+        **_extra: Any,
     ) -> dict[str, Any]:
+        del collection_mode, tags, metadata, traceparent, _extra
         return {"run_id": run_id or "run_001", "status": "recording"}
 
     def mark_recording(
-        self, kind: str, payload: Mapping[str, Any] | None = None
+        self,
+        kind: str,
+        payload: Mapping[str, Any] | None = None,
+        *,
+        expected_run_id: str | None = None,
     ) -> dict[str, Any]:
+        del kind, payload, expected_run_id
         return {"ok": True}
 
     def stop_recording(
@@ -138,7 +149,10 @@ class _FakeJointHandSink:
         outcome_reason: str | None = None,
         tags_update: Mapping[str, str] | None = None,
         metadata_update: Mapping[str, Any] | None = None,
+        expected_run_id: str | None = None,
+        **_extra: Any,
     ) -> dict[str, Any]:
+        del outcome_reason, tags_update, metadata_update, expected_run_id, _extra
         return {"status": "stopped", "outcome": outcome}
 
     def close(self) -> None:
@@ -603,3 +617,45 @@ def test_cli_build_arm_input_passes_profile_for_gello_franka_and_preserves_yaml_
         assert isinstance(yaml_arm, GelloArmInput)
         assert list(yaml_arm.arm_configs) == ["left"]
         assert yaml_arm.arm_configs["left"].port == "/dev/ttyUSB4"
+
+
+_EXPECTED_HAND_MODEL_SPEC: dict[str, tuple[int, str]] = {
+    "sharpa": (22, "rad"),
+    "wuji": (20, "rad"),
+    "linker_g20": (16, "normalized"),
+    "linker_o30i": (20, "normalized"),
+    "dm_gripper": (1, "rad"),
+}
+
+
+@pytest.mark.parametrize("profile", list(PROFILES.values()), ids=list(PROFILES))
+def test_builtin_profile_invariants(profile: Any) -> None:
+    """M07: Every built-in EmbodimentProfile satisfies structural and DOF/unit invariants."""
+    assert profile.name in PROFILES
+    assert PROFILES[profile.name] is profile
+
+    all_groups = profile.all_groups()
+    assert len(all_groups) == len(set(all_groups)), (
+        f"Duplicate motion group names in profile {profile.name!r}: {all_groups}"
+    )
+
+    for key, arm in profile.arms.items():
+        assert arm.side == key
+        if arm.control_space == "joint":
+            assert len(arm.joint_names) > 0
+            assert len(arm.joint_names) == len(set(arm.joint_names))
+            if arm.joint_limits:
+                assert len(arm.joint_limits) == len(arm.joint_names)
+                assert all(lo <= hi for lo, hi in arm.joint_limits)
+
+    for key, hand in profile.hands.items():
+        assert hand.side == key
+        assert len(hand.canonical_joints) == len(set(hand.canonical_joints))
+        assert len(hand.home_positions) == len(hand.canonical_joints)
+        if hand.joint_limits:
+            assert len(hand.joint_limits) == len(hand.canonical_joints)
+            assert all(lo <= hi for lo, hi in hand.joint_limits)
+        assert hand.hand_model in _EXPECTED_HAND_MODEL_SPEC
+        expected_dof, expected_unit = _EXPECTED_HAND_MODEL_SPEC[hand.hand_model]
+        assert len(hand.canonical_joints) == expected_dof
+        assert hand.unit == expected_unit
