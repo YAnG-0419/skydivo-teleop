@@ -810,6 +810,7 @@ class TestSessionSnapshotAndTraceScope:
             assert reader_started.wait(timeout=1.0)
             for idx in range(20):
                 session.step(1.0 + idx * 0.016)
+            assert session.flush_recording_ops(timeout_s=2.0)
             stop_reader.set()
             reader.join(timeout=1.0)
             assert not reader.is_alive()

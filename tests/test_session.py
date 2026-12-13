@@ -604,13 +604,15 @@ def test_episode_lifecycle_discard_then_success_with_jsonl_sidecar(
         "left": _make_hand_sample("left", offset=0.05),
     }
 
-    # Episode 1: start -> clutch_hold -> mode_next -> discard.
+    # Episode 1: start -> flush off-tick recording worker -> clutch_hold -> mode_next -> discard.
     trig.emit(TriggerEvent(kind="episode_start", stamp_s=1.0, source="pedal"))
-    trig.emit(TriggerEvent(kind="clutch_hold", stamp_s=1.0, source="pedal"))
-    cmd1 = session.step(1.0)
-    assert cmd1 is not None
+    session.step(1.0)
+    assert session.flush_recording_ops(timeout_s=2.0)
     assert session.recording_active
     assert session.active_run_id == "run_001"
+    trig.emit(TriggerEvent(kind="clutch_hold", stamp_s=1.01, source="pedal"))
+    cmd1 = session.step(1.01)
+    assert cmd1 is not None
     assert sink.recording_starts[0]["metadata"]["input_devices"] == {
         "arm": "pico_sim",
         "hand": "exo_sim",
@@ -621,6 +623,7 @@ def test_episode_lifecycle_discard_then_success_with_jsonl_sidecar(
     trig.emit(TriggerEvent(kind="mode_next", stamp_s=1.02, source="kb"))
     trig.emit(TriggerEvent(kind="episode_discard", stamp_s=1.02, source="pedal"))
     session.step(1.02)
+    assert session.flush_recording_ops(timeout_s=2.0)
 
     assert not session.recording_active
     assert session.sidecar is None
@@ -633,11 +636,13 @@ def test_episode_lifecycle_discard_then_success_with_jsonl_sidecar(
     # Episode 2: start -> step -> success.
     trig.emit(TriggerEvent(kind="episode_start", stamp_s=1.04, source="pedal"))
     session.step(1.04)
+    assert session.flush_recording_ops(timeout_s=2.0)
     assert session.recording_active
     assert session.active_run_id == "run_002"
 
     trig.emit(TriggerEvent(kind="episode_success", stamp_s=1.06, source="pedal"))
     session.step(1.06)
+    assert session.flush_recording_ops(timeout_s=2.0)
 
     assert not session.recording_active
     assert session.stats.episodes_started == 2
@@ -1052,6 +1057,7 @@ def test_start_clutched_per_arm_clutch_hand_hold_and_record_toggle(
         TriggerEvent(kind="record_toggle", stamp_s=1.05, source="usb_pedal")
     )
     assert session.step(1.05) is None
+    assert session.flush_recording_ops(timeout_s=2.0)
     assert session.recording_active is True
     assert session.stats.episodes_started == 1
 
@@ -1149,6 +1155,7 @@ def test_start_clutched_per_arm_clutch_hand_hold_and_record_toggle(
         TriggerEvent(kind="record_toggle", stamp_s=1.45, source="usb_pedal")
     )
     session.step(1.45)
+    assert session.flush_recording_ops(timeout_s=2.0)
     assert session.recording_active is False
     assert session.stats.episodes_completed == 1
     assert sink.recording_stops[-1]["outcome"] == "success"
@@ -2224,5 +2231,142 @@ def test_recording_marker_failures_and_slow_rpc_never_crash_or_stall_loop() -> N
             "Marker clutch_paused failed" in ev.message
             for ev in session.snapshot().events
         )
+    finally:
+        session.close()
+
+
+def test_f5_step_never_blocks_on_recording_start_stop_and_drain(
+    tmp_path: Path,
+) -> None:
+    """F5: Episode start/stop RPCs and sidecar drains run off-tick on RecordingCoordinator."""
+    import time
+
+    class _SlowRecordingSink(FakeControlSink):
+        def __init__(self) -> None:
+            super().__init__()
+            self.start_delay_s = 0.25
+            self.stop_delay_s = 0.25
+
+        def start_recording(self, **kwargs: Any) -> dict[str, Any]:
+            time.sleep(self.start_delay_s)
+            return super().start_recording(**kwargs)
+
+        def stop_recording(self, **kwargs: Any) -> dict[str, Any]:
+            time.sleep(self.stop_delay_s)
+            return super().stop_recording(**kwargs)
+
+    sink = _SlowRecordingSink()
+    arm_in = FakeArmInput()
+    trig = FakeTriggerSource()
+    arm_in.samples = {
+        "left": ArmInputSample(
+            "left", Pose("torso", 0.0, 0.0, 0.0), gripped=True, stamp_s=1.0
+        )
+    }
+    session = TeleopSession(
+        TIANJI_SHARPA_PROFILE,
+        SessionConfig(
+            rate_hz=60.0,
+            require_grip=True,
+            recording=RecordingConfig(enabled=False, sidecar_dir=tmp_path / "sc"),
+        ),
+        sink,
+        arm_input=arm_in,
+        triggers=(trig,),
+    )
+    session.start()
+    try:
+        # 1. Slow 250ms start_recording RPC must not block step()
+        trig.emit(TriggerEvent(kind="episode_start", stamp_s=1.0, source="pedal"))
+        t0 = time.perf_counter()
+        cmd = session.step(1.0)
+        start_elapsed = time.perf_counter() - t0
+        assert cmd is not None
+        assert start_elapsed < 0.05, (
+            f"step() stalled on episode_start RPC: {start_elapsed:.3f}s"
+        )
+        assert session.flush_recording_ops(timeout_s=2.0)
+        assert session.recording_active is True
+
+        # 2. Slow 250ms stop_recording + drain must not block step()
+        trig.emit(TriggerEvent(kind="episode_success", stamp_s=1.05, source="pedal"))
+        arm_in.samples = {
+            "left": ArmInputSample(
+                "left", Pose("torso", 0.01, 0.0, 0.0), gripped=True, stamp_s=1.05
+            )
+        }
+        t1 = time.perf_counter()
+        cmd2 = session.step(1.05)
+        stop_elapsed = time.perf_counter() - t1
+        assert cmd2 is not None
+        assert stop_elapsed < 0.05, (
+            f"step() stalled on episode_success RPC: {stop_elapsed:.3f}s"
+        )
+        assert session.flush_recording_ops(timeout_s=2.0)
+        assert session.recording_active is False
+        assert session.stats.episodes_completed == 1
+    finally:
+        session.close()
+
+
+def test_f5_request_hold_and_close_cancel_stalled_servo_lock_free() -> None:
+    """F5: Lock-free cancel_servo() unblocks a stalled send_servo() on hold and shutdown."""
+    import threading
+    import time
+
+    from stator.core.errors import StatorTransportError
+
+    class _StallableServoSink(FakeControlSink):
+        def __init__(self) -> None:
+            super().__init__()
+            self.send_started = threading.Event()
+            self.cancelled = threading.Event()
+            self.cancel_calls = 0
+
+        def send_servo(self, command: TeleopCommand) -> None:
+            del command
+            self.send_started.set()
+            if self.cancelled.wait(timeout=2.0):
+                raise StatorTransportError("StreamExecute stream cancelled")
+            raise TimeoutError("servo send was never cancelled")
+
+        def cancel_servo(self, *, only_if_in_flight: bool = False) -> None:
+            del only_if_in_flight
+            self.cancel_calls += 1
+            self.cancelled.set()
+
+    sink = _StallableServoSink()
+    arm_in = FakeArmInput()
+    arm_in.samples = {
+        "left": ArmInputSample(
+            "left", Pose("torso", 0.0, 0.0, 0.0), gripped=True, stamp_s=1.0
+        )
+    }
+    session = TeleopSession(
+        TIANJI_SHARPA_PROFILE,
+        SessionConfig(require_grip=True),
+        sink,
+        arm_input=arm_in,
+    )
+    session.start()
+    try:
+        step_done = threading.Event()
+
+        def _run_step() -> None:
+            session.step(1.0)
+            step_done.set()
+
+        th = threading.Thread(target=_run_step, daemon=True)
+        th.start()
+        assert sink.send_started.wait(timeout=1.0)
+
+        # request_hold() from an external thread cancels the stalled servo immediately
+        t0 = time.perf_counter()
+        session.request_hold(reason="e_stop_test", timeout_s=0.05)
+        assert step_done.wait(timeout=1.0)
+        elapsed = time.perf_counter() - t0
+        th.join(timeout=1.0)
+        assert sink.cancel_calls >= 1
+        assert elapsed < 0.5
     finally:
         session.close()

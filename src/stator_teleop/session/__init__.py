@@ -6,7 +6,9 @@ from .control_bridge import (
     SessionControlTarget,
 )
 from .hold import HoldApplyRequest, HoldController, HoldState, MotionState
-from .session import SessionStats, TeleopSession
+from .recording import RecordingCoordinator, RecordingErrorEvent
+from .session import TeleopSession
+from .telemetry import SessionStats, SessionTelemetry
 
 __all__ = [
     "DEFAULT_HOLD_TIMEOUT_S",
@@ -17,8 +19,11 @@ __all__ = [
     "HoldController",
     "HoldState",
     "MotionState",
+    "RecordingCoordinator",
+    "RecordingErrorEvent",
     "SessionControlBridge",
     "SessionControlTarget",
     "SessionStats",
+    "SessionTelemetry",
     "TeleopSession",
 ]

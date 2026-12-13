@@ -1138,6 +1138,7 @@ def test_session_reconnect_orphan_recording_cleanup(tmp_path: Path) -> None:
         assert _wait_step_until(
             session, lambda: session.connection_state == "connected", tick_s=1.1
         )
+        assert session.flush_recording_ops(timeout_s=2.0)
         assert sink.status_calls == 1
         assert len(sink.recording_stops) == 1
         assert sink.recording_stops[0]["outcome"] == "aborted"
@@ -1175,6 +1176,7 @@ def test_session_reconnect_orphan_recording_cleanup(tmp_path: Path) -> None:
         assert _wait_step_until(
             session, lambda: session.connection_state == "connected", tick_s=2.1
         )
+        assert session.flush_recording_ops(timeout_s=2.0)
         assert sink.status_calls == 2
         assert len(sink.recording_stops) == 1  # untouched!
     finally:

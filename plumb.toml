@@ -219,6 +219,22 @@ rationale = "Control-loop ticks must remain strictly non-blocking so slow or sta
 fix_hint = "Move blocking device I/O or waits into BackgroundPoller (src/stator_teleop/inputs/background.py) started in start() and read poller.snapshot() inside poll()."
 
 [[rules]]
+id = "teleop.hot_tick_isolation"
+code = "TELEOP013"
+type = "python.forbid_imports"
+src_root = "src"
+include_globs = ["src/stator_teleop/session/tick.py"]
+forbidden_prefixes = [
+    "stator_teleop.session.recording",
+    "stator_teleop.session.control_bridge",
+    "http",
+]
+ignore_type_checking = false
+description = "Keep hot 60 Hz session/tick.py decoupled from blocking recording/sidecar drains and HTTP control bridge."
+rationale = "Shearing-layer isolation prevents slow recording RPCs or HTTP bridge internals from creeping back into the hot control tick."
+fix_hint = "Enqueue recording intents through RecordingCoordinator off-tick instead of importing session.recording in session/tick.py."
+
+[[rules]]
 id = "docs.broken_links"
 code = "DOC001"
 type = "docs.broken_links"
