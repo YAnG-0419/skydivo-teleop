@@ -1,3 +1,4 @@
+from .connection import ConnectionSupervisor, ConnectResult
 from .control_bridge import (
     DEFAULT_HOLD_TIMEOUT_S,
     SESSION_CONTROL_SCHEMA_VERSION,
@@ -10,6 +11,8 @@ from .session import SessionStats, TeleopSession, check_cartesian_action_sources
 __all__ = [
     "DEFAULT_HOLD_TIMEOUT_S",
     "SESSION_CONTROL_SCHEMA_VERSION",
+    "ConnectResult",
+    "ConnectionSupervisor",
     "HoldApplyRequest",
     "HoldController",
     "HoldState",

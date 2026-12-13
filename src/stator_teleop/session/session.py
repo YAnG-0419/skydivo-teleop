@@ -52,6 +52,7 @@ from stator_teleop.mapping import (
     JointArmMapper,
     resolve_hand_retargeter,
 )
+from stator_teleop.session.connection import ConnectionSupervisor, ConnectResult
 from stator_teleop.session.control_bridge import (
     DEFAULT_HOLD_TIMEOUT_S,
     SessionControlBridge,
@@ -209,17 +210,6 @@ def _is_local_writable_dir(path: Path) -> bool:
 
 
 @dataclass(frozen=True, slots=True)
-class _ConnectResult:
-    ok: bool
-    generation: int
-    lease_epoch: int = 0
-    tools: tuple[str, ...] = ()
-    error: str | None = None
-    resolved_profile: EmbodimentProfile | None = None
-    created_arm_input: ArmInputAdapter | None = None
-
-
-@dataclass(frozen=True, slots=True)
 class _ToolCallOutcome:
     tool_name: str
     ok: bool
@@ -346,11 +336,11 @@ class TeleopSession:
         self._acq_watch_generation: int = 0
 
         self._hold = HoldController()
+        self._connection = ConnectionSupervisor(sink)
         self._control_bridge: SessionControlBridge | None = None
 
         self._telemetry_lock = threading.Lock()
         self._worker_lock = threading.Lock()
-        self._sink_lifecycle_lock = threading.Lock()
         self._connection_state: ConnectionState = "disconnected"
         self._connection_error: str | None = None
         self._next_retry_at: float | None = None
@@ -359,11 +349,6 @@ class TeleopSession:
         self._available_tools: tuple[str, ...] = ()
         self._free_drive_active: bool = False
         self._pending_action: str | None = None
-        self._connect_generation: int = 0
-        self._connect_in_flight: bool = False
-        self._connect_thread: threading.Thread | None = None
-        self._connect_result: _ConnectResult | None = None
-        self._disconnect_thread: threading.Thread | None = None
         self._tool_in_flight: bool = False
         self._tool_thread: threading.Thread | None = None
         self._tool_result: _ToolActionResult | None = None
@@ -746,16 +731,6 @@ class TeleopSession:
         if self._hold.confirm_hold(pending.generation):
             self._emit_hold_confirmed_effects(pending.reason, pending.request_id)
 
-    def _sink_list_tools(self) -> tuple[str, ...]:
-        list_fn = getattr(self.sink, "list_tools", None)
-        if not callable(list_fn):
-            return ()
-        try:
-            tools = list_fn()
-        except Exception:
-            return ()
-        return tuple(str(t) for t in tools)
-
     def _sink_call_tool(
         self, name: str, payload: Mapping[str, Any] | None = None
     ) -> dict[str, Any]:
@@ -764,19 +739,6 @@ class TeleopSession:
             raise RuntimeError(f"ControlSink does not support call_tool({name!r})")
         result = call_fn(name, dict(payload) if payload is not None else {})
         return dict(result) if isinstance(result, Mapping) else {}
-
-    def _sink_disconnect(self) -> None:
-        disconnect_fn = getattr(self.sink, "disconnect", None)
-        if callable(disconnect_fn):
-            try:
-                disconnect_fn()
-            except Exception:
-                pass
-            return
-        try:
-            self.sink.close()
-        except Exception:
-            pass
 
     def _sink_lease_error(self) -> Exception | None:
         err = getattr(self.sink, "lease_error", None)
@@ -847,18 +809,6 @@ class TeleopSession:
             if value is not None:
                 kwargs[key] = value
         return self.sink.stop_recording(**kwargs)
-
-    def _sink_acquire_body_lease(
-        self,
-        *,
-        mode: str,
-        stop_on_takeover: bool,
-    ) -> int:
-        return self.sink.acquire_lease(
-            resource="body",
-            mode=mode,  # type: ignore[arg-type]
-            stop_on_takeover=stop_on_takeover,
-        )
 
     def _sink_supports_upload_sidecar(self) -> bool:
         return callable(getattr(self.sink, "upload_sidecar", None))
@@ -1458,152 +1408,30 @@ class TeleopSession:
                     pass
 
     def _launch_connect_worker(self) -> None:
-        with self._worker_lock:
-            if self._connect_in_flight or self._closed:
-                return
-            self._connect_in_flight = True
-            self._connect_result = None
-            generation = self._connect_generation
+        if self._closed:
+            return
+        trace_id = self._ensure_trace_id()
+        launched = self._connection.launch_connect(
+            trace_id=trace_id,
+            config=self.config,
+            profile=self.profile,
+            profile_auto=self._profile_auto,
+            has_arm_input=self._arm_input is not None,
+            has_hand_input=self._hand_input is not None,
+            arm_input_factory=self._arm_input_factory,
+        )
+        if not launched:
+            return
         with self._telemetry_lock:
             self._connection_state = "connecting"
             self._next_retry_at = None
             self._next_retry_mono = None
         if self.phase != "stopped":
             self.phase = "connecting"
-        trace_id = self._ensure_trace_id()
-        thread = threading.Thread(
-            target=self._connect_worker,
-            args=(generation, trace_id),
-            name="teleop-sink-connect",
-            daemon=True,
-        )
-        with self._worker_lock:
-            self._connect_thread = thread
-        thread.start()
-
-    def _connect_worker(self, generation: int, trace_id: str) -> None:
-        result: _ConnectResult
-        with _trace_scope_cm(trace_id):
-            with self._sink_lifecycle_lock:
-                if self._closed or generation != self._connect_generation:
-                    with self._worker_lock:
-                        self._connect_in_flight = False
-                    return
-                created_arm_input: ArmInputAdapter | None = None
-                try:
-                    self.sink.connect()
-                    resolved_profile: EmbodimentProfile | None = None
-                    if self._profile_auto:
-                        describe_fn = getattr(self.sink, "describe_profile", None)
-                        if not callable(describe_fn):
-                            raise RuntimeError(
-                                "ControlSink does not support dynamic Describe() (--profile auto)"
-                            )
-                        resolved_profile = describe_fn()
-                        if resolved_profile is None:
-                            raise RuntimeError(
-                                "Workcell Describe() did not return an EmbodimentProfile"
-                            )
-                        if (
-                            self._arm_input is None
-                            and self._arm_input_factory is not None
-                        ):
-                            created_arm_input = self._arm_input_factory(
-                                resolved_profile
-                            )
-                            if created_arm_input is not None:
-                                created_arm_input.start()
-
-                    epoch = self._sink_acquire_body_lease(
-                        mode=self.config.acquire_mode,
-                        stop_on_takeover=self.config.stop_on_takeover,
-                    )
-                    tools = self._sink_list_tools()
-                    target_profile = (
-                        resolved_profile
-                        if resolved_profile is not None
-                        else self.profile
-                    )
-                    has_arm = (
-                        self._arm_input is not None or created_arm_input is not None
-                    )
-                    active_groups = (
-                        *(target_profile.arm_groups() if has_arm else ()),
-                        *(
-                            target_profile.hand_groups()
-                            if self._hand_input is not None
-                            else ()
-                        ),
-                    )
-                    if active_groups:
-                        self.sink.start_servo(
-                            active_groups, ttl_s=self.config.servo_ttl_s
-                        )
-                    if self._closed or generation != self._connect_generation:
-                        if created_arm_input is not None:
-                            try:
-                                created_arm_input.close()
-                            except Exception:
-                                pass
-                        self._sink_disconnect()
-                        with self._worker_lock:
-                            self._connect_in_flight = False
-                        return
-                    result = _ConnectResult(
-                        ok=True,
-                        generation=generation,
-                        lease_epoch=epoch,
-                        tools=tools,
-                        error=None,
-                        resolved_profile=resolved_profile,
-                        created_arm_input=created_arm_input,
-                    )
-                except Exception as exc:
-                    if created_arm_input is not None:
-                        try:
-                            created_arm_input.close()
-                        except Exception:
-                            pass
-                    self._sink_disconnect()
-                    result = _ConnectResult(
-                        ok=False,
-                        generation=generation,
-                        error=f"{type(exc).__name__}: {exc}",
-                    )
-        with self._worker_lock:
-            self._connect_in_flight = False
-            if generation == self._connect_generation and not self._closed:
-                self._connect_result = result
-            elif result.created_arm_input is not None:
-                try:
-                    result.created_arm_input.close()
-                except Exception:
-                    pass
-
-    def _launch_disconnect_worker(self) -> None:
-        def _run_disconnect() -> None:
-            with self._sink_lifecycle_lock:
-                self._sink_disconnect()
-
-        thread = threading.Thread(
-            target=_run_disconnect,
-            name="teleop-sink-disconnect",
-            daemon=True,
-        )
-        with self._worker_lock:
-            self._disconnect_thread = thread
-        thread.start()
 
     def _drain_connect_result(self, tick_s: float) -> None:
-        with self._worker_lock:
-            result = self._connect_result
-            self._connect_result = None
-        if result is None or result.generation != self._connect_generation:
-            if result is not None and result.created_arm_input is not None:
-                try:
-                    result.created_arm_input.close()
-                except Exception:
-                    pass
+        result = self._connection.drain_result()
+        if result is None:
             return
 
         if result.ok:
@@ -1930,9 +1758,6 @@ class TeleopSession:
 
         retry_s = self.config.reconnect_interval_s
         err_text = f"{type(exc).__name__}: {exc}"
-        with self._worker_lock:
-            self._connect_generation += 1
-            self._connect_result = None
         with self._telemetry_lock:
             self._connection_state = "reconnecting"
             self._connection_error = err_text
@@ -1954,7 +1779,7 @@ class TeleopSession:
             err_text,
             retry_s,
         )
-        self._launch_disconnect_worker()
+        self._connection.invalidate_and_disconnect_async()
 
     def _handle_sink_error(
         self,
@@ -2141,6 +1966,7 @@ class TeleopSession:
         if self.phase in ("running", "connecting"):
             return
         self._closed = False
+        self._connection.reset_for_start()
         with self._marker_cond:
             self._marker_stopped = False
         trace_id = self._ensure_trace_id()
@@ -2190,36 +2016,41 @@ class TeleopSession:
             self._launch_connect_worker()
             return
 
+        connect_result: ConnectResult | None = None
         try:
-            self.sink.connect()
-            if self._profile_auto:
-                describe_fn = getattr(self.sink, "describe_profile", None)
-                if not callable(describe_fn):
-                    raise RuntimeError(
-                        "ControlSink does not support dynamic Describe() (--profile auto)"
-                    )
-                resolved_profile = describe_fn()
-                if resolved_profile is None:
-                    raise RuntimeError(
-                        "Workcell Describe() did not return an EmbodimentProfile"
-                    )
-                created_arm_input: ArmInputAdapter | None = None
-                if self._arm_input is None and self._arm_input_factory is not None:
-                    created_arm_input = self._arm_input_factory(resolved_profile)
-                    if created_arm_input is not None:
-                        created_arm_input.start()
-                self._bind_profile(resolved_profile, arm_input=created_arm_input)
-            epoch = self._sink_acquire_body_lease(
-                mode=self.config.acquire_mode,
-                stop_on_takeover=self.config.stop_on_takeover,
+            connect_result = self._connection.connect_blocking(
+                trace_id=trace_id,
+                config=self.config,
+                profile=self.profile,
+                profile_auto=self._profile_auto,
+                has_arm_input=self._arm_input is not None,
+                has_hand_input=self._hand_input is not None,
+                arm_input_factory=self._arm_input_factory,
             )
+            if connect_result.resolved_profile is not None:
+                self._bind_profile(
+                    connect_result.resolved_profile,
+                    arm_input=connect_result.created_arm_input,
+                )
+            elif (
+                connect_result.created_arm_input is not None and self._arm_input is None
+            ):
+                self._arm_input = connect_result.created_arm_input
+            epoch = connect_result.lease_epoch
             self.stats.lease_epoch = epoch
-            tools = self._sink_list_tools()
-
-            active_groups = self._active_groups()
-            if active_groups:
-                self.sink.start_servo(active_groups, ttl_s=self.config.servo_ttl_s)
+            tools = connect_result.tools
         except Exception:
+            if connect_result is not None:
+                if (
+                    connect_result.created_arm_input is not None
+                    and self._arm_input is not connect_result.created_arm_input
+                ):
+                    try:
+                        connect_result.created_arm_input.close()
+                    except Exception:
+                        pass
+                self._connection.release_body_lease()
+                self._connection.disconnect_sink()
             if self._control_bridge is not None:
                 self._control_bridge.close()
                 self._control_bridge = None
@@ -2408,7 +2239,7 @@ class TeleopSession:
             self._write_sidecar_trigger(event)
             if self._connection_state == "connected":
                 self._record_event("INFO", source, "Already connected to server")
-            elif self._connect_in_flight:
+            elif self._connection.in_flight:
                 self._record_event("INFO", source, "Connect attempt already in flight")
             else:
                 self._record_event(
@@ -2653,7 +2484,7 @@ class TeleopSession:
                     )
         elif kind == "takeover":
             try:
-                epoch = self._sink_acquire_body_lease(
+                epoch = self._connection.acquire_body_lease(
                     mode="takeover",
                     stop_on_takeover=True,
                 )
@@ -2852,7 +2683,7 @@ class TeleopSession:
                 if self._hand_input is not None:
                     self._hand_input.poll(tick_s)
                 if (
-                    not self._connect_in_flight
+                    not self._connection.in_flight
                     and self._next_retry_at is not None
                     and tick_s >= self._next_retry_at
                 ):
@@ -4116,26 +3947,12 @@ class TeleopSession:
         self._finalize_exit_telemetry()
         self._closed = True
         self._stop_acquisition_watcher(join_timeout_s=1.0)
+        self._connection.close(join_timeout_s=0.5)
         with self._worker_lock:
-            self._connect_generation += 1
-            pending_connect = self._connect_result
-            self._connect_result = None
-            connect_thread = self._connect_thread
             tool_thread = self._tool_thread
-            disconnect_thread = self._disconnect_thread
 
-        if (
-            pending_connect is not None
-            and pending_connect.created_arm_input is not None
-        ):
-            try:
-                pending_connect.created_arm_input.close()
-            except Exception:
-                pass
-
-        for worker in (tool_thread, connect_thread, disconnect_thread):
-            if worker is not None and worker.is_alive():
-                worker.join(timeout=0.5)
+        if tool_thread is not None and tool_thread.is_alive():
+            tool_thread.join(timeout=0.5)
 
         if self._free_drive_active and self._connection_state == "connected":
             fd_tools = self._matching_arm_tools("free_drive")
