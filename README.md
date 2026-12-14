@@ -83,7 +83,7 @@ uv run --frozen stator-teleop run \
   --trigger keyboard
 ```
 
-Run LimX TRON2A + Wuji Hand 2 teleop with PICO VR controllers (`servo_pose` in `base_Link`) and Manus MetaGloves (or `--hand-input litchi-glove`; 2-DOF head is held fixed in Phase 1 and head teleop is deferred):
+Run LimX TRON2A + Wuji Hand 2 teleop with PICO VR controllers (`servo_pose` in `base_Link`) and Manus MetaGloves (2-DOF head is held fixed in Phase 1 and head teleop is deferred):
 
 ```bash
 uv run --frozen stator-teleop check-station --target localhost:50051 --profile tron2a-wuji

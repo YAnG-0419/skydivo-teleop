@@ -16,12 +16,7 @@ from .gello import (
     save_gello_yaml,
     ur6_gello_config,
 )
-from .litchi_glove import (
-    MEDIAPIPE_21_KEYPOINT_NAMES,
-    LitchiGloveHandInput,
-    mediapipe21_to_manus25,
-    normalize_glove_skeleton,
-)
+from .litchi_glove import LitchiGloveHandInput
 from .manus import ManusHandInput, manus_frame_to_human_hand
 from .pico import DEFAULT_PICO_BUTTON_MAP, PicoArmInput, PicoTriggerSource
 from .registry import (
@@ -67,7 +62,6 @@ __all__ = [
     "HandInputAdapter",
     "KeyboardTriggerSource",
     "LitchiGloveHandInput",
-    "MEDIAPIPE_21_KEYPOINT_NAMES",
     "ManusHandInput",
     "PicoArmInput",
     "PicoTriggerSource",
@@ -90,8 +84,6 @@ __all__ = [
     "list_trigger_sources",
     "load_gello_yaml",
     "manus_frame_to_human_hand",
-    "mediapipe21_to_manus25",
-    "normalize_glove_skeleton",
     "register_arm_input",
     "register_hand_input",
     "register_trigger_source",

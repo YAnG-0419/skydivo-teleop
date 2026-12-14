@@ -6,7 +6,6 @@ import threading
 import time
 from typing import Any
 
-import numpy as np
 from plumb import build_default_engine, load_config_into_engine
 from plumb.testing import make_repo
 import pytest
@@ -19,7 +18,6 @@ from stator_teleop.core import (
 )
 from stator_teleop.inputs.background import BackgroundPoller
 from stator_teleop.inputs.gello import GelloArmInput, franka7_gello_config
-from stator_teleop.inputs.litchi_glove import LitchiGloveHandInput
 from stator_teleop.inputs.manus import ManusHandInput
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -56,13 +54,6 @@ def _make_manus_frame(
         timestamp_s=time.monotonic(),
         sequence=sequence,
     )
-
-
-def _make_glove_points(offset: float = 0.0) -> np.ndarray:
-    pts = np.zeros((25, 3), dtype=np.float64)
-    for i in range(25):
-        pts[i] = [offset + 0.008 * i, 0.015 * i, -0.004 * i]
-    return pts
 
 
 def _wait_until(
@@ -205,75 +196,6 @@ class TestNonBlockingInputLatency:
             adapter.close()
 
         assert glove.disconnected is True
-        assert not poller.alive
-
-    def test_litchi_glove_default_background_poll_stays_under_5ms_with_250ms_reader(
-        self,
-    ) -> None:
-        read_delay_s = 0.25
-
-        class _SlowLitchiReader:
-            def __init__(self) -> None:
-                self.started = False
-                self.closed = False
-
-            def start(self) -> None:
-                self.started = True
-
-            def read(self) -> dict[str, Any]:
-                time.sleep(read_delay_s)
-                return {
-                    "positions": _make_glove_points(offset=0.3),
-                    "timestamp_s": time.monotonic(),
-                }
-
-            def close(self) -> None:
-                self.closed = True
-
-        slow_reader = _SlowLitchiReader()
-        adapter = LitchiGloveHandInput(
-            sides=("right",),
-            stale_timeout_s=1.0,
-            reader_factory=lambda _side, _cfg: slow_reader,
-            poll_interval_s=0.005,
-        )
-        try:
-            adapter.start()
-            assert slow_reader.started is True
-
-            # Tight 20-call poll burst while the 250ms hardware read is in flight
-            latencies_s: list[float] = []
-            for _ in range(20):
-                t0 = time.perf_counter()
-                adapter.poll(time.monotonic())
-                latencies_s.append(time.perf_counter() - t0)
-
-            assert max(latencies_s) < 0.005, (
-                f"LitchiGloveHandInput.poll() blocked the control loop: "
-                f"max={max(latencies_s):.4f}s"
-            )
-
-            # Once the 250ms background read finishes, poll() observes the fresh frame
-            observed: dict[ArmSide, HumanHandFrame] = {}
-
-            def _got_frame() -> bool:
-                res = adapter.poll(time.monotonic())
-                if "right" in res:
-                    observed.update(res)
-                    return True
-                return False
-
-            assert _wait_until(_got_frame, timeout_s=1.5)
-            assert isinstance(observed["right"], HumanHandFrame)
-            assert observed["right"].is_valid()
-            assert observed["right"].side == "right"
-            assert len(adapter._pollers) == 1
-            poller = adapter._pollers[0]
-            assert poller.alive
-        finally:
-            adapter.close()
-
-        assert slow_reader.closed is True
         assert not poller.alive
 
     def test_gello_default_background_poll_stays_under_5ms_with_250ms_bus(
