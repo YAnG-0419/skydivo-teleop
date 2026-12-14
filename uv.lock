@@ -162,23 +162,36 @@ wheels = [
 
 [[package]]
 name = "litchi-hardware-core"
-version = "0.3.2"
+version = "0.3.3"
 source = { registry = "https://pypi.litchibot.top/simple" }
 wheels = [
-    { url = "https://pypi.litchibot.top/packages/litchi_hardware_core-0.3.2-py3-none-any.whl", hash = "sha256:b9d4715ac4559dfdcb204bcb1eec0a6c2686cf2021b26fa12622cf462fc872dc" },
+    { url = "https://pypi.litchibot.top/packages/litchi_hardware_core-0.3.3-py3-none-any.whl", hash = "sha256:1e13a2b71181b507e29d42e10d50c29089130a2fda39a88e975ef2baa8bd03ea" },
 ]
 
 [[package]]
 name = "litchi-hardware-manus"
-version = "0.3.2"
+version = "0.3.3"
 source = { registry = "https://pypi.litchibot.top/simple" }
 dependencies = [
     { name = "litchi-hardware-core" },
     { name = "pyzmq" },
 ]
 wheels = [
-    { url = "https://pypi.litchibot.top/packages/litchi_hardware_manus-0.3.2-py3-none-linux_aarch64.whl", hash = "sha256:a2450278419ab68d1c12a36ddd08ce56792d05f834578a3beee6e7e2972b7c02" },
-    { url = "https://pypi.litchibot.top/packages/litchi_hardware_manus-0.3.2-py3-none-linux_x86_64.whl", hash = "sha256:a2af88fae0e057035f7fb1f902d115945e1328323318cc11ecd7aced4767951c" },
+    { url = "https://pypi.litchibot.top/packages/litchi_hardware_manus-0.3.3-py3-none-linux_aarch64.whl", hash = "sha256:b442758a69211cd33dd8b1299ed8f88a300da672b1488157dd418d14317e1266" },
+    { url = "https://pypi.litchibot.top/packages/litchi_hardware_manus-0.3.3-py3-none-linux_x86_64.whl", hash = "sha256:7eb3fa1953ad197c224218b02daf2be57591cb5b5de3156d7fd9dde088610b38" },
+]
+
+[[package]]
+name = "litchi-hardware-sharpa"
+version = "0.3.3"
+source = { registry = "https://pypi.litchibot.top/simple" }
+dependencies = [
+    { name = "litchi-hardware-core" },
+    { name = "numpy" },
+]
+wheels = [
+    { url = "https://pypi.litchibot.top/packages/litchi_hardware_sharpa-0.3.3-py3-none-linux_aarch64.whl", hash = "sha256:fad5c46de93b21985af44bbce31c17176d1944d500d1761b741ecde8f57db478" },
+    { url = "https://pypi.litchibot.top/packages/litchi_hardware_sharpa-0.3.3-py3-none-linux_x86_64.whl", hash = "sha256:a3a6441f739ec962ba5a75b27b02735906b72a9597b9e38560a60ef68f9dec13" },
 ]
 
 [[package]]
@@ -659,6 +672,7 @@ all = [
     { name = "evdev", marker = "sys_platform == 'linux'" },
     { name = "litchi-hardware-core", marker = "sys_platform == 'linux'" },
     { name = "litchi-hardware-manus", marker = "sys_platform == 'linux'" },
+    { name = "litchi-hardware-sharpa", marker = "sys_platform == 'linux'" },
     { name = "xrobotoolkit-sdk" },
 ]
 gello = [
@@ -673,6 +687,10 @@ pedal = [
 ]
 pico = [
     { name = "xrobotoolkit-sdk" },
+]
+sharpa = [
+    { name = "litchi-hardware-core", marker = "sys_platform == 'linux'" },
+    { name = "litchi-hardware-sharpa", marker = "sys_platform == 'linux'" },
 ]
 zenoh = [
     { name = "eclipse-zenoh" },
@@ -694,10 +712,13 @@ requires-dist = [
     { name = "eclipse-zenoh", marker = "extra == 'zenoh'", specifier = ">=1.0" },
     { name = "evdev", marker = "sys_platform == 'linux' and extra == 'all'", specifier = ">=1.7" },
     { name = "evdev", marker = "sys_platform == 'linux' and extra == 'pedal'", specifier = ">=1.7" },
-    { name = "litchi-hardware-core", marker = "sys_platform == 'linux' and extra == 'all'", specifier = "==0.3.2", index = "https://pypi.litchibot.top/simple" },
-    { name = "litchi-hardware-core", marker = "sys_platform == 'linux' and extra == 'manus'", specifier = "==0.3.2", index = "https://pypi.litchibot.top/simple" },
-    { name = "litchi-hardware-manus", marker = "sys_platform == 'linux' and extra == 'all'", specifier = "==0.3.2", index = "https://pypi.litchibot.top/simple" },
-    { name = "litchi-hardware-manus", marker = "sys_platform == 'linux' and extra == 'manus'", specifier = "==0.3.2", index = "https://pypi.litchibot.top/simple" },
+    { name = "litchi-hardware-core", marker = "sys_platform == 'linux' and extra == 'all'", specifier = "==0.3.3", index = "https://pypi.litchibot.top/simple" },
+    { name = "litchi-hardware-core", marker = "sys_platform == 'linux' and extra == 'manus'", specifier = "==0.3.3", index = "https://pypi.litchibot.top/simple" },
+    { name = "litchi-hardware-core", marker = "sys_platform == 'linux' and extra == 'sharpa'", specifier = "==0.3.3", index = "https://pypi.litchibot.top/simple" },
+    { name = "litchi-hardware-manus", marker = "sys_platform == 'linux' and extra == 'all'", specifier = "==0.3.3", index = "https://pypi.litchibot.top/simple" },
+    { name = "litchi-hardware-manus", marker = "sys_platform == 'linux' and extra == 'manus'", specifier = "==0.3.3", index = "https://pypi.litchibot.top/simple" },
+    { name = "litchi-hardware-sharpa", marker = "sys_platform == 'linux' and extra == 'all'", specifier = "==0.3.3", index = "https://pypi.litchibot.top/simple" },
+    { name = "litchi-hardware-sharpa", marker = "sys_platform == 'linux' and extra == 'sharpa'", specifier = "==0.3.3", index = "https://pypi.litchibot.top/simple" },
     { name = "numpy", specifier = ">=1.26,<3" },
     { name = "pyyaml", specifier = ">=6.0,<7" },
     { name = "rich", specifier = ">=13.7,<15" },
@@ -707,7 +728,7 @@ requires-dist = [
     { name = "xrobotoolkit-sdk", marker = "extra == 'all'", specifier = ">=1.1.0,<2" },
     { name = "xrobotoolkit-sdk", marker = "extra == 'pico'", specifier = ">=1.1.0,<2" },
 ]
-provides-extras = ["zenoh", "pedal", "gello", "pico", "manus", "all"]
+provides-extras = ["zenoh", "pedal", "gello", "pico", "manus", "sharpa", "all"]
 
 [package.metadata.requires-dev]
 dev = [

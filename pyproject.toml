@@ -23,16 +23,21 @@ pedal = ["evdev>=1.7; sys_platform == 'linux'"]
 gello = ["dynamixel-sdk>=3.7"]
 pico = ["xrobotoolkit-sdk>=1.1.0,<2"]
 manus = [
-    "litchi-hardware-core==0.3.2; sys_platform == 'linux'",
-    "litchi-hardware-manus==0.3.2; sys_platform == 'linux'",
+    "litchi-hardware-core==0.3.3; sys_platform == 'linux'",
+    "litchi-hardware-manus==0.3.3; sys_platform == 'linux'",
+]
+sharpa = [
+    "litchi-hardware-core==0.3.3; sys_platform == 'linux'",
+    "litchi-hardware-sharpa==0.3.3; sys_platform == 'linux'",
 ]
 all = [
     "eclipse-zenoh>=1.0",
     "evdev>=1.7; sys_platform == 'linux'",
     "dynamixel-sdk>=3.7",
     "xrobotoolkit-sdk>=1.1.0,<2",
-    "litchi-hardware-core==0.3.2; sys_platform == 'linux'",
-    "litchi-hardware-manus==0.3.2; sys_platform == 'linux'",
+    "litchi-hardware-core==0.3.3; sys_platform == 'linux'",
+    "litchi-hardware-manus==0.3.3; sys_platform == 'linux'",
+    "litchi-hardware-sharpa==0.3.3; sys_platform == 'linux'",
 ]
 
 [project.scripts]
@@ -61,6 +66,7 @@ explicit = true
 [tool.uv.sources]
 litchi-hardware-core = { index = "litchi" }
 litchi-hardware-manus = { index = "litchi" }
+litchi-hardware-sharpa = { index = "litchi" }
 stator-api = { index = "litchi" }
 stator-client = { index = "litchi" }
 stator-core = { index = "litchi" }
