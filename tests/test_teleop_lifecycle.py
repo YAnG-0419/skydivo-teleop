@@ -25,7 +25,12 @@ from stator_teleop.core import (
     TriggerEvent,
     TriggerKind,
 )
-from stator_teleop.inputs import PicoArmInput
+from stator_teleop.inputs import (
+    COLLEAGUE_PEDAL_KEYCODE_MAP,
+    PicoArmInput,
+    PicoTriggerSource,
+    UsbPedalTriggerSource,
+)
 from stator_teleop.session import HoldToHomeController, TeleopSession
 
 
@@ -650,6 +655,228 @@ def test_cli_flags_wire_pico_ignore_grip_hands_follow_arms_and_home_config(
     arm_input = captured["kwargs"]["arm_input"]
     assert isinstance(arm_input, PicoArmInput)
     assert arm_input._ignore_grip is True
+
+    triggers = captured["kwargs"]["triggers"]
+    assert len(triggers) == 2
+    assert isinstance(triggers[0], UsbPedalTriggerSource)
+    assert isinstance(triggers[1], PicoTriggerSource)
+    assert triggers[1]._button_map == {}
+    assert triggers[1]._hold_map == {"LEFT_TRIGGER": ("home_hold", "home_release")}
+
+
+def test_cli_trigger_comma_separated_dedup_and_explicit_none(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    home_yaml = tmp_path / "home.yaml"
+    home_yaml.write_text(
+        "home_joints:\n  left_arm: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]\n",
+        encoding="utf-8",
+    )
+
+    captured_triggers: list[tuple[Any, ...]] = []
+
+    class _FakeSession:
+        def __init__(
+            self, profile: Any, config: SessionConfig, sink: Any, **kwargs: Any
+        ) -> None:
+            del profile, config, sink
+            captured_triggers.append(tuple(kwargs.get("triggers", ())))
+
+        def run(self, **_: Any) -> Any:
+            from stator_teleop.session import SessionStats
+
+            return SessionStats()
+
+    cli_main_module = importlib.import_module("stator_teleop.cli.main")
+    monkeypatch.setattr(cli_main_module, "TeleopSession", _FakeSession)
+    monkeypatch.setattr(
+        cli_main_module,
+        "StatorControlSink",
+        lambda **_: _SimulatedLifecycleSink(),
+    )
+
+    # Comma-separated + duplicate repeatable trigger deduplicates and preserves full PicoTriggerSource.
+    rc = cli_main_module.main(
+        [
+            "run",
+            "--profile",
+            "tianji-sharpa",
+            "--arm-input",
+            "pico",
+            "--home-config",
+            str(home_yaml),
+            "--trigger",
+            "pedal,pico",
+            "--trigger",
+            "pico",
+            "--pedal-keymap",
+            "colleague",
+            "--no-tui",
+        ]
+    )
+    assert rc == 0
+    capsys.readouterr()
+    assert len(captured_triggers[-1]) == 2
+    assert isinstance(captured_triggers[-1][0], UsbPedalTriggerSource)
+    assert isinstance(captured_triggers[-1][1], PicoTriggerSource)
+    assert set(captured_triggers[-1][1]._button_map) == {"X", "Y"}
+    assert "LEFT_TRIGGER" in captured_triggers[-1][1]._hold_map
+
+    # Explicit --trigger none suppresses auto-composed PicoTriggerSource.
+    rc_none = cli_main_module.main(
+        [
+            "run",
+            "--profile",
+            "tianji-sharpa",
+            "--arm-input",
+            "pico",
+            "--home-config",
+            str(home_yaml),
+            "--trigger",
+            "none",
+            "--no-tui",
+        ]
+    )
+    assert rc_none == 0
+    capsys.readouterr()
+    assert captured_triggers[-1] == ()
+
+    # Invalid comma-separated trigger token fails argparse validation cleanly.
+    parser = cli_main_module.build_parser()
+    with pytest.raises(SystemExit) as exc_info:
+        parser.parse_args(["run", "--trigger", "pedal,bogus"])
+    assert exc_info.value.code == 2
+    capsys.readouterr()
+
+
+def test_multi_trigger_pedal_and_pico_hold_to_home_simultaneously() -> None:
+    class _RawEv:
+        def __init__(self, code: int, value: int) -> None:
+            self.type = 1
+            self.code = code
+            self.value = value
+
+    class _FakeEvdev:
+        def __init__(self) -> None:
+            self.events: list[_RawEv] = []
+
+        def push(self, code: int, value: int = 1) -> None:
+            self.events.append(_RawEv(code, value))
+
+        def read(self) -> list[_RawEv]:
+            batch = list(self.events)
+            self.events.clear()
+            return batch
+
+        def close(self) -> None:
+            return None
+
+    class _FakePicoSdk:
+        def __init__(self) -> None:
+            self.stamp_ns = 0
+            self.left_trigger = 0.0
+
+        def init(self) -> None:
+            return None
+
+        def close(self) -> None:
+            return None
+
+        def advance(self, left_trigger: float) -> None:
+            self.stamp_ns += 10_000_000
+            self.left_trigger = left_trigger
+
+        def get_time_stamp_ns(self) -> int:
+            return self.stamp_ns
+
+        def get_left_trigger(self) -> float:
+            return self.left_trigger
+
+    fake_evdev = _FakeEvdev()
+    fake_sdk = _FakePicoSdk()
+    pedal = UsbPedalTriggerSource(
+        device_path="/dev/fake-pedal",
+        keycode_map=COLLEAGUE_PEDAL_KEYCODE_MAP,
+        device_factory=lambda _p: fake_evdev,
+        grab=False,
+    )
+    pico_trig = PicoTriggerSource(sdk=fake_sdk, button_map={})
+    sink = _SimulatedLifecycleSink(
+        arm_joints={
+            "left_arm": (0.3, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0),
+            "right_arm": (-0.3, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0),
+        }
+    )
+    cfg = SessionConfig(
+        start_clutched=True,
+        hands_follow_arms=True,
+        home_joints={"left_arm": (0.0,) * 7, "right_arm": (0.0,) * 7},
+        home_hold_s=0.8,
+        home_max_speed_rad_s=0.5,
+    )
+    session = TeleopSession(
+        TIANJI_SHARPA_PROFILE,
+        cfg,
+        sink,
+        arm_input=_ConstantArmInput(),
+        hand_input=_ConstantHandInput(),
+        triggers=(pedal, pico_trig),
+    )
+    session.start()
+
+    try:
+        # Arm PICO trigger baseline (released -> armed).
+        fake_sdk.advance(0.0)
+        assert session.step(1.0) is None
+
+        # Pedal A (KEY_A=30) engages left arm + left hand together.
+        fake_evdev.push(30, 1)
+        fake_sdk.advance(0.0)
+        cmd_left = session.step(1.05)
+        assert cmd_left is not None
+        assert set(cmd_left.arm_poses) == {"left_arm"}
+        assert set(cmd_left.hand_joints) == {"left_hand"}
+
+        # Pedal B (KEY_B=48) triggers PackML Hold without exiting, then resumes on second press.
+        fake_evdev.push(48, 1)
+        fake_sdk.advance(0.0)
+        session.step(1.10)
+        assert session.held is True
+        assert session.phase == "running"
+
+        fake_evdev.push(48, 1)
+        fake_sdk.advance(0.0)
+        session.step(1.15)
+        assert session.held is False
+        assert session.phase == "running"
+
+        # PICO left trigger held >= 0.8s starts Hold-to-Home while pedal source is also active.
+        fake_sdk.advance(0.95)
+        session.step(2.0)
+        assert session.homing_state == "arming"
+
+        fake_sdk.advance(0.95)
+        cmd_home = session.step(2.85)
+        assert cmd_home is not None
+        assert session.homing_state == "moving"
+        assert set(cmd_home.arm_joints) == {"left_arm", "right_arm"}
+
+        # Releasing PICO left trigger cancels homing cleanly with controlled_stop, never exits.
+        fake_sdk.advance(0.0)
+        session.step(3.0)
+        assert session.homing_state == "idle"
+        assert session.phase == "running"
+        assert sink.stop_calls[-1] == ("controlled_stop", ("left_arm", "right_arm"))
+
+        # Pedal C (KEY_C=46) still works immediately after homing release.
+        fake_evdev.push(46, 1)
+        fake_sdk.advance(0.0)
+        cmd_right = session.step(3.05)
+        assert cmd_right is not None
+        assert set(cmd_right.arm_poses) == {"right_arm"}
+        assert set(cmd_right.hand_joints) == {"right_hand"}
+    finally:
+        session.close()
 
 
 def test_hands_follow_arms_grip_release_and_timeout_stop_coupled_hand_groups() -> None:

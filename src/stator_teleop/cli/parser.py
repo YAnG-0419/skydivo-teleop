@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 from collections.abc import Callable, Mapping
 from pathlib import Path
+from typing import Any
 
 from stator_teleop.cli.cmd_inspect import add_tls_arguments
 from stator_teleop.cli.cmd_run import parse_octal_mode
@@ -19,6 +20,49 @@ from stator_teleop.mapping import list_hand_retargeters
 from stator_teleop.session import SHARPA_V4_RETARGETER_NAME
 
 CommandHandler = Callable[[argparse.Namespace], int]
+
+
+class _AppendTriggerAction(argparse.Action):
+    """Accept repeatable and/or comma-separated --trigger values with choice validation."""
+
+    def __init__(
+        self,
+        option_strings: list[str],
+        dest: str,
+        *,
+        valid_choices: tuple[str, ...],
+        **kwargs: Any,
+    ) -> None:
+        self._valid_choices = valid_choices
+        super().__init__(option_strings, dest, **kwargs)
+
+    def __call__(
+        self,
+        parser: argparse.ArgumentParser,
+        namespace: argparse.Namespace,
+        values: Any,
+        option_string: str | None = None,
+    ) -> None:
+        del parser, option_string
+        raw_text = str(values)
+        tokens = [part.strip() for part in raw_text.split(",")]
+        if not tokens or any(not tok for tok in tokens):
+            choices_str = ", ".join(repr(c) for c in self._valid_choices)
+            raise argparse.ArgumentError(
+                self,
+                f"invalid trigger value {raw_text!r} (choose from {choices_str})",
+            )
+        for tok in tokens:
+            if tok not in self._valid_choices:
+                choices_str = ", ".join(repr(c) for c in self._valid_choices)
+                raise argparse.ArgumentError(
+                    self,
+                    f"invalid choice: {tok!r} (choose from {choices_str})",
+                )
+        current = getattr(namespace, self.dest, None)
+        merged = list(current) if current is not None else []
+        merged.extend(tokens)
+        setattr(namespace, self.dest, merged)
 
 
 def build_parser(*, handlers: Mapping[str, CommandHandler]) -> argparse.ArgumentParser:
@@ -242,12 +286,18 @@ def build_parser(*, handlers: Mapping[str, CommandHandler]) -> argparse.Argument
             "worker (default: 1.0)."
         ),
     )
+    trigger_choices = ("none", *list_trigger_sources())
     run_parser.add_argument(
         "--trigger",
-        action="append",
-        choices=("none", *list_trigger_sources()),
+        action=_AppendTriggerAction,
+        valid_choices=trigger_choices,
+        metavar="{" + ",".join(trigger_choices) + "}",
         default=None,
-        help="Operator discrete trigger source; repeatable (e.g. --trigger pedal --trigger keyboard; default: none).",
+        help=(
+            "Operator discrete trigger source; repeatable or comma-separated "
+            "(e.g. --trigger pedal,pico or --trigger pedal --trigger keyboard; "
+            "default: none)."
+        ),
     )
     run_parser.add_argument(
         "--pedal-device",

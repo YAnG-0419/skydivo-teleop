@@ -120,20 +120,30 @@ def build_triggers(
     pedal_keymap: Literal["default", "colleague"] = "default",
     use_colleague_keyboard: bool = False,
     keyboard_echo: bool = True,
+    pico_stale_timeout_s: float | None = None,
+    auto_pico_home: bool = False,
 ) -> tuple[TriggerSource, ...]:
-    if kinds is None:
-        return ()
-    kind_list = (kinds,) if isinstance(kinds, str) else tuple(kinds)
+    raw_items: list[str] = []
+    if kinds is not None:
+        raw_seq = (kinds,) if isinstance(kinds, str) else tuple(kinds)
+        for entry in raw_seq:
+            for token in str(entry).split(","):
+                cleaned = token.strip()
+                if cleaned:
+                    raw_items.append(cleaned)
 
+    explicit_none = "none" in raw_items
     keymap = (
         COLLEAGUE_PEDAL_KEYCODE_MAP
         if pedal_keymap == "colleague"
         else DEFAULT_PEDAL_KEYCODE_MAP
     )
     sources: list[TriggerSource] = []
-    for kind in kind_list:
-        if kind == "none":
+    seen: set[str] = set()
+    for kind in raw_items:
+        if kind == "none" or kind in seen:
             continue
+        seen.add(kind)
         kwargs: dict[str, Any] = {}
         if kind == "pedal":
             kwargs["keycode_map"] = keymap
@@ -143,12 +153,23 @@ def build_triggers(
             if pedal_keymap == "colleague" or use_colleague_keyboard:
                 kwargs["key_map"] = COLLEAGUE_KEYBOARD_KEY_MAP
             kwargs["echo"] = keyboard_echo
+        elif kind == "pico" and pico_stale_timeout_s is not None:
+            kwargs["stale_timeout_s"] = pico_stale_timeout_s
         try:
             src = create_trigger_source(kind, **kwargs)
         except KeyError as exc:
             raise ValueError(str(exc)) from exc
         if src is not None:
             sources.append(src)
+
+    if auto_pico_home and "pico" not in seen and not explicit_none:
+        pico_kwargs: dict[str, Any] = {"button_map": {}}
+        if pico_stale_timeout_s is not None:
+            pico_kwargs["stale_timeout_s"] = pico_stale_timeout_s
+        src = create_trigger_source("pico", **pico_kwargs)
+        if src is not None:
+            sources.append(src)
+
     return tuple(sources)
 
 
@@ -425,6 +446,8 @@ def cmd_run(
         pedal_keymap=pedal_keymap,
         use_colleague_keyboard=start_clutched,
         keyboard_echo=not use_tui,
+        pico_stale_timeout_s=arm_input_timeout_s,
+        auto_pico_home=args.arm_input == "pico" and bool(home_joints),
     )
 
     cli_joint_cutoff = getattr(args, "joint_filter_cutoff", None)
