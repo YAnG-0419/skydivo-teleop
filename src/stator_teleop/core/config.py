@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+import math
 from pathlib import Path
 from typing import Any
 
@@ -109,6 +110,11 @@ class SessionConfig:
     max_joint_step_rad: float | None = 0.25
     require_grip: bool = True
     start_clutched: bool = False
+    pico_ignore_grip: bool = False
+    hands_follow_arms: bool = False
+    home_joints: Mapping[str, tuple[float, ...]] = field(default_factory=dict)
+    home_hold_s: float = 0.8
+    home_max_speed_rad_s: float = 0.35
     wait_for_server: bool = False
     reconnect_interval_s: float = 2.0
     arm_mapping: ArmMappingConfig = field(default_factory=ArmMappingConfig)
@@ -126,11 +132,23 @@ class SessionConfig:
     hand_retargeter_side_configs: Mapping[ArmSide, Mapping[str, Any]] = field(
         default_factory=dict
     )
+    sharpa_v4_assets_dir: str | None = None
+    sharpa_v4_python: str | None = None
+    sharpa_v4_filter_alpha: float = 1.0
     control_socket: Path | None = None
     control_socket_mode: int = DEFAULT_CONTROL_SOCKET_MODE
     tls: TlsSettings | None = None
 
     def __post_init__(self) -> None:
+        if (
+            isinstance(self.sharpa_v4_filter_alpha, bool)
+            or not isinstance(self.sharpa_v4_filter_alpha, int | float)
+            or not math.isfinite(self.sharpa_v4_filter_alpha)
+            or not (0.0 < float(self.sharpa_v4_filter_alpha) <= 1.0)
+        ):
+            raise ValueError(
+                "SessionConfig.sharpa_v4_filter_alpha must be finite and in (0.0, 1.0]"
+            )
         if (
             isinstance(self.control_socket_mode, bool)
             or not isinstance(self.control_socket_mode, int)
@@ -139,3 +157,30 @@ class SessionConfig:
             raise ValueError(
                 "SessionConfig.control_socket_mode must be an octal mode in 0o000..0o777"
             )
+        if not math.isfinite(self.home_hold_s) or self.home_hold_s < 0.0:
+            raise ValueError("SessionConfig.home_hold_s must be finite and >= 0.0")
+        if (
+            not math.isfinite(self.home_max_speed_rad_s)
+            or self.home_max_speed_rad_s <= 0.0
+        ):
+            raise ValueError(
+                "SessionConfig.home_max_speed_rad_s must be finite and > 0.0"
+            )
+        if self.home_joints:
+            validated_home: dict[str, tuple[float, ...]] = {}
+            for group, raw_vals in self.home_joints.items():
+                if not isinstance(group, str) or not group.strip():
+                    raise ValueError(
+                        f"SessionConfig.home_joints keys must be non-empty strings, got {group!r}"
+                    )
+                if isinstance(raw_vals, str | bytes):
+                    raise ValueError(
+                        f"SessionConfig.home_joints[{group!r}] must be a sequence of floats"
+                    )
+                vals = tuple(float(v) for v in raw_vals)
+                if not vals or not all(math.isfinite(v) for v in vals):
+                    raise ValueError(
+                        f"SessionConfig.home_joints[{group!r}] must be non-empty finite floats"
+                    )
+                validated_home[group.strip()] = vals
+            object.__setattr__(self, "home_joints", validated_home)

@@ -35,6 +35,7 @@ COLLEAGUE_KEYBOARD_KEY_MAP: dict[str, TriggerKind] = {
     **DEFAULT_KEYBOARD_KEY_MAP,
     "1": "left_clutch_toggle",
     "2": "right_clutch_toggle",
+    "b": "hold_toggle",
     "h": "hand_clutch_toggle",
     "r": "record_toggle",
 }
@@ -51,6 +52,7 @@ DEFAULT_PEDAL_KEYCODE_MAP: dict[int, tuple[TriggerKind, TriggerKind | None]] = {
 
 COLLEAGUE_PEDAL_KEYCODE_MAP: dict[int, tuple[TriggerKind, TriggerKind | None]] = {
     30: ("left_clutch_toggle", None),  # KEY_A (press only)
+    48: ("hold_toggle", None),  # KEY_B (press only; PackML hold/resume without exit)
     46: ("right_clutch_toggle", None),  # KEY_C (press only; car right arm pedal)
     16: ("right_clutch_toggle", None),  # KEY_Q (press only; alt right arm pedal)
     57: ("hand_clutch_toggle", None),  # KEY_SPACE (press only)

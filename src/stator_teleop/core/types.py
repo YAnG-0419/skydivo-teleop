@@ -36,6 +36,9 @@ TriggerKind = Literal[
     "recover_arms",
     "teach_toggle",
     "reconnect",
+    "hold_toggle",
+    "home_hold",
+    "home_release",
 ]
 
 MANUS_25_KEYPOINT_NAMES: tuple[str, ...] = (

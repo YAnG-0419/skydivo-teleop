@@ -16,6 +16,7 @@ from stator_teleop.core import (
     EmbodimentProfile,
     HandGroupProfile,
     HandInputFrame,
+    HumanHandFrame,
     OneEuroConfig,
     Pose,
     SessionConfig,
@@ -26,11 +27,29 @@ from stator_teleop.mapping import (
     HandRetargeter,
     IncrementalArmMapper,
     JointArmMapper,
+    LowPassHandRetargeter,
     resolve_hand_retargeter,
+    validate_lp_alpha,
+)
+from stator_teleop.session.sharpa_v4 import (
+    SHARPA_V4_RETARGETER_NAME,
+    AsyncSharpaV4HandRetargeter,
+    SideScopedHandRetargeter,
+    probe_sharpa_v4_available,
 )
 from stator_teleop.sink.base import verify_stop_confirmed
 
 logger = logging.getLogger(__name__)
+
+_V4_CONFIG_KEYS: frozenset[str] = frozenset(
+    {
+        "assets_dir",
+        "worker_python",
+        "filter_alpha",
+        "startup_timeout_s",
+        "response_timeout_s",
+    }
+)
 
 
 def build_profile_state(
@@ -146,7 +165,7 @@ def build_profile_state(
 
 
 class HandRetargeterManager:
-    """Caches and resets per-side hand retargeters without leaking session state."""
+    """Caches, resets, and closes per-side hand retargeters without leaking session state."""
 
     def __init__(
         self,
@@ -162,13 +181,88 @@ class HandRetargeterManager:
                     raise ValueError(f"Invalid hand_retargeters side: {side!r}")
                 self._explicit_by_side[side] = retargeter
         self._cached: dict[tuple[ArmSide, type], HandRetargeter] = {}
+        self._shared_v4: dict[tuple[Any, ...], AsyncSharpaV4HandRetargeter] = {}
+        self._auto_v4_fallback_reasons: dict[tuple[Any, ...], str] = {}
+        self._v4_fallback_warned: bool = False
+        self._prepared: bool = False
         self._meta_lock = threading.Lock()
         self._resolved_names: dict[ArmSide, str] = {}
 
     def clear_cache(self) -> None:
         self._cached.clear()
+        for v4 in self._shared_v4.values():
+            v4.reset()
         with self._meta_lock:
             self._resolved_names = {}
+
+    def close(self) -> None:
+        """Close all managed hand retargeters (including async V4 workers) idempotently."""
+        all_objs: list[Any] = []
+        for obj in (*self._cached.values(), *self._shared_v4.values()):
+            cur: Any = obj
+            while cur is not None:
+                all_objs.append(cur)
+                cur = getattr(cur, "inner", None)
+        seen_ids: set[int] = set()
+        for obj in all_objs:
+            obj_id = id(obj)
+            if obj_id in seen_ids:
+                continue
+            seen_ids.add(obj_id)
+            close_fn = getattr(obj, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception as exc:
+                    logger.warning("Ignoring hand retargeter close error: %s", exc)
+        self._cached.clear()
+        self._shared_v4.clear()
+        self._auto_v4_fallback_reasons.clear()
+        self._v4_fallback_warned = False
+        self._prepared = False
+        with self._meta_lock:
+            self._resolved_names = {}
+
+    def prepare(
+        self,
+        profile: EmbodimentProfile,
+        config: SessionConfig,
+        *,
+        has_hand_input: bool = True,
+    ) -> None:
+        """Eagerly construct explicit or auto ``sharpa-v4`` retargeters before the 60 Hz loop starts."""
+        if self._explicit is not None:
+            return
+        requested_sides: list[ArmSide] = []
+        auto_sharpa_sides: list[ArmSide] = []
+        for side, hand_prof in profile.hands.items():
+            if side in self._explicit_by_side:
+                continue
+            name = config.hand_retargeter_overrides.get(side, config.hand_retargeter)
+            if name == SHARPA_V4_RETARGETER_NAME:
+                requested_sides.append(side)
+            elif has_hand_input and name == "auto" and hand_prof.hand_model == "sharpa":
+                auto_sharpa_sides.append(side)
+        for side, name in config.hand_retargeter_overrides.items():
+            if (
+                name == SHARPA_V4_RETARGETER_NAME
+                and side not in self._explicit_by_side
+                and side not in requested_sides
+            ):
+                requested_sides.append(side)
+        try:
+            if requested_sides:
+                for side in requested_sides:
+                    self._get_or_create_v4(self.config_for_side(side, config), config)
+            elif config.hand_retargeter == SHARPA_V4_RETARGETER_NAME:
+                self._get_or_create_v4(dict(config.hand_retargeter_config), config)
+        except Exception:
+            self.close()
+            raise
+        for side in auto_sharpa_sides:
+            self._prepare_auto_v4(self.config_for_side(side, config), config)
+        if has_hand_input:
+            self._prepared = True
 
     def reset(
         self,
@@ -176,34 +270,60 @@ class HandRetargeterManager:
         profile_hands: Mapping[ArmSide, HandGroupProfile],
     ) -> None:
         seen_ids: set[int] = set()
-        targets: list[HandRetargeter] = []
         if sides is None:
+            targets: list[HandRetargeter] = []
             if self._explicit is not None:
                 targets.append(self._explicit)
             targets.extend(self._explicit_by_side.values())
             targets.extend(self._cached.values())
-        else:
-            side_set = set(sides)
-            for side in side_set:
-                explicit = self._explicit_by_side.get(side)
-                if explicit is not None:
-                    targets.append(explicit)
-            for (cached_side, _), retargeter in self._cached.items():
-                if cached_side in side_set:
-                    targets.append(retargeter)
-            if self._explicit is not None and (
-                not profile_hands or set(profile_hands).issubset(side_set)
-            ):
-                targets.append(self._explicit)
+            targets.extend(self._shared_v4.values())
+            for retargeter in targets:
+                obj_id = id(retargeter)
+                if obj_id in seen_ids:
+                    continue
+                seen_ids.add(obj_id)
+                reset_fn = getattr(retargeter, "reset", None)
+                if callable(reset_fn):
+                    reset_fn()
+            return
 
-        for retargeter in targets:
-            obj_id = id(retargeter)
-            if obj_id in seen_ids:
-                continue
-            seen_ids.add(obj_id)
-            reset_fn = getattr(retargeter, "reset", None)
-            if callable(reset_fn):
-                reset_fn()
+        side_set = set(sides)
+        for side in sorted(side_set):
+            explicit = self._explicit_by_side.get(side)
+            if isinstance(explicit, AsyncSharpaV4HandRetargeter):
+                explicit.reset(side)
+            elif explicit is not None:
+                obj_id = id(explicit)
+                if obj_id not in seen_ids:
+                    seen_ids.add(obj_id)
+                    reset_fn = getattr(explicit, "reset", None)
+                    if callable(reset_fn):
+                        reset_fn()
+            for (cached_side, _), retargeter in self._cached.items():
+                if cached_side != side:
+                    continue
+                if isinstance(retargeter, AsyncSharpaV4HandRetargeter):
+                    retargeter.reset(side)
+                else:
+                    obj_id = id(retargeter)
+                    if obj_id not in seen_ids:
+                        seen_ids.add(obj_id)
+                        reset_fn = getattr(retargeter, "reset", None)
+                        if callable(reset_fn):
+                            reset_fn()
+
+        if isinstance(self._explicit, AsyncSharpaV4HandRetargeter):
+            for side in sorted(side_set):
+                self._explicit.reset(side)
+        elif self._explicit is not None and (
+            not profile_hands or set(profile_hands).issubset(side_set)
+        ):
+            obj_id = id(self._explicit)
+            if obj_id not in seen_ids:
+                seen_ids.add(obj_id)
+                reset_fn = getattr(self._explicit, "reset", None)
+                if callable(reset_fn):
+                    reset_fn()
 
     @staticmethod
     def config_for_side(side: ArmSide, config: SessionConfig) -> dict[str, Any]:
@@ -212,6 +332,133 @@ class HandRetargeterManager:
         if side_cfg:
             merged.update(side_cfg)
         return merged
+
+    @staticmethod
+    def _v4_options(
+        retargeter_cfg: Mapping[str, Any],
+        config: SessionConfig,
+    ) -> tuple[str | None, str | None, float, float, float]:
+        raw_assets = retargeter_cfg.get("assets_dir")
+        assets_dir = (
+            str(raw_assets) if raw_assets is not None else config.sharpa_v4_assets_dir
+        )
+        raw_python = retargeter_cfg.get("worker_python")
+        worker_python = (
+            str(raw_python) if raw_python is not None else config.sharpa_v4_python
+        )
+        filter_alpha = float(
+            retargeter_cfg.get("filter_alpha", config.sharpa_v4_filter_alpha)
+        )
+        startup_timeout_s = float(retargeter_cfg.get("startup_timeout_s", 30.0))
+        response_timeout_s = float(retargeter_cfg.get("response_timeout_s", 2.0))
+        return (
+            assets_dir,
+            worker_python,
+            filter_alpha,
+            startup_timeout_s,
+            response_timeout_s,
+        )
+
+    @staticmethod
+    def _wrap_v4_for_side(
+        v4: AsyncSharpaV4HandRetargeter,
+        side: ArmSide,
+        retargeter_cfg: Mapping[str, Any],
+    ) -> HandRetargeter:
+        raw_lp_alpha = retargeter_cfg.get("lp_alpha")
+        if raw_lp_alpha is not None:
+            lp_alpha = validate_lp_alpha(raw_lp_alpha, label="lp_alpha")
+            if lp_alpha < 1.0:
+                return LowPassHandRetargeter(
+                    SideScopedHandRetargeter(v4, side),
+                    alpha=lp_alpha,
+                )
+        return v4
+
+    def _get_or_create_v4(
+        self,
+        retargeter_cfg: Mapping[str, Any],
+        config: SessionConfig,
+    ) -> AsyncSharpaV4HandRetargeter:
+        key = self._v4_options(retargeter_cfg, config)
+        existing = self._shared_v4.get(key)
+        if existing is not None and not existing.closed:
+            return existing
+        (
+            assets_dir,
+            worker_python,
+            filter_alpha,
+            startup_timeout_s,
+            response_timeout_s,
+        ) = key
+        v4 = AsyncSharpaV4HandRetargeter(
+            assets_dir=assets_dir,
+            worker_python=worker_python,
+            filter_alpha=filter_alpha,
+            startup_timeout_s=startup_timeout_s,
+            response_timeout_s=response_timeout_s,
+        )
+        self._shared_v4[key] = v4
+        return v4
+
+    @staticmethod
+    def _resolve_sharpa_skeleton_fallback(
+        sample: HandInputFrame,
+        hand_prof: HandGroupProfile,
+        retargeter_cfg: Mapping[str, Any],
+    ) -> HandRetargeter:
+        fallback_cfg = {
+            k: v for k, v in retargeter_cfg.items() if k not in _V4_CONFIG_KEYS
+        }
+        return resolve_hand_retargeter(
+            "sharpa-skeleton",
+            sample,
+            hand_prof,
+            config=fallback_cfg or None,
+        )
+
+    def _prepare_auto_v4(
+        self,
+        retargeter_cfg: Mapping[str, Any],
+        config: SessionConfig,
+    ) -> AsyncSharpaV4HandRetargeter | None:
+        v4_key = self._v4_options(retargeter_cfg, config)
+        existing = self._shared_v4.get(v4_key)
+        if existing is not None and not existing.closed:
+            return existing
+        cached_reason = self._auto_v4_fallback_reasons.get(v4_key)
+        if cached_reason is not None:
+            self._warn_v4_fallback(cached_reason)
+            return None
+        assets_dir, worker_python, _, _, _ = v4_key
+        available, reason = probe_sharpa_v4_available(
+            assets_dir=assets_dir,
+            worker_python=worker_python,
+        )
+        if not available:
+            self._auto_v4_fallback_reasons[v4_key] = reason
+            self._warn_v4_fallback(reason)
+            return None
+        try:
+            return self._get_or_create_v4(retargeter_cfg, config)
+        except Exception as exc:
+            fail_reason = f"Sharpa V4 startup failed: {exc}"
+            self._auto_v4_fallback_reasons[v4_key] = fail_reason
+            self._warn_v4_fallback(fail_reason)
+            return None
+
+    def _warn_v4_fallback(self, reason: str) -> None:
+        if self._v4_fallback_warned:
+            return
+        self._v4_fallback_warned = True
+        logger.warning(
+            "Sharpa V4 retargeter unavailable (%s); falling back to geometric "
+            "'sharpa-skeleton'. Install litchi-hardware-sharpa, stage V4 assets "
+            "(LITCHI_RETARGET_V4_ASSETS_DIR / --sharpa-v4-assets-dir), and ensure "
+            "the CPython 3.10 retarget-v4 interpreter "
+            "(LITCHI_RETARGET_V4_PYTHON / --sharpa-v4-python) is configured.",
+            reason,
+        )
 
     def resolved_name(self, side: ArmSide, config: SessionConfig) -> str:
         explicit_side = self._explicit_by_side.get(side)
@@ -264,12 +511,47 @@ class HandRetargeterManager:
                 side, config.hand_retargeter
             )
             retargeter_cfg = self.config_for_side(side, config)
-            retargeter = resolve_hand_retargeter(
-                retargeter_name,
-                sample,
-                hand_prof,
-                config=retargeter_cfg or None,
-            )
+            if retargeter_name == SHARPA_V4_RETARGETER_NAME:
+                v4 = self._get_or_create_v4(retargeter_cfg, config)
+                retargeter = self._wrap_v4_for_side(v4, side, retargeter_cfg)
+            elif (
+                retargeter_name == "auto"
+                and hand_prof.hand_model == "sharpa"
+                and isinstance(sample, HumanHandFrame)
+            ):
+                v4_key = self._v4_options(retargeter_cfg, config)
+                existing = self._shared_v4.get(v4_key)
+                if existing is not None and not existing.closed:
+                    retargeter = self._wrap_v4_for_side(existing, side, retargeter_cfg)
+                elif v4_key in self._auto_v4_fallback_reasons:
+                    retargeter = self._resolve_sharpa_skeleton_fallback(
+                        sample, hand_prof, retargeter_cfg
+                    )
+                elif self._prepared:
+                    reason = (
+                        "Sharpa V4 was not pre-warmed before the control loop started; "
+                        "avoiding synchronous worker startup on the 60 Hz tick"
+                    )
+                    self._auto_v4_fallback_reasons[v4_key] = reason
+                    self._warn_v4_fallback(reason)
+                    retargeter = self._resolve_sharpa_skeleton_fallback(
+                        sample, hand_prof, retargeter_cfg
+                    )
+                else:
+                    v4 = self._prepare_auto_v4(retargeter_cfg, config)
+                    if v4 is not None:
+                        retargeter = self._wrap_v4_for_side(v4, side, retargeter_cfg)
+                    else:
+                        retargeter = self._resolve_sharpa_skeleton_fallback(
+                            sample, hand_prof, retargeter_cfg
+                        )
+            else:
+                retargeter = resolve_hand_retargeter(
+                    retargeter_name,
+                    sample,
+                    hand_prof,
+                    config=retargeter_cfg or None,
+                )
             self._cached[key] = retargeter
             with self._meta_lock:
                 self._resolved_names = {**self._resolved_names, side: retargeter.name}
@@ -326,6 +608,15 @@ def execute_control_tick(
                 session._hand_input.poll(tick_s)
             return TeleopCommand()
 
+        if session._homing.state in ("arming", "moving"):
+            home_cmd = session._step_homing(tick_s)
+            if session._homing.is_moving or home_cmd is not None:
+                if session._arm_input is not None:
+                    session._arm_input.poll(tick_s)
+                if session._hand_input is not None:
+                    session._hand_input.poll(tick_s)
+                return home_cmd
+
         arm_targets: dict[str, Pose] = {}
         arm_joint_targets: dict[str, tuple[float, ...]] = {}
         hand_targets: dict[str, tuple[float, ...]] = {}
@@ -337,9 +628,8 @@ def execute_control_tick(
             arm_samples = session._arm_input.poll(tick_s)
             session._write_sidecar_arm_samples(arm_samples)
 
-            groups_to_stop: list[str] = []
             disengaged_sides: list[ArmSide] = []
-            for side, arm_prof in session.profile.arms.items():
+            for side in session.profile.arms:
                 mapper = session._arm_mappers[side]
                 sample = arm_samples.get(side)
                 if sample is None:
@@ -360,12 +650,19 @@ def execute_control_tick(
                             was_active = mapper.state in ("aligning", "engaged")
                             mapper.set_clutched()
                             if was_active:
-                                groups_to_stop.append(arm_prof.group)
                                 disengaged_sides.append(side)
                 else:
                     if mapper.state == "clutched" and session.grip_released[side]:
                         mapper.begin_align()
 
+            include_coupled_hands = (
+                bool(session.config.hands_follow_arms)
+                and not session._hands_independent
+            )
+            groups_to_stop = session._groups_for_sides(
+                disengaged_sides,
+                include_hands=include_coupled_hands,
+            )
             if groups_to_stop:
                 try:
                     stop_res = session.sink.stop(
@@ -411,7 +708,6 @@ def execute_control_tick(
                         return TeleopCommand()
                     snapshot = None
 
-            paused_groups: list[str] = []
             paused_sides: list[ArmSide] = []
             engaged_paused_sides: list[ArmSide] = []
             for side, arm_prof in session.profile.arms.items():
@@ -478,11 +774,14 @@ def execute_control_tick(
                         arm_prof.group,
                         sample is not None,
                     )
-                    paused_groups.append(arm_prof.group)
                     paused_sides.append(side)
                     if prev_state == "engaged":
                         engaged_paused_sides.append(side)
 
+            paused_groups = session._groups_for_sides(
+                paused_sides,
+                include_hands=include_coupled_hands,
+            )
             if paused_groups:
                 try:
                     stop_res = session.sink.stop(

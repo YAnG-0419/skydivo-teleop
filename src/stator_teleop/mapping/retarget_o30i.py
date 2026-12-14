@@ -10,7 +10,7 @@ from stator_teleop.core.profiles import (
 )
 from stator_teleop.core.types import HandInputFrame, HumanHandFrame
 
-from .retarget_hands import HumanFingerAngles, extract_human_finger_angles
+from .hands.palm_frame import HumanFingerAngles, extract_human_finger_angles
 
 _DOF = len(LINKER_O30I_UNPREFIXED_JOINTS)
 _INDEX_BY_JOINT: dict[str, int] = {

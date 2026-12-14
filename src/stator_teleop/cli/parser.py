@@ -16,6 +16,7 @@ from stator_teleop.inputs import (
 )
 from stator_teleop.inputs.gello import DEFAULT_BAUDRATE
 from stator_teleop.mapping import list_hand_retargeters
+from stator_teleop.session import SHARPA_V4_RETARGETER_NAME
 
 CommandHandler = Callable[[argparse.Namespace], int]
 
@@ -119,6 +120,15 @@ def build_parser(*, handlers: Mapping[str, CommandHandler]) -> argparse.Argument
         ),
     )
     run_parser.add_argument(
+        "--pico-ignore-grip",
+        action="store_true",
+        help=(
+            "Ignore PICO controller grip values (report 0.0 / ungripped) when "
+            "--arm-input pico so wrist-strapped controllers work with heading "
+            "calibration and pedal clutches."
+        ),
+    )
+    run_parser.add_argument(
         "--arm-input-timeout-s",
         type=float,
         default=None,
@@ -168,21 +178,27 @@ def build_parser(*, handlers: Mapping[str, CommandHandler]) -> argparse.Argument
         default=None,
         help="Optional Manus ZMQ endpoint URL when --hand-input manus.",
     )
+    hand_retargeter_choices = (
+        "auto",
+        *sorted({*list_hand_retargeters(), SHARPA_V4_RETARGETER_NAME}),
+    )
     run_parser.add_argument(
         "--retargeter",
-        choices=("auto", *list_hand_retargeters()),
+        "--hand-retargeter",
+        dest="retargeter",
+        choices=hand_retargeter_choices,
         default="auto",
         help="Default hand retargeter for both hands (default: auto).",
     )
     run_parser.add_argument(
         "--left-retargeter",
-        choices=("auto", *list_hand_retargeters()),
+        choices=hand_retargeter_choices,
         default=None,
         help="Optional per-side hand retargeter override for the left hand.",
     )
     run_parser.add_argument(
         "--right-retargeter",
-        choices=("auto", *list_hand_retargeters()),
+        choices=hand_retargeter_choices,
         default=None,
         help="Optional per-side hand retargeter override for the right hand.",
     )
@@ -199,6 +215,31 @@ def build_parser(*, handlers: Mapping[str, CommandHandler]) -> argparse.Argument
         help=(
             "Optional first-order low-pass filter alpha in (0.0, 1.0] for hand "
             "retargeting outputs (1.0 disables filtering; lower values smooth more)."
+        ),
+    )
+    run_parser.add_argument(
+        "--sharpa-v4-assets-dir",
+        default=None,
+        help=(
+            "Optional root directory containing Sharpa V4 optimizer extensions and "
+            "Sharpa Wave URDFs (overrides LITCHI_RETARGET_V4_ASSETS_DIR)."
+        ),
+    )
+    run_parser.add_argument(
+        "--sharpa-v4-python",
+        default=None,
+        help=(
+            "Optional CPython 3.10 interpreter path for the isolated Sharpa V4 "
+            "retargeting worker (overrides LITCHI_RETARGET_V4_PYTHON)."
+        ),
+    )
+    run_parser.add_argument(
+        "--sharpa-v4-filter-alpha",
+        type=float,
+        default=1.0,
+        help=(
+            "Exponential filter alpha in (0.0, 1.0] for the Sharpa V4 retargeting "
+            "worker (default: 1.0)."
         ),
     )
     run_parser.add_argument(
@@ -413,6 +454,35 @@ def build_parser(*, handlers: Mapping[str, CommandHandler]) -> argparse.Argument
         "--start-clutched",
         action="store_true",
         help="Start arms and hands in safe clutched/held state until explicitly engaged by trigger.",
+    )
+    run_parser.add_argument(
+        "--hands-follow-arms",
+        action="store_true",
+        help=(
+            "Couple each hand to its same-side arm clutch (A/C toggles arm + hand "
+            "together) even when --start-clutched is set."
+        ),
+    )
+    run_parser.add_argument(
+        "--home-config",
+        type=Path,
+        default=None,
+        help=(
+            "Optional YAML file mapping motion group names (e.g. left_arm, right_arm) "
+            "to target home joint angles (rad) for dead-man Hold-to-Home."
+        ),
+    )
+    run_parser.add_argument(
+        "--home-hold-s",
+        type=float,
+        default=0.8,
+        help="Continuous trigger hold duration in seconds before Hold-to-Home starts (default: 0.8).",
+    )
+    run_parser.add_argument(
+        "--home-max-speed-rad-s",
+        type=float,
+        default=0.35,
+        help="Maximum joint interpolation speed in rad/s during Hold-to-Home (default: 0.35).",
     )
     run_parser.add_argument(
         "--control-socket",

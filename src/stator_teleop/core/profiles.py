@@ -32,6 +32,27 @@ SHARPA_UNPREFIXED_JOINTS: tuple[str, ...] = (
     "pinky_DIP",
 )
 
+# Joint limits from Sharpa Wave SE URDF ({left,right}_sharpa_wave.urdf) and SHARPA_WAVE_JOINT_SCHEMA
+_SHARPA_FOUR_FINGER_LIMITS: tuple[tuple[float, float], ...] = (
+    (-0.17453293, 1.5708),  # MCP_FE
+    (-0.3491, 0.3491),  # MCP_AA
+    (0.0, 1.7453),  # PIP
+    (0.0, 1.3963),  # DIP
+)
+
+SHARPA_WAVE_JOINT_LIMITS: tuple[tuple[float, float], ...] = (
+    (-0.1745, 1.9199),  # thumb_CMC_FE
+    (-0.3491, 0.3491),  # thumb_CMC_AA
+    (-0.5236, 1.3963),  # thumb_MCP_FE
+    (-0.3491, 0.3491),  # thumb_MCP_AA
+    (0.0, 1.7453),  # thumb_IP
+    *_SHARPA_FOUR_FINGER_LIMITS,  # index
+    *_SHARPA_FOUR_FINGER_LIMITS,  # middle
+    *_SHARPA_FOUR_FINGER_LIMITS,  # ring
+    (0.0, 0.2618),  # pinky_CMC
+    *_SHARPA_FOUR_FINGER_LIMITS,  # pinky
+)
+
 WUJI_UNPREFIXED_JOINTS: tuple[str, ...] = (
     "thumb_cmc_flex",
     "thumb_cmc_abd",
@@ -196,6 +217,7 @@ def _sharpa_hand(side: ArmSide) -> HandGroupProfile:
         home_positions=(0.0,) * len(SHARPA_UNPREFIXED_JOINTS),
         hand_model="sharpa",
         unit="rad",
+        joint_limits=SHARPA_WAVE_JOINT_LIMITS,
     )
 
 
@@ -747,7 +769,11 @@ def profile_from_embodiment_spec(
         )
         joint_limits = _extract_joint_limits(joints)
         if not joint_limits:
-            if hand_model == "wuji" and len(canonical_joints) == len(
+            if hand_model == "sharpa" and len(canonical_joints) == len(
+                SHARPA_WAVE_JOINT_LIMITS
+            ):
+                joint_limits = SHARPA_WAVE_JOINT_LIMITS
+            elif hand_model == "wuji" and len(canonical_joints) == len(
                 WUJI_HAND2_JOINT_LIMITS
             ):
                 joint_limits = WUJI_HAND2_JOINT_LIMITS

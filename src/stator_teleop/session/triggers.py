@@ -318,6 +318,7 @@ def handle_trigger(
 
     if kind == "stop":
         session._write_sidecar_trigger(event)
+        session._homing.cancel(reason="stop")
         session._clutch_all_locally()
         session._cancel_servo(only_if_in_flight=True)
         if session._connection_state == "connected":
@@ -359,6 +360,29 @@ def handle_trigger(
             session._launch_connect_worker()
         return True
 
+    if kind == "home_release":
+        session._write_sidecar_trigger(event)
+        outcome = session._homing.on_hold_released(now_s)
+        if outcome is not None:
+            session._handle_homing_outcome(outcome, tick_s=now_s)
+        return True
+
+    if kind == "hold_toggle":
+        session._write_sidecar_trigger(event)
+        if session._hold.is_inhibited:
+            session.request_resume(reason=f"trigger:{source}")
+        elif session._connection_state != "connected":
+            session._record_event(
+                "WARN",
+                source,
+                "Ignoring hold_toggle: server not connected (press 'x' to retry or 'q' to quit)",
+            )
+        else:
+            session._cancel_servo(only_if_in_flight=True)
+            session._hold.begin_immediate_hold(reason=f"trigger:{source}")
+            session._apply_hold_in_step(now_s, force_stop=True)
+        return True
+
     if session._connection_state != "connected":
         session._record_event(
             "WARN",
@@ -367,8 +391,29 @@ def handle_trigger(
         )
         return True
 
+    if kind == "home_hold":
+        session._write_sidecar_trigger(event)
+        if session._hold.is_inhibited:
+            session._record_event(
+                "WARN", source, "Session is held; resume before Hold-to-Home"
+            )
+            return True
+        if session._free_drive_active or session._pending_action == "TEACH ON":
+            session._record_event(
+                "WARN", source, "Exit teach mode (g) before Hold-to-Home"
+            )
+            return True
+        if session._homing.on_hold_pressed(now_s):
+            session._record_event(
+                "INFO",
+                source,
+                f"Hold-to-Home arming (keep holding {session.config.home_hold_s:.2f}s)...",
+            )
+        return True
+
     if kind == "recover_arms":
         session._write_sidecar_trigger(event)
+        session._cancel_homing(now_s, reason="recover_arms")
         if session._tool_runner.in_flight:
             session._record_event(
                 "WARN",
@@ -404,6 +449,7 @@ def handle_trigger(
 
     if kind == "teach_toggle":
         session._write_sidecar_trigger(event)
+        session._cancel_homing(now_s, reason="teach_toggle")
         if session._tool_runner.in_flight:
             session._record_event(
                 "WARN",
@@ -495,6 +541,16 @@ def handle_trigger(
             trigger_event=event,
         )
         return True
+
+    if session._homing.is_active and kind in (
+        "clutch_hold",
+        "clutch_release",
+        "clutch_toggle",
+        "left_clutch_toggle",
+        "right_clutch_toggle",
+        "hand_clutch_toggle",
+    ):
+        session._cancel_homing(now_s, reason=f"trigger:{kind}")
 
     session._write_sidecar_trigger(event)
 

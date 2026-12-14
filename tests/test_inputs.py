@@ -168,6 +168,8 @@ class _MockPicoSDK:
         self.headset_pose: Any = [0.0, 1.6, 0.0, 0.0, 0.0, 0.0, 1.0]
         self.left_grip: float | None = 0.0
         self.right_grip: float | None = 0.0
+        self.left_trigger: float | None = None
+        self.right_trigger: float | None = None
         self.a_button = False
         self.b_button = False
         self.x_button = False
@@ -198,6 +200,12 @@ class _MockPicoSDK:
 
     def get_right_grip(self) -> float | None:
         return self.right_grip
+
+    def get_left_trigger(self) -> float | None:
+        return self.left_trigger
+
+    def get_right_trigger(self) -> float | None:
+        return self.right_trigger
 
     def get_A_button(self) -> bool:
         return self.a_button
@@ -534,6 +542,38 @@ class TestPicoArmInput:
         assert sdk.init_calls == 2
         adapter.close()
 
+    def test_ignore_grip_allows_wrist_strapped_heading_calibration(self) -> None:
+        sdk = _MockPicoSDK()
+        adapter = PicoArmInput(
+            sdk=sdk,
+            sides=("left", "right"),
+            calibrate_heading=True,
+            ignore_grip=True,
+        )
+        adapter.start()
+
+        # Both grip paddles continuously squeezed (wrist straps), yet heading cal succeeds.
+        sdk.left_grip = 1.0
+        sdk.right_grip = 1.0
+        sdk.stamp_ns = 100
+        assert adapter.poll(1.0) == {}
+        assert not adapter.heading_ready
+
+        sdk.stamp_ns = 200
+        sdk.a_button = True
+        assert adapter.poll(1.02) == {}
+
+        sdk.stamp_ns = 300
+        sdk.a_button = False
+        samples = adapter.poll(1.04)
+        assert adapter.heading_ready
+        assert set(samples) == {"left", "right"}
+        assert samples["left"].raw_grip == 0.0
+        assert samples["left"].gripped is False
+        assert samples["right"].raw_grip == 0.0
+        assert samples["right"].gripped is False
+        adapter.close()
+
 
 class TestPicoTriggerSource:
     def test_rising_edge_startup_suppression_and_registry(self) -> None:
@@ -638,6 +678,51 @@ class TestPicoTriggerSource:
         src = PicoTriggerSource(sdk=None)
         with pytest.raises(RuntimeError, match="xrobotoolkit_sdk"):
             src.start()
+
+    def test_left_trigger_hold_release_startup_suppression_and_stale_failsafe(
+        self,
+    ) -> None:
+        sdk = _MockPicoSDK()
+        src = PicoTriggerSource(sdk=sdk, stale_timeout_s=0.35)
+        src.start()
+
+        # Held at startup -> suppressed until released below low threshold.
+        sdk.stamp_ns = 100
+        sdk.left_trigger = 0.9
+        assert src.poll(1.0) == []
+
+        # Released -> armed (no release event because never active).
+        sdk.stamp_ns = 200
+        sdk.left_trigger = 0.1
+        assert src.poll(1.02) == []
+
+        # Squeezed past high threshold -> emits home_hold.
+        sdk.stamp_ns = 300
+        sdk.left_trigger = 0.8
+        ev_hold = src.poll(1.04)
+        assert [e.kind for e in ev_hold] == ["home_hold"]
+        assert ev_hold[0].payload["trigger"] == "LEFT_TRIGGER"
+
+        # Hysteresis deadband (0.5) stays held without emitting duplicates.
+        sdk.stamp_ns = 400
+        sdk.left_trigger = 0.5
+        assert src.poll(1.06) == []
+
+        # Released below low threshold -> emits home_release.
+        sdk.stamp_ns = 500
+        sdk.left_trigger = 0.2
+        ev_rel = src.poll(1.08)
+        assert [e.kind for e in ev_rel] == ["home_release"]
+
+        # Re-squeeze then stall PICO stream past stale_timeout_s -> fail-safe home_release.
+        sdk.stamp_ns = 600
+        sdk.left_trigger = 0.9
+        assert [e.kind for e in src.poll(1.10)] == ["home_hold"]
+        assert src.poll(1.30) == []  # within stale timeout
+        ev_stale = src.poll(1.50)  # > 0.35s stale
+        assert [e.kind for e in ev_stale] == ["home_release"]
+        assert ev_stale[0].payload["reason"] == "stale"
+        src.close()
 
 
 class _FakeZenohPayload:
@@ -1005,6 +1090,7 @@ class TestUsbPedalTriggerSource:
     def test_multi_device_colleague_pedal_map_press_only_and_select(self) -> None:
         assert COLLEAGUE_PEDAL_KEYCODE_MAP == {
             30: ("left_clutch_toggle", None),
+            48: ("hold_toggle", None),
             46: ("right_clutch_toggle", None),
             16: ("right_clutch_toggle", None),
             57: ("hand_clutch_toggle", None),
@@ -1013,6 +1099,7 @@ class TestUsbPedalTriggerSource:
         assert COLLEAGUE_KEYBOARD_KEY_MAP["q"] == "stop"
         assert COLLEAGUE_KEYBOARD_KEY_MAP["1"] == "left_clutch_toggle"
         assert COLLEAGUE_KEYBOARD_KEY_MAP["2"] == "right_clutch_toggle"
+        assert COLLEAGUE_KEYBOARD_KEY_MAP["b"] == "hold_toggle"
         assert COLLEAGUE_KEYBOARD_KEY_MAP["h"] == "hand_clutch_toggle"
         assert COLLEAGUE_KEYBOARD_KEY_MAP["r"] == "record_toggle"
 

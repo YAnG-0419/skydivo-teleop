@@ -6,17 +6,17 @@ from typing import Any
 from stator_teleop.core.profiles import HandGroupProfile
 from stator_teleop.core.types import HandInputFrame, HandInputSample, HumanHandFrame
 
+from .hands import (
+    LinkerG20Retargeter,
+    SharpaSkeletonRetargeter,
+    WujiHandRetargeter,
+)
 from .low_pass import validate_lp_alpha
 from .retarget import (
     DirectJointHandRetargeter,
     HandRetargeter,
     LowPassHandRetargeter,
     SharpaDirectRetargeter,
-)
-from .retarget_hands import (
-    LinkerG20Retargeter,
-    SharpaSkeletonRetargeter,
-    WujiHandRetargeter,
 )
 from .retarget_o30i import LinkerO30iRetargeter
 

@@ -37,6 +37,7 @@ from stator_teleop.session.control_bridge import (
     SessionControlBridge,
 )
 from stator_teleop.session.hold import HoldController
+from stator_teleop.session.homing import HoldToHomeController, HomeOutcome, HomeState
 from stator_teleop.session.recording import RecordingCoordinator
 from stator_teleop.session.telemetry import (
     SessionStats,
@@ -117,8 +118,12 @@ class TeleopSession:
         self._init_profile_state()
 
         self._global_pedal_clutched: bool = False
-        self._hands_independent: bool = bool(config.start_clutched)
-        self._hands_clutched: bool = bool(config.start_clutched)
+        self._hands_independent: bool = bool(config.start_clutched) and not bool(
+            config.hands_follow_arms
+        )
+        self._hands_clutched: bool = bool(config.start_clutched) and not bool(
+            config.hands_follow_arms
+        )
         self._hand_only_disengaged: bool = bool(config.start_clutched)
 
         self.phase: SessionPhase = "idle"
@@ -128,6 +133,10 @@ class TeleopSession:
         self._telemetry = SessionTelemetry(self.stats)
         self._telemetry_lock = self._telemetry.lock
         self._hold = HoldController()
+        self._homing = HoldToHomeController(
+            hold_s=config.home_hold_s,
+            max_speed_rad_s=config.home_max_speed_rad_s,
+        )
         self._connection = ConnectionSupervisor(sink)
         self._tool_runner = ToolActionRunner()
         self._control_bridge: SessionControlBridge | None = None
@@ -263,6 +272,14 @@ class TeleopSession:
     @property
     def motion_stopped(self) -> bool:
         return self._hold.motion_stopped
+
+    @property
+    def homing_state(self) -> HomeState:
+        return self._homing.state
+
+    @property
+    def homing_active(self) -> bool:
+        return self._homing.is_moving
 
     @property
     def control_bridge(self) -> SessionControlBridge | None:
@@ -404,13 +421,20 @@ class TeleopSession:
             on_resumed=self._emit_resume_effects,
         )
 
-    def _apply_hold_in_step(self, tick_s: float) -> None:
+    def _apply_hold_in_step(self, tick_s: float, *, force_stop: bool = False) -> None:
         pending = self._hold.begin_apply()
         if pending is None:
             return
 
+        if self._homing.is_active:
+            self._homing.cancel(reason="session_hold")
+            with self._telemetry_lock:
+                if self._pending_action == "HOMING":
+                    self._pending_action = None
+
         was_active = (
-            (not pending.was_motion_stopped)
+            force_stop
+            or (not pending.was_motion_stopped)
             or self.clutch_engaged
             or any(self._hand_active.values())
         )
@@ -450,6 +474,171 @@ class TeleopSession:
 
         if self._hold.confirm_hold(pending.generation):
             self._emit_hold_confirmed_effects(pending.reason, pending.request_id)
+
+    def _stop_homing_groups(
+        self,
+        groups: Sequence[str],
+        *,
+        tick_s: float,
+        context: str,
+    ) -> None:
+        requested = tuple(groups) or None
+        if self._connection_state != "connected":
+            return
+        try:
+            stop_res = self.sink.stop("controlled_stop", groups=requested)
+            verify_stop_confirmed(
+                stop_res,
+                level="controlled_stop",
+                requested_groups=requested,
+                allow_none=True,
+            )
+        except Exception as exc:
+            self._hold.mark_motion_unknown(requested)
+            self._handle_sink_error(exc, tick_s=tick_s, context=context)
+        else:
+            self._hold.mark_motion_stopped(requested)
+
+    def _handle_homing_outcome(
+        self,
+        outcome: HomeOutcome,
+        *,
+        tick_s: float,
+        stop_if_needed: bool = True,
+    ) -> None:
+        if outcome.kind == "started":
+            with self._telemetry_lock:
+                self._pending_action = "HOMING"
+            self._record_event(
+                "INFO", "homing", f"Hold-to-Home started: {outcome.reason}"
+            )
+            logger.info("Hold-to-Home started: %s", outcome.reason)
+            return
+
+        with self._telemetry_lock:
+            if self._pending_action == "HOMING":
+                self._pending_action = None
+
+        if outcome.kind == "completed":
+            if stop_if_needed and outcome.groups:
+                self._stop_homing_groups(
+                    outcome.groups, tick_s=tick_s, context="homing_complete_stop"
+                )
+            self._clutch_all_locally()
+            self._record_event(
+                "INFO",
+                "homing",
+                f"Hold-to-Home complete ({outcome.reason}) — clutched idle",
+            )
+            logger.info("Hold-to-Home complete (%s) — clutched idle", outcome.reason)
+            return
+
+        if outcome.kind == "cancelled":
+            if stop_if_needed and outcome.groups:
+                self._stop_homing_groups(
+                    outcome.groups, tick_s=tick_s, context="homing_cancel_stop"
+                )
+            self._clutch_all_locally()
+            if outcome.error is not None:
+                self._handle_sink_error(
+                    outcome.error, tick_s=tick_s, context="homing_observe"
+                )
+            self._record_event(
+                "WARN",
+                "homing",
+                f"Hold-to-Home cancelled ({outcome.reason}) — clutched idle",
+            )
+            logger.warning(
+                "Hold-to-Home cancelled (%s) — clutched idle", outcome.reason
+            )
+            return
+
+        if outcome.kind in ("noop", "failed"):
+            self._clutch_all_locally()
+            if outcome.error is not None:
+                self._handle_sink_error(
+                    outcome.error, tick_s=tick_s, context="homing_start"
+                )
+            self._record_event(
+                "WARN",
+                "homing",
+                f"Hold-to-Home skipped ({outcome.reason})",
+            )
+            logger.warning("Hold-to-Home skipped (%s)", outcome.reason)
+            return
+
+        if outcome.kind == "disarmed":
+            self._record_event(
+                "INFO", "homing", f"Hold-to-Home disarmed ({outcome.reason})"
+            )
+
+    def _cancel_homing(
+        self,
+        tick_s: float,
+        *,
+        reason: str,
+        stop_robot: bool = True,
+    ) -> None:
+        outcome = self._homing.cancel(reason=reason)
+        if outcome is not None:
+            self._handle_homing_outcome(
+                outcome, tick_s=tick_s, stop_if_needed=stop_robot
+            )
+
+    def _step_homing(self, tick_s: float) -> TeleopCommand | None:
+        if self._homing.state not in ("arming", "moving"):
+            return None
+
+        was_moving = self._homing.is_moving
+        result = self._homing.tick(
+            tick_s,
+            profile=self.profile,
+            home_joints=self.config.home_joints,
+            observe_fn=self.sink.observe,
+            ttl_s=self.config.servo_ttl_s,
+            max_joint_step_rad=self.config.max_joint_step_rad,
+        )
+
+        if not was_moving and self._homing.is_moving:
+            self._clutch_all_locally()
+            with self._telemetry_lock:
+                self._hand_active = {side: False for side in self.profile.hands}
+
+        sent_cmd: TeleopCommand | None = None
+        if result.command is not None and not result.command.is_empty():
+            commanded_groups = (
+                *result.command.arm_joints.keys(),
+                *result.command.hand_joints.keys(),
+            )
+            try:
+                self.sink.send_servo(result.command)
+            except Exception as exc:
+                self._hold.mark_motion_unknown(commanded_groups)
+                cancel_outcome = self._homing.cancel(reason=f"send_servo failed: {exc}")
+                with self._telemetry_lock:
+                    if self._pending_action == "HOMING":
+                        self._pending_action = None
+                self._clutch_all_locally()
+                self._handle_sink_error(exc, tick_s=tick_s, context="homing_servo")
+                if cancel_outcome is not None and self._connection_state == "connected":
+                    self._stop_homing_groups(
+                        commanded_groups, tick_s=tick_s, context="homing_error_stop"
+                    )
+                self._record_event(
+                    "WARN",
+                    "homing",
+                    f"Hold-to-Home cancelled (send_servo failed: {exc}) — clutched idle",
+                )
+                return TeleopCommand()
+            self.stats.commands_sent += 1
+            self._hold.mark_motion_active(commanded_groups)
+            self._record_sidecar_command(tick_s, result.command)
+            sent_cmd = result.command
+
+        if result.outcome is not None:
+            self._handle_homing_outcome(result.outcome, tick_s=tick_s)
+
+        return sent_cmd
 
     # ------------------------------------------------------------------
     # Internal helpers used by tick / triggers / connection
@@ -492,7 +681,11 @@ class TeleopSession:
 
     def _clutch_all_locally(self) -> None:
         self._clutch_arms_locally()
-        self._hands_clutched = True
+        if self.config.hands_follow_arms:
+            self._hands_independent = False
+            self._hands_clutched = False
+        else:
+            self._hands_clutched = True
         self._hand_only_disengaged = True
         self._reset_hand_retargeters()
 
@@ -817,6 +1010,7 @@ class TeleopSession:
             or any(self._hand_active.values())
         )
         self._cancel_servo()
+        self._homing.cancel(reason="transport_drop")
         self._clutch_all_locally()
         self._recording.on_transport_drop()
 
@@ -888,12 +1082,22 @@ class TeleopSession:
         self._recording.reset_for_start()
         trace_id = self._ensure_trace_id()
 
-        if self._arm_input is not None:
-            self._arm_input.start()
-        if self._hand_input is not None:
-            self._hand_input.start()
-        for trigger in self._triggers:
-            trigger.start()
+        try:
+            self._hand_retargeter_mgr.prepare(
+                self.profile,
+                self.config,
+                has_hand_input=self._hand_input is not None,
+            )
+            if self._arm_input is not None:
+                self._arm_input.start()
+            if self._hand_input is not None:
+                self._hand_input.start()
+            for trigger in self._triggers:
+                trigger.start()
+        except Exception:
+            self._close_local_adapters()
+            self._hand_retargeter_mgr.close()
+            raise
 
         if self.config.control_socket is not None and self._control_bridge is None:
             bridge = SessionControlBridge(
@@ -905,6 +1109,7 @@ class TeleopSession:
                 bridge.start()
             except Exception:
                 self._close_local_adapters()
+                self._hand_retargeter_mgr.close()
                 raise
             self._control_bridge = bridge
 
@@ -951,6 +1156,11 @@ class TeleopSession:
                 self._bind_profile(
                     connect_result.resolved_profile,
                     arm_input=connect_result.created_arm_input,
+                )
+                self._hand_retargeter_mgr.prepare(
+                    self.profile,
+                    self.config,
+                    has_hand_input=self._hand_input is not None,
                 )
             elif (
                 connect_result.created_arm_input is not None and self._arm_input is None
@@ -1002,6 +1212,7 @@ class TeleopSession:
                 self._control_bridge.close()
                 self._control_bridge = None
             self._close_local_adapters()
+            self._hand_retargeter_mgr.close()
             if (
                 connect_result is not None
                 and connect_result.created_arm_input is not None
@@ -1280,6 +1491,7 @@ class TeleopSession:
             return
         self._telemetry.finalize_exit_telemetry(self.snapshot)
         self._closed = True
+        self._homing.cancel(reason="session_close")
         self._cancel_servo()
         self._connection.close(join_timeout_s=0.5)
         self._tool_runner.join(timeout_s=0.5)
@@ -1306,6 +1518,10 @@ class TeleopSession:
         self._recording.close(is_connected=self._connection_state == "connected")
         self._clutch_all_locally()
         self._close_local_adapters()
+        try:
+            self._hand_retargeter_mgr.close()
+        except Exception:
+            pass
 
         try:
             self.sink.close()

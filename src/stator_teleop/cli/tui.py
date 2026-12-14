@@ -39,9 +39,9 @@ def format_controls_legend(
     if "usb_pedal" in trigger_names:
         if pedal_keymap == "colleague":
             parts.append(
-                "Pedal: A=L C/Q=R Spc=H L=Rec"
+                "Pedal: A=L B=Hold C/Q=R Spc=H L=Rec"
                 if compact
-                else "Pedals: A=L-arm C/Q=R-arm Space=hands L=rec"
+                else "Pedals: A=L-arm B=hold C/Q=R-arm Space=hands L=rec"
             )
         else:
             parts.append(

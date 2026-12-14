@@ -23,6 +23,15 @@ DEFAULT_PICO_BUTTON_MAP: dict[str, TriggerKind] = {
     "Y": "episode_discard",
 }
 
+DEFAULT_PICO_HOLD_MAP: dict[str, tuple[TriggerKind, TriggerKind]] = {
+    "LEFT_TRIGGER": ("home_hold", "home_release"),
+}
+
+_PICO_TRIGGER_GETTERS: dict[str, str] = {
+    "LEFT_TRIGGER": "get_left_trigger",
+    "RIGHT_TRIGGER": "get_right_trigger",
+}
+
 _PICO_BUTTON_GETTERS: dict[str, str] = {
     "A": "get_A_button",
     "B": "get_B_button",
@@ -147,6 +156,7 @@ class PicoArmInput:
         high: float = 0.65,
         stale_timeout_s: float = 0.35,
         calibrate_heading: bool = False,
+        ignore_grip: bool = False,
         reconnect_interval_s: float | None = None,
     ) -> None:
         if not operator_frame:
@@ -175,6 +185,7 @@ class PicoArmInput:
         self._sides: tuple[ArmSide, ...] = tuple(validated_sides)
         self._operator_frame = operator_frame
         self._stale_timeout_s = float(stale_timeout_s)
+        self._ignore_grip = bool(ignore_grip)
         self._reconnect_interval_s = resolved_reconnect
         self._hysteresis: dict[ArmSide, GripHysteresis] = {
             side: GripHysteresis(
@@ -255,6 +266,8 @@ class PicoArmInput:
             hyst.reset()
 
     def _read_raw_grip(self, side: ArmSide) -> float | None:
+        if self._ignore_grip:
+            return 0.0
         raw_grip_obj = (
             self._sdk.get_left_grip() if side == "left" else self._sdk.get_right_grip()
         )
@@ -388,12 +401,17 @@ class PicoArmInput:
 
 
 class PicoTriggerSource:
-    """Read-only non-blocking trigger source reading PICO VR controller buttons."""
+    """Read-only non-blocking trigger source reading PICO VR buttons and analog triggers."""
 
     def __init__(
         self,
         sdk: Any | None = None,
         button_map: Mapping[str, TriggerKind] | None = None,
+        *,
+        hold_map: Mapping[str, tuple[TriggerKind, TriggerKind]] | None = None,
+        trigger_low: float = 0.35,
+        trigger_high: float = 0.65,
+        stale_timeout_s: float = 0.35,
     ) -> None:
         raw_map = DEFAULT_PICO_BUTTON_MAP if button_map is None else button_map
         normalized: dict[str, TriggerKind] = {}
@@ -404,12 +422,42 @@ class PicoTriggerSource:
                 raise ValueError(f"Unknown PICO button {btn!r}; supported: {supported}")
             normalized[key] = kind
 
+        raw_hold = DEFAULT_PICO_HOLD_MAP if hold_map is None else hold_map
+        normalized_hold: dict[str, tuple[TriggerKind, TriggerKind]] = {}
+        for trig, pair in raw_hold.items():
+            key = str(trig).strip().upper()
+            if key not in _PICO_TRIGGER_GETTERS:
+                supported = ", ".join(sorted(_PICO_TRIGGER_GETTERS))
+                raise ValueError(
+                    f"Unknown PICO analog trigger {trig!r}; supported: {supported}"
+                )
+            press_kind, release_kind = pair
+            normalized_hold[key] = (press_kind, release_kind)
+
+        if (
+            not math.isfinite(trigger_low)
+            or not math.isfinite(trigger_high)
+            or not (0.0 <= trigger_low < trigger_high <= 1.0)
+        ):
+            raise ValueError(
+                "trigger_low and trigger_high must be finite with 0.0 <= trigger_low < trigger_high <= 1.0"
+            )
+        if not math.isfinite(stale_timeout_s) or stale_timeout_s <= 0.0:
+            raise ValueError("stale_timeout_s must be finite and > 0.0")
+
         self._injected_sdk: Any | None = sdk
         self._sdk: Any | None = sdk
         self._button_map: dict[str, TriggerKind] = normalized
+        self._hold_map: dict[str, tuple[TriggerKind, TriggerKind]] = normalized_hold
+        self._trigger_low = float(trigger_low)
+        self._trigger_high = float(trigger_high)
+        self._stale_timeout_s = float(stale_timeout_s)
         self._started = False
         self._last_stamp_ns: int = 0
+        self._last_fresh_s: float | None = None
         self._prev_pressed: dict[str, bool] = {btn: True for btn in self._button_map}
+        self._trigger_armed: dict[str, bool] = {trig: False for trig in self._hold_map}
+        self._trigger_active: dict[str, bool] = {trig: False for trig in self._hold_map}
 
     @property
     def name(self) -> str:
@@ -425,18 +473,45 @@ class PicoTriggerSource:
             self._started = True
 
         self._last_stamp_ns = 0
+        self._last_fresh_s = None
         self._prev_pressed = {btn: True for btn in self._button_map}
+        self._trigger_armed = {trig: False for trig in self._hold_map}
+        self._trigger_active = {trig: False for trig in self._hold_map}
+
+    def _release_active_holds(self, now_f: float, *, reason: str) -> list[TriggerEvent]:
+        events: list[TriggerEvent] = []
+        for trig, (_, release_kind) in self._hold_map.items():
+            if self._trigger_active.get(trig, False):
+                self._trigger_active[trig] = False
+                self._trigger_armed[trig] = False
+                events.append(
+                    TriggerEvent(
+                        kind=release_kind,
+                        stamp_s=now_f,
+                        side=None,
+                        source=self.name,
+                        payload={"trigger": trig, "reason": reason},
+                    )
+                )
+        return events
 
     def poll(self, now_s: float) -> list[TriggerEvent]:
         if not self._started or self._sdk is None or not math.isfinite(now_s):
             return []
 
+        now_f = float(now_s)
         stamp_ns = int(self._sdk.get_time_stamp_ns())
         if stamp_ns <= 0 or stamp_ns <= self._last_stamp_ns:
+            if any(self._trigger_active.values()) and (
+                self._last_fresh_s is None
+                or now_f < self._last_fresh_s
+                or (now_f - self._last_fresh_s) > self._stale_timeout_s
+            ):
+                return self._release_active_holds(now_f, reason="stale")
             return []
         self._last_stamp_ns = stamp_ns
+        self._last_fresh_s = now_f
 
-        now_f = float(now_s)
         events: list[TriggerEvent] = []
         for btn, kind in self._button_map.items():
             getter = getattr(self._sdk, _PICO_BUTTON_GETTERS[btn], None)
@@ -455,6 +530,61 @@ class PicoTriggerSource:
                         payload={"button": btn},
                     )
                 )
+
+        for trig, (press_kind, release_kind) in self._hold_map.items():
+            getter = getattr(self._sdk, _PICO_TRIGGER_GETTERS[trig], None)
+            if not callable(getter):
+                continue
+            raw_obj = getter()
+            raw_val: float | None = None
+            if raw_obj is not None:
+                try:
+                    candidate = float(raw_obj)
+                except (TypeError, ValueError):
+                    candidate = float("nan")
+                if math.isfinite(candidate):
+                    raw_val = candidate
+            if raw_val is None:
+                if self._trigger_active.get(trig, False):
+                    self._trigger_active[trig] = False
+                    self._trigger_armed[trig] = False
+                    events.append(
+                        TriggerEvent(
+                            kind=release_kind,
+                            stamp_s=now_f,
+                            side=None,
+                            source=self.name,
+                            payload={"trigger": trig, "value": None},
+                        )
+                    )
+                continue
+            if not self._trigger_armed.get(trig, False):
+                if raw_val <= self._trigger_low:
+                    self._trigger_armed[trig] = True
+                continue
+            if not self._trigger_active.get(trig, False):
+                if raw_val >= self._trigger_high:
+                    self._trigger_active[trig] = True
+                    events.append(
+                        TriggerEvent(
+                            kind=press_kind,
+                            stamp_s=now_f,
+                            side=None,
+                            source=self.name,
+                            payload={"trigger": trig, "value": raw_val},
+                        )
+                    )
+            elif raw_val <= self._trigger_low:
+                self._trigger_active[trig] = False
+                events.append(
+                    TriggerEvent(
+                        kind=release_kind,
+                        stamp_s=now_f,
+                        side=None,
+                        source=self.name,
+                        payload={"trigger": trig, "value": raw_val},
+                    )
+                )
         return events
 
     def close(self) -> None:
@@ -466,4 +596,7 @@ class PicoTriggerSource:
                 self._sdk.close()
         self._started = False
         self._last_stamp_ns = 0
+        self._last_fresh_s = None
         self._prev_pressed = {btn: True for btn in self._button_map}
+        self._trigger_armed = {trig: False for trig in self._hold_map}
+        self._trigger_active = {trig: False for trig in self._hold_map}

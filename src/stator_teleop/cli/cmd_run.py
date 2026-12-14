@@ -48,6 +48,7 @@ def build_arm_input(
     profile: EmbodimentProfile | None = None,
     start_clutched: bool = False,
     pico_calibrate_heading: bool = False,
+    pico_ignore_grip: bool = False,
     arm_input_timeout_s: float | None = None,
 ) -> ArmInputAdapter | None:
     is_gello = kind in ("gello", "gello-franka", "gello-ur")
@@ -66,6 +67,7 @@ def build_arm_input(
             kwargs["default_gripped"] = False
     elif kind == "pico":
         kwargs["calibrate_heading"] = pico_calibrate_heading
+        kwargs["ignore_grip"] = pico_ignore_grip
         if profile is not None:
             kwargs["operator_frame"] = profile.operator_frame
             if profile.arms:
@@ -195,6 +197,45 @@ def load_retargeter_config_yaml(
     return dict(raw), {}
 
 
+def load_home_config_yaml(path: Path | None) -> dict[str, tuple[float, ...]]:
+    if path is None:
+        return {}
+    raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+    if raw is None:
+        return {}
+    if not isinstance(raw, Mapping):
+        raise ValueError(f"Home config {path} must contain a top-level YAML mapping")
+    source = raw.get("home_joints", raw) if "home_joints" in raw else raw
+    if not isinstance(source, Mapping):
+        raise ValueError(f"{path}: 'home_joints' must be a mapping")
+    parsed: dict[str, tuple[float, ...]] = {}
+    for raw_group, raw_vals in source.items():
+        if not isinstance(raw_group, str) or not raw_group.strip():
+            raise ValueError(
+                f"{path}: home group key must be a non-empty string, got {raw_group!r}"
+            )
+        if isinstance(raw_vals, str | bytes) or not isinstance(raw_vals, Sequence):
+            raise ValueError(
+                f"{path}: home joints for {raw_group!r} must be a sequence of floats"
+            )
+        vals: list[float] = []
+        for idx, item in enumerate(raw_vals):
+            if isinstance(item, bool) or not isinstance(item, int | float):
+                raise ValueError(
+                    f"{path}: {raw_group!r}[{idx}] must be a real number, got {item!r}"
+                )
+            val = float(item)
+            if not math.isfinite(val):
+                raise ValueError(
+                    f"{path}: {raw_group!r}[{idx}] must be finite, got {item!r}"
+                )
+            vals.append(val)
+        if not vals:
+            raise ValueError(f"{path}: home joints for {raw_group!r} must be non-empty")
+        parsed[raw_group.strip()] = tuple(vals)
+    return parsed
+
+
 def resolve_arm_one_euro(
     cutoff_hz: float | None,
     beta: float | None,
@@ -314,7 +355,12 @@ def cmd_run(
         )
 
     start_clutched = bool(getattr(args, "start_clutched", False))
+    hands_follow_arms = bool(getattr(args, "hands_follow_arms", False))
     pico_calibrate_heading = bool(getattr(args, "pico_calibrate_heading", False))
+    pico_ignore_grip = bool(getattr(args, "pico_ignore_grip", False))
+    home_joints = load_home_config_yaml(getattr(args, "home_config", None))
+    home_hold_s = float(getattr(args, "home_hold_s", 0.8))
+    home_max_speed_rad_s = float(getattr(args, "home_max_speed_rad_s", 0.35))
     raw_arm_timeout = getattr(args, "arm_input_timeout_s", None)
     arm_input_timeout_s = (
         float(raw_arm_timeout)
@@ -333,6 +379,7 @@ def cmd_run(
             profile=preset_profile,
             start_clutched=start_clutched,
             pico_calibrate_heading=pico_calibrate_heading,
+            pico_ignore_grip=pico_ignore_grip,
             arm_input_timeout_s=arm_input_timeout_s,
         )
     else:
@@ -356,6 +403,7 @@ def cmd_run(
                     profile=resolved_profile,
                     start_clutched=start_clutched,
                     pico_calibrate_heading=pico_calibrate_heading,
+                    pico_ignore_grip=pico_ignore_grip,
                     arm_input_timeout_s=arm_input_timeout_s,
                 )
 
@@ -447,6 +495,10 @@ def cmd_run(
         preset_profile.operator_frame if preset_profile is not None else "torso"
     )
     profile_label = preset_profile.name if preset_profile is not None else args.profile
+    raw_sharpa_v4_alpha = getattr(args, "sharpa_v4_filter_alpha", None)
+    sharpa_v4_filter_alpha = (
+        1.0 if raw_sharpa_v4_alpha is None else float(raw_sharpa_v4_alpha)
+    )
     config = SessionConfig(
         target=args.target,
         client_id=args.client_id,
@@ -456,6 +508,11 @@ def cmd_run(
         acquire_mode=args.acquire_mode,
         require_grip=args.require_grip,
         start_clutched=start_clutched,
+        pico_ignore_grip=pico_ignore_grip,
+        hands_follow_arms=hands_follow_arms,
+        home_joints=home_joints,
+        home_hold_s=home_hold_s,
+        home_max_speed_rad_s=home_max_speed_rad_s,
         wait_for_server=True,
         reconnect_interval_s=float(getattr(args, "reconnect_interval_s", 2.0)),
         arm_mapping=ArmMappingConfig(
@@ -471,6 +528,9 @@ def cmd_run(
         hand_retargeter_overrides=retargeter_overrides,
         hand_retargeter_config=retargeter_config,
         hand_retargeter_side_configs=retargeter_side_configs,
+        sharpa_v4_assets_dir=getattr(args, "sharpa_v4_assets_dir", None),
+        sharpa_v4_python=getattr(args, "sharpa_v4_python", None),
+        sharpa_v4_filter_alpha=sharpa_v4_filter_alpha,
         control_socket=getattr(args, "control_socket", None),
         control_socket_mode=getattr(
             args, "control_socket_mode", DEFAULT_CONTROL_SOCKET_MODE

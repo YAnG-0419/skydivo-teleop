@@ -208,6 +208,34 @@ class HoldController:
                 ),
             )
 
+    def begin_immediate_hold(
+        self,
+        *,
+        reason: str | None = None,
+        request_id: str | None = None,
+    ) -> HoldApplyRequest | None:
+        """Transition into ``holding`` from the control-loop thread without blocking."""
+        with self._cond:
+            if (
+                self._state == "held"
+                and self._derive_motion_state_locked() == "confirmed_stopped"
+            ):
+                return None
+            self._generation += 1
+            self._state = "holding"
+            self._reason = reason
+            self._request_id = request_id
+            self._error = None
+            self._updated_at = utc_now_rfc3339()
+            return HoldApplyRequest(
+                generation=self._generation,
+                reason=self._reason,
+                request_id=self._request_id,
+                was_motion_stopped=(
+                    self._derive_motion_state_locked() == "confirmed_stopped"
+                ),
+            )
+
     def confirm_hold(self, generation: int) -> bool:
         """Confirm that remote motion is stopped for the matching hold generation."""
         with self._cond:

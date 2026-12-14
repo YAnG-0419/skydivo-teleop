@@ -11,6 +11,7 @@ from stator_teleop.core.profiles import (
     FRANKA_WUJI_PROFILE,
     LINKER_G20_UNPREFIXED_JOINTS,
     SHARPA_UNPREFIXED_JOINTS,
+    SHARPA_WAVE_JOINT_LIMITS,
     TIANJI_SHARPA_PROFILE,
     TIANJI_WUJI_PROFILE,
     WUJI_HAND2_JOINT_LIMITS,
@@ -337,6 +338,7 @@ def test_sharpa_skeleton_retargeter(side: ArmSide) -> None:
     assert retargeter.supported_models == ("sharpa",)
 
     profile = TIANJI_SHARPA_PROFILE.hands[side]
+    assert profile.joint_limits == SHARPA_WAVE_JOINT_LIMITS
 
     open_q = retargeter.retarget(
         make_synthetic_human_hand_frame(side, curl=0.0), profile
@@ -345,14 +347,22 @@ def test_sharpa_skeleton_retargeter(side: ArmSide) -> None:
     assert len(open_q) == len(SHARPA_UNPREFIXED_JOINTS) == 22
     assert all(abs(v) < 1e-5 for v in open_q)
 
+    mid_q = retargeter.retarget(
+        make_synthetic_human_hand_frame(side, curl=0.5), profile
+    )
+    assert mid_q is not None
+    assert mid_q[17] == pytest.approx(0.25 * mid_q[18], abs=1e-6)
+
     fist_q = retargeter.retarget(
         make_synthetic_human_hand_frame(side, curl=1.0), profile
     )
     assert fist_q is not None
     assert len(fist_q) == 22
-    # Thumb MCP_AA is fixed at 0.0; pinky_CMC is 0.25 * pinky_MCP_FE.
+    # Thumb MCP_AA is 0.0; pinky_CMC is 0.25 * pinky_MCP_FE clamped to URDF upper limit 0.2618 rad.
     assert fist_q[3] == pytest.approx(0.0, abs=1e-6)
-    assert fist_q[17] == pytest.approx(0.25 * fist_q[18], abs=1e-6)
+    assert fist_q[17] == pytest.approx(0.2618, abs=1e-6)
+    for val, (lo, hi) in zip(fist_q, SHARPA_WAVE_JOINT_LIMITS, strict=True):
+        assert lo <= val <= hi
     flex_indices = {0, 2, 4, 5, 7, 8, 9, 11, 12, 13, 15, 16, 18, 20, 21}
     for idx in flex_indices:
         assert 0.8 < fist_q[idx] <= 1.5
@@ -414,3 +424,231 @@ def test_retargeters_return_none_on_invalid_or_wrong_frame_types(
         keypoint_names=MANUS_25_KEYPOINT_NAMES[:5],
     )
     assert retargeter.retarget(short_frame, profile) is None
+
+
+def _rpy_matrix(roll: float, pitch: float, yaw: float) -> np.ndarray:
+    return _rotation_matrix_zyx(yaw, pitch, roll)
+
+
+def _rot_z(theta: float) -> np.ndarray:
+    c, s = math.cos(theta), math.sin(theta)
+    return np.array([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+
+
+def _sharpa_urdf_thumb_dir(side: ArmSide, cmc_fe: float, cmc_aa: float) -> np.ndarray:
+    """Exact Sharpa Wave URDF FK thumb shaft unit vector in `(e_fwd, e_radial, e_palmar)`."""
+    if side == "left":
+        r_fe = _rpy_matrix(0.0, 0.0, -math.pi / 2.0) @ _rot_z(cmc_fe)
+        r_aa = _rpy_matrix(math.pi / 2.0, -math.pi / 4.0, 0.0) @ _rot_z(cmc_aa)
+        e_radial = np.array([0.0, -1.0, 0.0], dtype=np.float64)
+    else:
+        r_fe = _rpy_matrix(math.pi, 0.0, math.pi / 2.0) @ _rot_z(cmc_fe)
+        r_aa = _rpy_matrix(-math.pi / 2.0, math.pi / 4.0, 0.0) @ _rot_z(cmc_aa)
+        e_radial = np.array([0.0, 1.0, 0.0], dtype=np.float64)
+    e_fwd = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+    e_palmar = np.array([1.0, 0.0, 0.0], dtype=np.float64)
+    v_hand = (r_fe @ r_aa) @ np.array([1.0, 0.0, 0.0], dtype=np.float64)
+    return np.array(
+        [
+            float(np.dot(v_hand, e_fwd)),
+            float(np.dot(v_hand, e_radial)),
+            float(np.dot(v_hand, e_palmar)),
+        ],
+        dtype=np.float64,
+    )
+
+
+def _sharpa_urdf_finger_dir(side: ArmSide, mcp_fe: float, mcp_aa: float) -> np.ndarray:
+    """Exact Sharpa Wave URDF FK finger PP unit vector in `(e_fwd, e_radial, e_palmar)`."""
+    r_fe = _rpy_matrix(0.0, -math.pi / 2.0, -math.pi / 2.0) @ _rot_z(mcp_fe)
+    aa_roll = math.pi / 2.0 if side == "left" else -math.pi / 2.0
+    r_aa = _rpy_matrix(aa_roll, 0.0, 0.0) @ _rot_z(mcp_aa)
+    e_fwd = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+    e_radial = np.array([0.0, -1.0 if side == "left" else 1.0, 0.0], dtype=np.float64)
+    e_palmar = np.array([1.0, 0.0, 0.0], dtype=np.float64)
+    v_hand = (r_fe @ r_aa) @ np.array([1.0, 0.0, 0.0], dtype=np.float64)
+    return np.array(
+        [
+            float(np.dot(v_hand, e_fwd)),
+            float(np.dot(v_hand, e_radial)),
+            float(np.dot(v_hand, e_palmar)),
+        ],
+        dtype=np.float64,
+    )
+
+
+def _manus_frame_from_thumb_pts(
+    side: ArmSide, thumb_pts: list[list[float]]
+) -> HumanHandFrame:
+    """Embed real Manus thumb keypoints (0..4) into a flat wrist-frame 25-keypoint hand."""
+    rad = -1.0 if side == "left" else 1.0
+    pts = np.zeros((len(MANUS_25_KEYPOINT_NAMES), 3), dtype=np.float64)
+    pts[:5] = np.asarray(thumb_pts, dtype=np.float64)
+    finger_specs = (
+        (5, 0.024, 0.090, (0.042, 0.026, 0.020)),
+        (10, 0.000, 0.095, (0.046, 0.029, 0.021)),
+        (15, -0.022, 0.090, (0.043, 0.027, 0.020)),
+        (20, -0.042, 0.082, (0.034, 0.020, 0.018)),
+    )
+    for base, y_rad, z_prox, (l1, l2, l3) in finger_specs:
+        y = y_rad * rad
+        pts[base] = [0.0, y * 0.6, 0.030]
+        pts[base + 1] = [0.0, y, z_prox]
+        pts[base + 2] = [0.0, y, z_prox + l1]
+        pts[base + 3] = [0.0, y, z_prox + l1 + l2]
+        pts[base + 4] = [0.0, y, z_prox + l1 + l2 + l3]
+    return HumanHandFrame(
+        side=side,
+        positions=pts,
+        stamp_s=1.0,
+        keypoint_names=MANUS_25_KEYPOINT_NAMES,
+    )
+
+
+@pytest.mark.parametrize("side", ["left", "right"])
+def test_sharpa_urdf_fk_abduction_sign_matches_all_five_digits(side: ArmSide) -> None:
+    """Verify SharpaSkeletonRetargeter AA signs match `{left,right}_sharpa_wave.urdf` FK."""
+    retargeter = SharpaSkeletonRetargeter()
+    profile = TIANJI_SHARPA_PROFILE.hands[side]
+
+    spread_out = retargeter.retarget(
+        make_synthetic_human_hand_frame(side, curl=0.0, spread=1.0), profile
+    )
+    spread_in = retargeter.retarget(
+        make_synthetic_human_hand_frame(side, curl=0.0, spread=-1.0), profile
+    )
+    assert spread_out is not None and spread_in is not None
+
+    # Thumb: spread=+1.0 moves human thumb radially (+e_radial) -> Sharpa CMC_AA must be < 0
+    # so URDF FK moves +e_radial; spread=-1.0 (adducted) -> Sharpa CMC_AA must be > 0 (-e_radial).
+    assert spread_out[1] == pytest.approx(-0.25, abs=1e-4)
+    assert spread_in[1] == pytest.approx(0.25, abs=1e-4)
+    t_neutral = _sharpa_urdf_thumb_dir(side, 0.0, 0.0)
+    t_out = _sharpa_urdf_thumb_dir(side, 0.0, spread_out[1])
+    t_in = _sharpa_urdf_thumb_dir(side, 0.0, spread_in[1])
+    assert t_out[1] > t_neutral[1] + 0.15  # radial outward (+e_radial)
+    assert t_in[1] < t_neutral[1] - 0.15  # ulnar inward (-e_radial)
+
+    # Four fingers on spread=+1.0: index fans radial (+e_radial), middle=0, ring/pinky fan ulnar (-e_radial).
+    # In Sharpa URDF, +MCP_AA moves ulnar (-e_radial), so index_MCP_AA < 0 and ring/pinky_MCP_AA > 0.
+    assert spread_out[6] < -0.15  # index_MCP_AA
+    assert spread_out[10] == pytest.approx(0.0, abs=1e-5)  # middle_MCP_AA
+    assert spread_out[14] > 0.10  # ring_MCP_AA
+    assert spread_out[19] > 0.20  # pinky_MCP_AA
+
+    f_neutral = _sharpa_urdf_finger_dir(side, 0.0, 0.0)
+    f_index_out = _sharpa_urdf_finger_dir(side, 0.0, spread_out[6])
+    f_ring_out = _sharpa_urdf_finger_dir(side, 0.0, spread_out[14])
+    f_pinky_out = _sharpa_urdf_finger_dir(side, 0.0, spread_out[19])
+    assert f_index_out[1] > f_neutral[1] + 0.15  # radial (+e_radial)
+    assert f_ring_out[1] < f_neutral[1] - 0.10  # ulnar (-e_radial)
+    assert f_pinky_out[1] < f_neutral[1] - 0.20  # ulnar (-e_radial)
+
+
+def test_sharpa_real_manus_thumb_regression_fixtures() -> None:
+    """Regression on real Manus MetaGlove thumb frames from Tianji+Sharpa capture."""
+    # Embedded representative frames (point0..point4 in meters) from thumb_readonly.csv.
+    left_relaxed = [
+        [0.0, 0.0, 0.0],
+        [0.003405, -0.025181, 0.015937],
+        [0.014558, -0.05474, 0.047112],
+        [0.022521, -0.075861, 0.069379],
+        [0.029235, -0.093617, 0.088126],
+    ]
+    left_adducted = [
+        [0.0, 0.0, 0.0],
+        [0.003405, -0.025181, 0.015937],
+        [0.019504, -0.033202, 0.056515],
+        [0.031006, -0.038877, 0.085511],
+        [0.040704, -0.042525, 0.110096],
+    ]
+    left_flexed = [
+        [0.0, 0.0, 0.0],
+        [0.003405, -0.025181, 0.015937],
+        [0.024462, -0.043858, 0.050256],
+        [0.039607, -0.057005, 0.074814],
+        [0.056174, -0.057782, 0.095712],
+    ]
+    right_relaxed = [
+        [0.0, 0.0, 0.0],
+        [0.017619, 0.024573, 0.020924],
+        [0.018118, 0.056534, 0.054542],
+        [0.018476, 0.079364, 0.078558],
+        [0.019381, 0.098282, 0.099022],
+    ]
+    right_adducted = [
+        [0.0, 0.0, 0.0],
+        [0.017619, 0.024573, 0.020924],
+        [0.029017, 0.036181, 0.064366],
+        [0.037198, 0.044409, 0.095406],
+        [0.044781, 0.05012, 0.121625],
+    ]
+    right_hyperext = [
+        [0.0, 0.0, 0.0],
+        [0.017619, 0.024573, 0.020924],
+        [0.023176, 0.054179, 0.056202],
+        [0.026956, 0.075499, 0.081287],
+        [0.022009, 0.098855, 0.095693],
+    ]
+
+    retargeter = SharpaSkeletonRetargeter()
+    left_prof = TIANJI_SHARPA_PROFILE.hands["left"]
+    right_prof = TIANJI_SHARPA_PROFILE.hands["right"]
+
+    q_l_relax = retargeter.retarget(
+        _manus_frame_from_thumb_pts("left", left_relaxed), left_prof
+    )
+    q_l_adduct = retargeter.retarget(
+        _manus_frame_from_thumb_pts("left", left_adducted), left_prof
+    )
+    q_l_flex = retargeter.retarget(
+        _manus_frame_from_thumb_pts("left", left_flexed), left_prof
+    )
+    q_r_relax = retargeter.retarget(
+        _manus_frame_from_thumb_pts("right", right_relaxed), right_prof
+    )
+    q_r_adduct = retargeter.retarget(
+        _manus_frame_from_thumb_pts("right", right_adducted), right_prof
+    )
+    q_r_hyper = retargeter.retarget(
+        _manus_frame_from_thumb_pts("right", right_hyperext), right_prof
+    )
+
+    assert all(
+        q is not None
+        for q in (q_l_relax, q_l_adduct, q_l_flex, q_r_relax, q_r_adduct, q_r_hyper)
+    )
+    assert (
+        q_l_relax and q_l_adduct and q_l_flex and q_r_relax and q_r_adduct and q_r_hyper
+    )
+
+    # 1. Relaxed/abducted poses do NOT inject +0.3..+0.6 rad false CMC_FE bias.
+    assert 0.0 <= q_l_relax[0] <= 0.12
+    assert abs(q_l_relax[1]) <= 0.05
+    assert abs(q_r_relax[0]) <= 0.05
+    assert abs(q_r_relax[1]) <= 0.05
+
+    # 2. Adducted poses yield POSITIVE thumb_CMC_AA (inward) instead of clamping at -0.350 (outward).
+    assert q_l_adduct[1] > 0.30
+    assert q_r_adduct[1] > 0.30
+
+    # 3. MCP_FE responds smoothly despite Manus degenerate keypoint 2 (collinear p1->p2 and p2->p3):
+    #    flexed thumb drives positive MCP_FE (> 0.20 rad), relaxed stays near 0, hyperextended drives negative MCP_FE with IP=0.
+    assert abs(q_l_relax[2]) < 0.03
+    assert q_l_flex[2] > 0.20
+    assert q_l_flex[4] > 0.35
+    assert abs(q_r_relax[2]) < 0.03
+    assert q_r_hyper[2] < -0.15
+    assert q_r_hyper[4] == pytest.approx(0.0, abs=1e-6)
+
+
+def test_mapping_hands_modular_package_matches_shim_exports() -> None:
+    from stator_teleop.mapping import hands, retarget_hands
+
+    assert hands.SharpaSkeletonRetargeter is retarget_hands.SharpaSkeletonRetargeter
+    assert hands.WujiHandRetargeter is retarget_hands.WujiHandRetargeter
+    assert hands.LinkerG20Retargeter is retarget_hands.LinkerG20Retargeter
+    assert (
+        hands.extract_human_finger_angles is retarget_hands.extract_human_finger_angles
+    )
+    assert hands.SHARPA_WAVE_JOINT_LIMITS == SHARPA_WAVE_JOINT_LIMITS
