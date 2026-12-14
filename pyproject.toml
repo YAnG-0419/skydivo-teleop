@@ -12,9 +12,9 @@ dependencies = [
     "numpy>=1.26,<3",
     "pyyaml>=6.0,<7",
     "rich>=13.7,<15",
-    "stator-api==0.8.1",
-    "stator-client==0.8.1",
-    "stator-core==0.8.1",
+    "stator-api==0.8.2",
+    "stator-client==0.8.2",
+    "stator-core==0.8.2",
 ]
 
 [project.optional-dependencies]
@@ -23,16 +23,16 @@ pedal = ["evdev>=1.7; sys_platform == 'linux'"]
 gello = ["dynamixel-sdk>=3.7"]
 pico = ["xrobotoolkit-sdk>=1.1.0,<2"]
 manus = [
-    "litchi-hardware-core==0.3.1; sys_platform == 'linux'",
-    "litchi-hardware-manus==0.3.1; sys_platform == 'linux'",
+    "litchi-hardware-core==0.3.2; sys_platform == 'linux'",
+    "litchi-hardware-manus==0.3.2; sys_platform == 'linux'",
 ]
 all = [
     "eclipse-zenoh>=1.0",
     "evdev>=1.7; sys_platform == 'linux'",
     "dynamixel-sdk>=3.7",
     "xrobotoolkit-sdk>=1.1.0,<2",
-    "litchi-hardware-core==0.3.1; sys_platform == 'linux'",
-    "litchi-hardware-manus==0.3.1; sys_platform == 'linux'",
+    "litchi-hardware-core==0.3.2; sys_platform == 'linux'",
+    "litchi-hardware-manus==0.3.2; sys_platform == 'linux'",
 ]
 
 [project.scripts]
@@ -43,7 +43,7 @@ dev = [
     "plumb-arch==0.2.0",
     "pytest>=8.3,<9",
     "ruff>=0.8,<1",
-    "stator-server==0.8.1",
+    "stator-server==0.8.2",
 ]
 
 [tool.hatch.build.targets.wheel]

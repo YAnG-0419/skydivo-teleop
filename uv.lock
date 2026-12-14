@@ -162,23 +162,23 @@ wheels = [
 
 [[package]]
 name = "litchi-hardware-core"
-version = "0.3.1"
+version = "0.3.2"
 source = { registry = "https://pypi.litchibot.top/simple" }
 wheels = [
-    { url = "https://pypi.litchibot.top/packages/litchi_hardware_core-0.3.1-py3-none-any.whl", hash = "sha256:d5ef985e26d4aec557135a309cb28c159b8693c14f13cd12b83cb13a2c7c8dd2" },
+    { url = "https://pypi.litchibot.top/packages/litchi_hardware_core-0.3.2-py3-none-any.whl", hash = "sha256:b9d4715ac4559dfdcb204bcb1eec0a6c2686cf2021b26fa12622cf462fc872dc" },
 ]
 
 [[package]]
 name = "litchi-hardware-manus"
-version = "0.3.1"
+version = "0.3.2"
 source = { registry = "https://pypi.litchibot.top/simple" }
 dependencies = [
     { name = "litchi-hardware-core" },
     { name = "pyzmq" },
 ]
 wheels = [
-    { url = "https://pypi.litchibot.top/packages/litchi_hardware_manus-0.3.1-py3-none-linux_aarch64.whl", hash = "sha256:1d9be4b4a9b57febbe20a28db3a62cc0d9c1cb5e106d5b630a20953c7c626967" },
-    { url = "https://pypi.litchibot.top/packages/litchi_hardware_manus-0.3.1-py3-none-linux_x86_64.whl", hash = "sha256:bc66622378f35c2a3ec613f33b734f1e8accb474d854c83549bd19f510730d42" },
+    { url = "https://pypi.litchibot.top/packages/litchi_hardware_manus-0.3.2-py3-none-linux_aarch64.whl", hash = "sha256:a2450278419ab68d1c12a36ddd08ce56792d05f834578a3beee6e7e2972b7c02" },
+    { url = "https://pypi.litchibot.top/packages/litchi_hardware_manus-0.3.2-py3-none-linux_x86_64.whl", hash = "sha256:a2af88fae0e057035f7fb1f902d115945e1328323318cc11ecd7aced4767951c" },
 ]
 
 [[package]]
@@ -583,19 +583,19 @@ wheels = [
 
 [[package]]
 name = "stator-api"
-version = "0.8.1"
+version = "0.8.2"
 source = { registry = "https://pypi.litchibot.top/simple" }
 dependencies = [
     { name = "grpcio" },
     { name = "protobuf" },
 ]
 wheels = [
-    { url = "https://pypi.litchibot.top/packages/stator_api-0.8.1-py3-none-any.whl", hash = "sha256:514fa54de6a7420bb5bdba920c7fb190241135ccb24089ba37312332225ab9dd" },
+    { url = "https://pypi.litchibot.top/packages/stator_api-0.8.2-py3-none-any.whl", hash = "sha256:cbcad92925b13369fb2738c7b8ef2bed03c34d73843cd86b66f17832357a5389" },
 ]
 
 [[package]]
 name = "stator-client"
-version = "0.8.1"
+version = "0.8.2"
 source = { registry = "https://pypi.litchibot.top/simple" }
 dependencies = [
     { name = "grpcio" },
@@ -605,12 +605,12 @@ dependencies = [
     { name = "stator-core" },
 ]
 wheels = [
-    { url = "https://pypi.litchibot.top/packages/stator_client-0.8.1-py3-none-any.whl", hash = "sha256:5873fefda09aa9ffa985b86dc0452277f8d2538967a0c19a5063bca1c647660f" },
+    { url = "https://pypi.litchibot.top/packages/stator_client-0.8.2-py3-none-any.whl", hash = "sha256:9c8ea226ced53c99667fffedf29695bafc9ccc58de842a7866ef6932fbe49ccd" },
 ]
 
 [[package]]
 name = "stator-core"
-version = "0.8.1"
+version = "0.8.2"
 source = { registry = "https://pypi.litchibot.top/simple" }
 dependencies = [
     { name = "grpcio" },
@@ -621,12 +621,12 @@ dependencies = [
     { name = "zstandard" },
 ]
 wheels = [
-    { url = "https://pypi.litchibot.top/packages/stator_core-0.8.1-py3-none-any.whl", hash = "sha256:ac3368620d08a3d0e0fbbe0d6b21eae3ef1aad9e827c8cb47004d4beba63dba9" },
+    { url = "https://pypi.litchibot.top/packages/stator_core-0.8.2-py3-none-any.whl", hash = "sha256:bda3509de5308f795ba8f4e2d95431b729929adfa3d85ed63785ca6f586565e3" },
 ]
 
 [[package]]
 name = "stator-server"
-version = "0.8.1"
+version = "0.8.2"
 source = { registry = "https://pypi.litchibot.top/simple" }
 dependencies = [
     { name = "grpcio" },
@@ -636,7 +636,7 @@ dependencies = [
     { name = "stator-core" },
 ]
 wheels = [
-    { url = "https://pypi.litchibot.top/packages/stator_server-0.8.1-py3-none-any.whl", hash = "sha256:b799a8640ffb7dc65c38a022d7d45114640c2cdb797cb1fb1ac62cebb055e5b2" },
+    { url = "https://pypi.litchibot.top/packages/stator_server-0.8.2-py3-none-any.whl", hash = "sha256:5850c7b236580655a280aa460390caee855a079051988506f4047e1524ceaa7c" },
 ]
 
 [[package]]
@@ -694,16 +694,16 @@ requires-dist = [
     { name = "eclipse-zenoh", marker = "extra == 'zenoh'", specifier = ">=1.0" },
     { name = "evdev", marker = "sys_platform == 'linux' and extra == 'all'", specifier = ">=1.7" },
     { name = "evdev", marker = "sys_platform == 'linux' and extra == 'pedal'", specifier = ">=1.7" },
-    { name = "litchi-hardware-core", marker = "sys_platform == 'linux' and extra == 'all'", specifier = "==0.3.1", index = "https://pypi.litchibot.top/simple" },
-    { name = "litchi-hardware-core", marker = "sys_platform == 'linux' and extra == 'manus'", specifier = "==0.3.1", index = "https://pypi.litchibot.top/simple" },
-    { name = "litchi-hardware-manus", marker = "sys_platform == 'linux' and extra == 'all'", specifier = "==0.3.1", index = "https://pypi.litchibot.top/simple" },
-    { name = "litchi-hardware-manus", marker = "sys_platform == 'linux' and extra == 'manus'", specifier = "==0.3.1", index = "https://pypi.litchibot.top/simple" },
+    { name = "litchi-hardware-core", marker = "sys_platform == 'linux' and extra == 'all'", specifier = "==0.3.2", index = "https://pypi.litchibot.top/simple" },
+    { name = "litchi-hardware-core", marker = "sys_platform == 'linux' and extra == 'manus'", specifier = "==0.3.2", index = "https://pypi.litchibot.top/simple" },
+    { name = "litchi-hardware-manus", marker = "sys_platform == 'linux' and extra == 'all'", specifier = "==0.3.2", index = "https://pypi.litchibot.top/simple" },
+    { name = "litchi-hardware-manus", marker = "sys_platform == 'linux' and extra == 'manus'", specifier = "==0.3.2", index = "https://pypi.litchibot.top/simple" },
     { name = "numpy", specifier = ">=1.26,<3" },
     { name = "pyyaml", specifier = ">=6.0,<7" },
     { name = "rich", specifier = ">=13.7,<15" },
-    { name = "stator-api", specifier = "==0.8.1", index = "https://pypi.litchibot.top/simple" },
-    { name = "stator-client", specifier = "==0.8.1", index = "https://pypi.litchibot.top/simple" },
-    { name = "stator-core", specifier = "==0.8.1", index = "https://pypi.litchibot.top/simple" },
+    { name = "stator-api", specifier = "==0.8.2", index = "https://pypi.litchibot.top/simple" },
+    { name = "stator-client", specifier = "==0.8.2", index = "https://pypi.litchibot.top/simple" },
+    { name = "stator-core", specifier = "==0.8.2", index = "https://pypi.litchibot.top/simple" },
     { name = "xrobotoolkit-sdk", marker = "extra == 'all'", specifier = ">=1.1.0,<2" },
     { name = "xrobotoolkit-sdk", marker = "extra == 'pico'", specifier = ">=1.1.0,<2" },
 ]
@@ -714,7 +714,7 @@ dev = [
     { name = "plumb-arch", url = "https://github.com/boilcy/plumb/releases/download/v0.2.0/plumb_arch-0.2.0-py3-none-any.whl" },
     { name = "pytest", specifier = ">=8.3,<9" },
     { name = "ruff", specifier = ">=0.8,<1" },
-    { name = "stator-server", specifier = "==0.8.1", index = "https://pypi.litchibot.top/simple" },
+    { name = "stator-server", specifier = "==0.8.2", index = "https://pypi.litchibot.top/simple" },
 ]
 
 [[package]]
