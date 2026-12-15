@@ -421,42 +421,44 @@ $("pause").onclick = () => {
   if (paused) $("zoom").close();
 };
 async function poll() {
-  if (!$("login").open) {
-    const id = epoch;
-    try {
-      const data = await (await request("state", null, 2400)).json();
-      if (id !== epoch) return;
-      if (
-        state &&
-        (state.robot_id !== data.robot_id || state.mode !== data.mode || data.seq <= state.seq)
-      ) {
-        location.reload();
-        return;
-      }
-      state = data;
-      if (!connected && !sending) {
-        outcome = "";
-        failed = false;
-      }
-      connected = true;
-      if (!rows.size) {
-        panels();
-        cameras();
-      }
-      render();
-    } catch (e) {
-      connected = false;
-      draft.clear();
-      $("confirm").close();
-      outcome = e.message;
-      failed = true;
-      if (state) render();
-      else {
-        $("message").textContent = outcome;
-        $("status").textContent = "连接失败";
-      }
+  const id = epoch;
+  try {
+    if ($("login").open) return;
+    const data = await (await request("state", null, 2400)).json();
+    if (id !== epoch) return;
+    if (
+      state &&
+      (state.robot_id !== data.robot_id || state.mode !== data.mode || data.seq <= state.seq)
+    ) {
+      location.reload();
+      return;
     }
+    state = data;
+    if (!connected && !sending) {
+      outcome = "";
+      failed = false;
+    }
+    connected = true;
+    if (!rows.size) {
+      panels();
+      cameras();
+    }
+    render();
+  } catch (e) {
+    if (id !== epoch) return;
+    connected = false;
+    draft.clear();
+    $("confirm").close();
+    outcome = e.message;
+    failed = true;
+    if (state) render();
+    else {
+      $("message").textContent = outcome;
+      $("status").textContent = "连接失败";
+    }
+  } finally {
+    // Superseded replies must never terminate feedback polling.
+    setTimeout(poll, state?.mode === "demo" ? 500 : 180);
   }
-  setTimeout(poll, state?.mode === "demo" ? 500 : 180);
 }
 poll();

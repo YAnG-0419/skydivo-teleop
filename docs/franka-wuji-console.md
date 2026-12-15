@@ -94,3 +94,5 @@ print(call("state")["positions_rad"][joint])
 演示姿态来自 `configs/home/franka_wuji_car.yaml` 的 `tomato`，仅供离线初始化。三张示例图由同一模型的 MuJoCo 资产渲染，使用展示视角，无法用于相机标定。[Wuji 模型许可](../src/stator_teleop/cli/console/static/LICENSE.wuji)。
 
 执行 `just check` 运行架构检查和测试。隔离的 [控制台测试](../tests/test_console.py) 使用本机临时端口和内存后端，不会连接物理设备。
+
+已安装 Chrome 或 Chromium 时，还可以用 `uv run --frozen --with playwright python tools/console_smoke.py` 检查桌面与手机布局、三张预览、混合提交、延迟状态回复和单位切换。该脚本仅在随机本机端口启动临时离线实例。
