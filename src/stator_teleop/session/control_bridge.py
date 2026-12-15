@@ -23,6 +23,7 @@ from typing import Any, Protocol
 from urllib.parse import urlsplit
 
 from stator_teleop.core import DEFAULT_CONTROL_SOCKET_MODE
+from stator_teleop.core.telemetry import timestamp_ns_to_rfc3339
 
 logger = logging.getLogger(__name__)
 
@@ -34,6 +35,34 @@ _MAX_BODY_BYTES = 65_536
 def utc_now_rfc3339() -> str:
     """Return the current UTC wall-clock timestamp formatted as RFC 3339."""
     return datetime.now(UTC).isoformat().replace("+00:00", "Z")
+
+
+def _normalize_last_event(raw: Any) -> dict[str, Any] | None:
+    if not isinstance(raw, Mapping):
+        return None
+    raw_seq = raw.get("seq")
+    if isinstance(raw_seq, bool) or not isinstance(raw_seq, int) or raw_seq < 1:
+        seq = 1
+    else:
+        seq = raw_seq
+    raw_at = raw.get("at")
+    if isinstance(raw_at, str) and raw_at.strip():
+        at = raw_at
+    else:
+        raw_ts_ns = raw.get("timestamp_ns")
+        if not isinstance(raw_ts_ns, bool) and isinstance(raw_ts_ns, int):
+            at = timestamp_ns_to_rfc3339(raw_ts_ns)
+        else:
+            at = utc_now_rfc3339()
+    raw_params = raw.get("params")
+    params = dict(raw_params) if isinstance(raw_params, Mapping) else {}
+    return {
+        "seq": seq,
+        "code": str(raw.get("code") or ""),
+        "message": str(raw.get("message") or ""),
+        "params": params,
+        "at": at,
+    }
 
 
 class SessionControlTarget(Protocol):
@@ -203,11 +232,14 @@ class _SessionControlRequestHandler(http.server.BaseHTTPRequestHandler):
                     "updated_at": str(status.get("updated_at") or utc_now_rfc3339()),
                     "homing_state": str(status.get("homing_state") or "idle"),
                     "clutch_engaged": (
-                        dict(status["clutch_engaged"])
+                        {
+                            str(side): bool(engaged)
+                            for side, engaged in status["clutch_engaged"].items()
+                        }
                         if isinstance(status.get("clutch_engaged"), Mapping)
                         else {}
                     ),
-                    "last_event": status.get("last_event"),
+                    "last_event": _normalize_last_event(status.get("last_event")),
                 },
             )
             return

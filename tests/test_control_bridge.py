@@ -102,6 +102,18 @@ def _assert_rfc3339(value: Any) -> None:
     assert parsed.tzinfo is not None
 
 
+def _assert_last_event_shape(event: Any) -> dict[str, Any]:
+    assert isinstance(event, dict)
+    assert set(event.keys()) == {"seq", "code", "message", "params", "at"}
+    assert isinstance(event["seq"], int) and not isinstance(event["seq"], bool)
+    assert event["seq"] >= 1
+    assert isinstance(event["code"], str) and event["code"]
+    assert isinstance(event["message"], str)
+    assert isinstance(event["params"], dict)
+    _assert_rfc3339(event["at"])
+    return event
+
+
 def _wait_until(
     predicate: Any, *, timeout_s: float = 2.0, step_s: float = 0.005
 ) -> bool:
@@ -457,6 +469,13 @@ def test_unix_socket_hold_resume_roundtrip_with_live_stepping_loop(
         assert status["recording_active"] is True
         assert status["active_run_id"] == "run_live_001"
         assert status["active_episode_uuid"] == episode_uuid
+        assert status["homing_state"] == "idle"
+        assert isinstance(status["clutch_engaged"], dict)
+        assert all(
+            isinstance(side, str) and isinstance(engaged, bool)
+            for side, engaged in status["clutch_engaged"].items()
+        )
+        initial_event = _assert_last_event_shape(status["last_event"])
         _assert_rfc3339(status["updated_at"])
 
         # POST /v1/session/hold
@@ -492,6 +511,12 @@ def test_unix_socket_hold_resume_roundtrip_with_live_stepping_loop(
         assert len(sink.stop_calls) == 1
         assert sink.stop_calls[0]["level"] == "controlled_stop"
 
+        code, just_held_status = _unix_request(sock_path, "GET", "/v1/session/status")
+        assert code == 200
+        just_held_event = _assert_last_event_shape(just_held_status["last_event"])
+        assert just_held_event["seq"] > initial_event["seq"]
+        assert just_held_event["code"] == "SESSION_HELD"
+
         commands_at_hold = session.stats.commands_sent
         ticks_at_hold = session.stats.ticks
         # Even if operator tries to engage clutch while held, no motion is emitted
@@ -518,6 +543,8 @@ def test_unix_socket_hold_resume_roundtrip_with_live_stepping_loop(
         assert held_status["held"] is True
         assert held_status["motion_stopped"] is True
         assert held_status["active_episode_uuid"] == episode_uuid
+        held_event = _assert_last_event_shape(held_status["last_event"])
+        assert held_event["seq"] > just_held_event["seq"]
 
         # Idempotent POST /v1/session/hold: no duplicate stop or marker
         code, hold_resp_2 = _unix_request(
@@ -666,6 +693,7 @@ def test_idle_session_confirms_hold_immediately_and_tcp_mode_works() -> None:
         assert status["held"] is False
         assert status["motion_stopped"] is True
         assert status["active_episode_uuid"] is None
+        assert status["last_event"] is None
 
         code, hold = _tcp_request(addr, "POST", "/v1/session/hold")
         assert code == 200
@@ -673,10 +701,23 @@ def test_idle_session_confirms_hold_immediately_and_tcp_mode_works() -> None:
         assert hold["held"] is True
         assert hold["motion_stopped"] is True
 
+        code, status_held = _tcp_request(addr, "GET", "/v1/session/status")
+        assert code == 200
+        held_event = _assert_last_event_shape(status_held["last_event"])
+        assert held_event["code"] == "SESSION_HELD"
+        assert held_event["params"] == {}
+
         code, resume = _tcp_request(addr, "POST", "/v1/session/resume")
         assert code == 200
         assert resume["ok"] is True
         assert resume["held"] is False
+
+        code, status_resumed = _tcp_request(addr, "GET", "/v1/session/status")
+        assert code == 200
+        resumed_event = _assert_last_event_shape(status_resumed["last_event"])
+        assert resumed_event["seq"] > held_event["seq"]
+        assert resumed_event["code"] == "SESSION_RESUMED"
+        assert resumed_event["params"] == {}
 
 
 def test_socket_lifecycle_stale_cleanup_non_socket_guard_and_http_errors(

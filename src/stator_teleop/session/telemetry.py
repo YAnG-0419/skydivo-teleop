@@ -26,6 +26,7 @@ from stator_teleop.core import (
     SessionPhase,
     SessionSnapshot,
 )
+from stator_teleop.core.telemetry import timestamp_ns_to_rfc3339
 from stator_teleop.mapping import IncrementalArmMapper, JointArmMapper
 
 
@@ -66,6 +67,7 @@ class SessionTelemetry:
         self.stats = stats
         self.lock = threading.Lock()
         self.events: deque[EventEntry] = deque(maxlen=50)
+        self._event_seq: int = 0
         self.step_ms_sum: float = 0.0
         self.step_ms_count: int = 0
         self.step_ms_max: float = 0.0
@@ -92,17 +94,23 @@ class SessionTelemetry:
         message: str,
         *,
         code: str | None = None,
+        params: Mapping[str, Any] | None = None,
     ) -> None:
         now_ns = time.time_ns()
-        entry = EventEntry(
-            timestamp_s=now_ns * 1e-9,
-            level=level,
-            source=source,
-            message=message,
-            code=code or self._default_event_code(source, level),
-            timestamp_ns=now_ns,
-        )
+        resolved_code = code or self._default_event_code(source, level)
+        resolved_params = dict(params) if params is not None else {}
         with self.lock:
+            self._event_seq += 1
+            entry = EventEntry(
+                timestamp_s=now_ns * 1e-9,
+                level=level,
+                source=source,
+                message=message,
+                code=resolved_code,
+                timestamp_ns=now_ns,
+                seq=self._event_seq,
+                params=resolved_params,
+            )
             self.events.append(entry)
 
     def record_event_entry(self, entry: EventEntry) -> None:
@@ -111,15 +119,22 @@ class SessionTelemetry:
             if entry.timestamp_ns is not None
             else int(entry.timestamp_s * 1e9)
         )
-        normalized = EventEntry(
-            timestamp_s=entry.timestamp_s,
-            level=entry.level,
-            source=entry.source,
-            message=entry.message,
-            code=entry.code or self._default_event_code(entry.source, entry.level),
-            timestamp_ns=now_ns,
+        resolved_code = entry.code or self._default_event_code(
+            entry.source, entry.level
         )
+        resolved_params = dict(entry.params) if entry.params is not None else {}
         with self.lock:
+            self._event_seq += 1
+            normalized = EventEntry(
+                timestamp_s=entry.timestamp_s,
+                level=entry.level,
+                source=entry.source,
+                message=entry.message,
+                code=resolved_code,
+                timestamp_ns=now_ns,
+                seq=self._event_seq,
+                params=resolved_params,
+            )
             self.events.append(normalized)
 
     def last_event_dict(self) -> dict[str, Any] | None:
@@ -127,15 +142,20 @@ class SessionTelemetry:
             if not self.events:
                 return None
             last = self.events[-1]
+            seq = (
+                last.seq if last.seq is not None and last.seq >= 1 else self._event_seq
+            )
         ts_ns = (
             last.timestamp_ns
             if last.timestamp_ns is not None
             else int(last.timestamp_s * 1e9)
         )
         return {
+            "seq": int(seq),
             "code": last.code or self._default_event_code(last.source, last.level),
             "message": last.message,
-            "timestamp_ns": int(ts_ns),
+            "params": dict(last.params) if last.params is not None else {},
+            "at": timestamp_ns_to_rfc3339(ts_ns),
         }
 
     def record_step_timing(self, step_ms: float, now_mono: float) -> None:

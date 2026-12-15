@@ -18,6 +18,7 @@ Covers:
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from datetime import datetime
 import http.client
 import http.server
 import inspect
@@ -58,6 +59,7 @@ from stator_teleop.core import (
     TIANJI_SHARPA_PROFILE,
     ActiveFault,
     ArmSide,
+    EventEntry,
     InputHealth,
     Pose,
     RecordingConfig,
@@ -74,6 +76,8 @@ from stator_teleop.session import (
     HoldToHomeController,
     InputFaultReporter,
     SessionControlBridge,
+    SessionStats,
+    SessionTelemetry,
     TeleopSession,
     derive_input_faults,
     fetch_active_task,
@@ -1345,6 +1349,24 @@ def test_supervisor_active_task_fetch_over_uds_http_and_fallback(
 # ---------------------------------------------------------------------------
 
 
+def _assert_rfc3339(value: Any) -> None:
+    assert isinstance(value, str) and value.endswith("Z")
+    parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    assert parsed.tzinfo is not None
+
+
+def _assert_last_event_wire_shape(event: Any) -> dict[str, Any]:
+    assert isinstance(event, dict)
+    assert set(event.keys()) == {"seq", "code", "message", "params", "at"}
+    assert isinstance(event["seq"], int) and not isinstance(event["seq"], bool)
+    assert event["seq"] >= 1
+    assert isinstance(event["code"], str) and event["code"]
+    assert isinstance(event["message"], str)
+    assert isinstance(event["params"], dict)
+    _assert_rfc3339(event["at"])
+    return event
+
+
 def test_control_bridge_status_exposes_homing_clutch_and_last_event(
     tmp_path: Path,
 ) -> None:
@@ -1370,11 +1392,7 @@ def test_control_bridge_status_exposes_homing_clutch_and_last_event(
         assert st0["schema_version"] == SESSION_CONTROL_SCHEMA_VERSION
         assert st0["homing_state"] == "idle"
         assert st0["clutch_engaged"] == {"left": False, "right": False}
-        assert isinstance(st0["last_event"], dict)
-        assert isinstance(st0["last_event"]["code"], str)
-        assert isinstance(st0["last_event"]["message"], str)
-        assert isinstance(st0["last_event"]["timestamp_ns"], int)
-        assert st0["last_event"]["timestamp_ns"] > 0
+        ev0 = _assert_last_event_wire_shape(st0["last_event"])
 
         # Engage left clutch only -> clutch_engaged reflects per-side state
         session._handle_trigger(
@@ -1384,6 +1402,8 @@ def test_control_bridge_status_exposes_homing_clutch_and_last_event(
         code, st_clutch = _unix_get_json(sock_path, "/v1/session/status")
         assert code == 200
         assert st_clutch["clutch_engaged"] == {"left": True, "right": False}
+        ev_clutch = _assert_last_event_wire_shape(st_clutch["last_event"])
+        assert ev_clutch["seq"] >= ev0["seq"]
 
         # Start Hold-to-Home: arming -> moving -> homed -> idle on release
         session._handle_trigger(
@@ -1399,12 +1419,16 @@ def test_control_bridge_status_exposes_homing_clutch_and_last_event(
         st_moving = _unix_get_json(sock_path, "/v1/session/status")[1]
         assert st_moving["homing_state"] == "moving"
         assert st_moving["clutch_engaged"] == {"left": False, "right": False}
-        assert st_moving["last_event"]["code"] == "HOMING_STARTED"
+        ev_moving = _assert_last_event_wire_shape(st_moving["last_event"])
+        assert ev_moving["code"] == "HOMING_STARTED"
+        assert ev_moving["seq"] > ev_clutch["seq"]
 
         session.step(now_s=3.50)
         st_homed = _unix_get_json(sock_path, "/v1/session/status")[1]
         assert st_homed["homing_state"] == "homed"
-        assert st_homed["last_event"]["code"] == "HOMING_COMPLETED"
+        ev_homed = _assert_last_event_wire_shape(st_homed["last_event"])
+        assert ev_homed["code"] == "HOMING_COMPLETED"
+        assert ev_homed["seq"] > ev_moving["seq"]
 
         session._handle_trigger(
             TriggerEvent(kind="home_release", stamp_s=3.60, source="pico"),
@@ -1431,7 +1455,9 @@ def test_control_bridge_status_exposes_homing_clutch_and_last_event(
         )
         st_abort = _unix_get_json(sock_path, "/v1/session/status")[1]
         assert st_abort["homing_state"] == "aborted"
-        assert st_abort["last_event"]["code"] == "HOMING_ABORTED"
+        ev_abort = _assert_last_event_wire_shape(st_abort["last_event"])
+        assert ev_abort["code"] == "HOMING_ABORTED"
+        assert ev_abort["seq"] > ev_homed["seq"]
     finally:
         session.close()
 
@@ -1474,6 +1500,48 @@ def test_control_bridge_null_last_event_when_no_events_recorded() -> None:
         assert body["homing_state"] == "idle"
         assert body["clutch_engaged"] == {"left": False, "right": False}
         assert body["last_event"] is None
+
+
+def test_session_telemetry_last_event_monotonic_seq_params_and_rfc3339() -> None:
+    """SessionTelemetry assigns monotonic seq >= 1 past ring wrap and emits canonical RFC 3339 wire shape."""
+    telemetry = SessionTelemetry(SessionStats())
+    assert telemetry.last_event_dict() is None
+
+    for idx in range(52):
+        telemetry.record_event(
+            "INFO",
+            "session",
+            f"event {idx}",
+            code="TEST_EVENT",
+            params={"idx": idx},
+        )
+    ev52 = _assert_last_event_wire_shape(telemetry.last_event_dict())
+    assert ev52["seq"] == 52
+    assert ev52["code"] == "TEST_EVENT"
+    assert ev52["message"] == "event 51"
+    assert ev52["params"] == {"idx": 51}
+
+    # record_event_entry advances seq monotonically and preserves exact RFC 3339 timestamp & params
+    exact_ns = 1_797_321_600_123_456_789  # 2026-12-15T08:00:00.123456Z
+    telemetry.record_event_entry(
+        EventEntry(
+            timestamp_s=exact_ns * 1e-9,
+            level="WARN",
+            source="pico",
+            message="left tracking lost",
+            code="PICO_TRACKING_LOST",
+            timestamp_ns=exact_ns,
+            params={"side": "left"},
+        )
+    )
+    ev53 = _assert_last_event_wire_shape(telemetry.last_event_dict())
+    assert ev53 == {
+        "seq": 53,
+        "code": "PICO_TRACKING_LOST",
+        "message": "left tracking lost",
+        "params": {"side": "left"},
+        "at": "2026-12-15T08:00:00.123456Z",
+    }
 
 
 def test_derive_input_faults_ignores_non_pico_non_manus_devices() -> None:

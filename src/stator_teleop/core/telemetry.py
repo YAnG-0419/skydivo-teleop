@@ -1,9 +1,19 @@
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Literal
+from datetime import UTC, datetime
+from typing import Any, Literal
 
 from .types import ArmControlSpace, ArmSide, ArmState, ConnectionState, SessionPhase
+
+
+def timestamp_ns_to_rfc3339(ts_ns: int) -> str:
+    """Format an epoch nanosecond timestamp as an RFC 3339 UTC timestamp string."""
+    secs, rem_ns = divmod(int(ts_ns), 1_000_000_000)
+    dt = datetime.fromtimestamp(secs, tz=UTC).replace(microsecond=rem_ns // 1_000)
+    return dt.isoformat().replace("+00:00", "Z")
+
 
 EventLevel = Literal["INFO", "WARN", "ERROR"]
 InputHealthStatus = Literal[
@@ -106,6 +116,8 @@ class EventEntry:
     message: str
     code: str | None = None
     timestamp_ns: int | None = None
+    seq: int | None = None
+    params: Mapping[str, Any] | None = None
 
 
 @dataclass(frozen=True, slots=True)
