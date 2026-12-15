@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from typing import Any, Protocol
+from typing import Any, Literal, Protocol
 
 from stator_teleop.core import (
     AcquireMode,
@@ -115,6 +115,7 @@ class ControlSink(Protocol):
         collection_mode: str = "teleop",
         task: str | None = None,
         task_id: str | None = None,
+        task_description: str | None = None,
         operator_id: str | None = None,
         tags: Mapping[str, str] | None = None,
         metadata: Mapping[str, Any] | None = None,
@@ -215,6 +216,30 @@ class ControlSink(Protocol):
     def call_tool(
         self, name: str, payload: Mapping[str, Any] | None = None
     ) -> dict[str, Any]: ...
+
+    def trigger_service_fault(
+        self,
+        *,
+        source: str,
+        code: str,
+        severity: Literal["info", "warn"] = "warn",
+        title: str,
+        message: str = "",
+        instance: str = "",
+        ttl_s: float = 5.0,
+    ) -> None:
+        del source, code, severity, title, message, instance, ttl_s
+        return None
+
+    def clear_service_fault(
+        self,
+        *,
+        source: str,
+        code: str,
+        instance: str = "",
+    ) -> None:
+        del source, code, instance
+        return None
 
     def disconnect(self) -> None:
         return None

@@ -19,6 +19,7 @@ AcquireMode = Literal["exclusive", "handoff", "takeover"]
 EpisodeOutcome = Literal["success", "fail", "aborted", "discard"]
 EpisodeKind = Literal["nominal", "recovery", "intervention", "calibration"]
 RetentionPolicy = Literal["standard", "retain_recovery", "quarantine"]
+FaultSeverity = Literal["info", "warn", "error", "critical"]
 TriggerKind = Literal[
     "clutch_hold",
     "clutch_release",
@@ -226,6 +227,42 @@ class AcquisitionStateEvent:
     episode_uuid: str | None = None
 
 
+_NON_BLOCKING_FAULT_SEVERITIES: frozenset[str] = frozenset({"info", "warn", "warning"})
+_BLOCKING_FAULT_SEVERITIES: frozenset[str] = frozenset({"error", "critical", "fatal"})
+
+
+@dataclass(frozen=True, slots=True)
+class ActiveFault:
+    """Structured active fault entry preserving severity for control-plane filtering."""
+
+    alarm_id: str
+    severity: FaultSeverity
+    origin: str = ""
+    title: str = ""
+
+    @property
+    def is_blocking(self) -> bool:
+        return self.severity in ("error", "critical")
+
+    def format(self) -> str:
+        return f"{self.severity}:{self.alarm_id}" if self.severity else self.alarm_id
+
+
+def is_blocking_fault_string(fault: str) -> bool:
+    """Return True unless a formatted fault string explicitly has INFO or WARN severity."""
+    text = fault.strip()
+    if not text:
+        return False
+    prefix, sep, _ = text.partition(":")
+    if sep:
+        sev = prefix.strip().lower()
+        if sev in _NON_BLOCKING_FAULT_SEVERITIES:
+            return False
+        if sev in _BLOCKING_FAULT_SEVERITIES:
+            return True
+    return True
+
+
 @dataclass(frozen=True, slots=True)
 class RobotStateSnapshot:
     """Minimal read-only robot state needed by TeleopSession for clutch anchoring."""
@@ -236,7 +273,20 @@ class RobotStateSnapshot:
     arm_joints: Mapping[str, tuple[float, ...]] = field(default_factory=dict)
     server_monotonic_ns: int = 0
     active_faults: tuple[str, ...] = ()
+    active_fault_records: tuple[ActiveFault, ...] = ()
     active_run_id: str | None = None
+
+    def blocking_faults(self) -> tuple[str, ...]:
+        """Return only ERROR/CRITICAL faults that must block or abort motion (e.g. homing)."""
+        if self.active_fault_records:
+            return tuple(
+                record.format()
+                for record in self.active_fault_records
+                if record.is_blocking
+            )
+        return tuple(
+            fault for fault in self.active_faults if is_blocking_fault_string(fault)
+        )
 
 
 @dataclass(frozen=True, slots=True)

@@ -591,6 +591,7 @@ def execute_control_tick(
                 session._arm_input.poll(tick_s)
             if session._hand_input is not None:
                 session._hand_input.poll(tick_s)
+            session._drain_input_events()
             if (
                 not session._connection.in_flight
                 and session._next_retry_at is not None
@@ -606,6 +607,8 @@ def execute_control_tick(
                 session._arm_input.poll(tick_s)
             if session._hand_input is not None:
                 session._hand_input.poll(tick_s)
+            session._drain_input_events()
+            session._observe_input_faults(tick_s)
             return TeleopCommand()
 
         if session._homing.state in ("arming", "moving"):
@@ -615,6 +618,8 @@ def execute_control_tick(
                     session._arm_input.poll(tick_s)
                 if session._hand_input is not None:
                     session._hand_input.poll(tick_s)
+                session._drain_input_events()
+                session._observe_input_faults(tick_s)
                 return home_cmd
 
         arm_targets: dict[str, Pose] = {}
@@ -849,6 +854,9 @@ def execute_control_tick(
                             )
             with session._telemetry_lock:
                 session._hand_active = active_hands
+
+        session._drain_input_events()
+        session._observe_input_faults(tick_s)
 
         cmd = TeleopCommand(
             arm_poses=arm_targets,

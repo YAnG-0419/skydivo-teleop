@@ -368,9 +368,25 @@ def build_parser(*, handlers: Mapping[str, CommandHandler]) -> argparse.Argument
         help="Optional human-readable task name or instruction forwarded to DataAcquisitionService.StartAcquisition.",
     )
     run_parser.add_argument(
+        "--task-description",
+        default=None,
+        help="Optional human-readable task prompt / SOP description forwarded as StartAcquisitionRequest.task_description.",
+    )
+    run_parser.add_argument(
         "--task-id",
         default=None,
         help="Optional stable task identifier forwarded to DataAcquisitionService.StartAcquisition.",
+    )
+    run_parser.add_argument(
+        "--supervisor-url",
+        default=None,
+        help="Optional litchi-supervisor HTTP(S) base URL to fetch GET /v1/tasks/active before StartAcquisition.",
+    )
+    run_parser.add_argument(
+        "--supervisor-socket",
+        type=Path,
+        default=None,
+        help="Optional litchi-supervisor Unix Domain Socket path to fetch GET /v1/tasks/active before StartAcquisition.",
     )
     run_parser.add_argument(
         "--operator-id",

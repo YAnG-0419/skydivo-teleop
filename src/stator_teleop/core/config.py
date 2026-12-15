@@ -70,6 +70,7 @@ class RecordingConfig:
     collection_mode: str = "teleop"
     task: str | None = None
     task_id: str | None = None
+    task_description: str | None = None
     operator_id: str | None = None
     tags: Mapping[str, str] = field(default_factory=dict)
     metadata: Mapping[str, Any] = field(default_factory=dict)
@@ -85,11 +86,22 @@ class RecordingConfig:
     scene_id: str | None = None
     traceparent: str | None = None
     require_action_source: bool = True
+    supervisor_url: str | None = None
+    supervisor_socket: Path | None = None
+    supervisor_timeout_s: float = 1.5
 
     def __post_init__(self) -> None:
         if self.traceparent is not None:
             object.__setattr__(
                 self, "traceparent", validate_traceparent(self.traceparent)
+            )
+        if (
+            isinstance(self.supervisor_timeout_s, bool)
+            or not math.isfinite(self.supervisor_timeout_s)
+            or self.supervisor_timeout_s <= 0.0
+        ):
+            raise ValueError(
+                "RecordingConfig.supervisor_timeout_s must be finite and > 0.0"
             )
 
 

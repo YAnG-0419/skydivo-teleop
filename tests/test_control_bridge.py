@@ -446,6 +446,9 @@ def test_unix_socket_hold_resume_roundtrip_with_live_stepping_loop(
             "active_run_id",
             "active_episode_uuid",
             "updated_at",
+            "homing_state",
+            "clutch_engaged",
+            "last_event",
         }
         assert status["schema_version"] == SESSION_CONTROL_SCHEMA_VERSION
         assert status["ok"] is True

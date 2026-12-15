@@ -6,6 +6,13 @@ from typing import Literal
 from .types import ArmControlSpace, ArmSide, ArmState, ConnectionState, SessionPhase
 
 EventLevel = Literal["INFO", "WARN", "ERROR"]
+InputHealthStatus = Literal[
+    "READY",
+    "DISCONNECTED",
+    "RECONNECTING",
+    "TRACKING_LOST",
+    "UNCALIBRATED",
+]
 
 
 @dataclass(frozen=True, slots=True)
@@ -36,6 +43,7 @@ class InputHealth:
     glitch_count: int = 0
     dropped_count: int = 0
     last_error: str | None = None
+    status: InputHealthStatus | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -96,6 +104,8 @@ class EventEntry:
     level: EventLevel
     source: str
     message: str
+    code: str | None = None
+    timestamp_ns: int | None = None
 
 
 @dataclass(frozen=True, slots=True)

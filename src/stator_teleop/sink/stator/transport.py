@@ -4,9 +4,10 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterator, Mapping, Sequence
 import logging
+import math
 import re
 import threading
-from typing import Any
+from typing import Any, Literal
 
 from stator.client import RobotClient
 from stator.core.acquisition import AcquisitionServiceInfo
@@ -16,13 +17,16 @@ from stator.core.errors import (
     StatorTimeoutUnknownError,
     StatorTransportError,
 )
+from stator.core.faults import Fault, FaultId
 from stator.core.tls import TlsConfig
 from stator_teleop.core import (
     AcquireMode,
     AcquisitionStateEvent,
+    ActiveFault,
     ArmControlSpace,
     ArmSide,
     EmbodimentProfile,
+    FaultSeverity,
     TlsSettings,
     profile_from_embodiment_spec,
 )
@@ -84,12 +88,61 @@ def acquisition_service_info_to_dict(info: AcquisitionServiceInfo) -> dict[str, 
     }
 
 
+_PROTO_SEVERITY_MAP: dict[int, FaultSeverity] = {
+    1: "info",
+    2: "warn",
+    3: "error",
+    4: "critical",
+}
+
+
+def normalize_fault_severity(raw: Any) -> FaultSeverity | None:
+    if isinstance(raw, bool) or raw is None:
+        return None
+    if isinstance(raw, int):
+        return _PROTO_SEVERITY_MAP.get(raw)
+    name = getattr(raw, "name", None)
+    text = str(name if isinstance(name, str) else raw).strip().lower()
+    if text.startswith("fault_severity_"):
+        text = text.removeprefix("fault_severity_")
+    if text == "warning":
+        return "warn"
+    if text in ("info", "warn", "error", "critical"):
+        return text  # type: ignore[return-value]
+    return None
+
+
+def parse_active_fault(fault: Any) -> ActiveFault:
+    if isinstance(fault, ActiveFault):
+        return fault
+    fault_id = getattr(fault, "fault_id", None)
+    alarm_id = getattr(fault_id, "alarm_id", None)
+    raw_sev = getattr(fault, "severity", None)
+    sev = normalize_fault_severity(raw_sev)
+    if isinstance(alarm_id, str) and alarm_id:
+        return ActiveFault(
+            alarm_id=alarm_id,
+            severity=sev or "error",
+            origin=str(getattr(fault, "origin", "") or ""),
+            title=str(getattr(fault, "title", "") or ""),
+        )
+    text = str(fault).strip()
+    prefix, sep, rest = text.partition(":")
+    if sep:
+        parsed_sev = normalize_fault_severity(prefix)
+        if parsed_sev is not None and rest:
+            return ActiveFault(alarm_id=rest, severity=parsed_sev)
+    return ActiveFault(alarm_id=text, severity=sev or "error")
+
+
 def format_fault(fault: Any) -> str:
     fault_id = getattr(fault, "fault_id", None)
     alarm_id = getattr(fault_id, "alarm_id", None)
     if isinstance(alarm_id, str) and alarm_id:
-        severity = getattr(fault, "severity", "")
-        return f"{severity}:{alarm_id}" if severity else alarm_id
+        raw_sev = getattr(fault, "severity", "")
+        sev = normalize_fault_severity(raw_sev)
+        sev_label = sev if sev is not None else (str(raw_sev) if raw_sev else "")
+        return f"{sev_label}:{alarm_id}" if sev_label else alarm_id
     return str(fault)
 
 
@@ -113,8 +166,14 @@ def _acquisition_event_from_snapshot(snap: Any) -> AcquisitionStateEvent:
 class _AcquisitionWatchStream:
     """Thread-safe closeable iterator yielding AcquisitionStateEvent from StreamState."""
 
-    def __init__(self, inner: Any) -> None:
+    def __init__(
+        self,
+        inner: Any,
+        *,
+        on_snapshot: Callable[[Any], None] | None = None,
+    ) -> None:
         self._inner = inner
+        self._on_snapshot = on_snapshot
         self._lock = threading.Lock()
         self._closed = False
 
@@ -127,6 +186,11 @@ class _AcquisitionWatchStream:
         snap = next(self._inner)
         if self._closed:
             raise StopIteration
+        if self._on_snapshot is not None:
+            try:
+                self._on_snapshot(snap)
+            except Exception:
+                pass
         return _acquisition_event_from_snapshot(snap)
 
     def close(self) -> None:
@@ -203,6 +267,10 @@ class StatorTransport:
         self.spec: Any | None = None
         self.lease_epochs: dict[str, int] = {}
         self.auto_recording_lease: bool = False
+        self._observed_recording_lease_epoch: int | None = None
+        self._observed_recording_lease_client_id: str | None = None
+        self._observed_acquisition_active: bool = False
+        self._ignored_recording_lease_error: Exception | None = None
 
     def require_client(self) -> Any:
         if self.client is None:
@@ -223,15 +291,230 @@ class StatorTransport:
             return {}
         return {"result": res.result}
 
+    def observe_active_leases(
+        self,
+        active_leases: Mapping[str, Any] | None,
+        *,
+        active_acquisition: Any | None = None,
+    ) -> None:
+        """Cache latest observed 'recording' lease holder/epoch and active state for HANDOFF."""
+        acq_active: bool | None = None
+        if active_acquisition is not None:
+            raw_state = (
+                str(getattr(active_acquisition, "state", "idle") or "idle")
+                .strip()
+                .lower()
+            )
+            acq_active = raw_state in ("starting", "recording", "finalizing")
+        with self._client_lock:
+            if acq_active is not None:
+                self._observed_acquisition_active = acq_active
+            if isinstance(active_leases, Mapping):
+                rec = active_leases.get("recording")
+                if rec is None:
+                    self._observed_recording_lease_epoch = None
+                    self._observed_recording_lease_client_id = None
+                    return
+                raw_epoch = getattr(rec, "lease_epoch", None)
+                raw_client = getattr(rec, "client_id", None)
+                if isinstance(raw_epoch, int) and raw_epoch > 0:
+                    self._observed_recording_lease_epoch = raw_epoch
+                    self._observed_recording_lease_client_id = (
+                        str(raw_client) if raw_client else None
+                    )
+
+    def _is_remote_acquisition_active(self, client: Any) -> bool:
+        acq = getattr(client, "acquisition", None)
+        get_status = getattr(acq, "get_status", None)
+        if callable(get_status):
+            try:
+                status = get_status()
+                state = (
+                    str(
+                        getattr(getattr(status, "summary", None), "state", "idle")
+                        or "idle"
+                    )
+                    .strip()
+                    .lower()
+                )
+                active = state in ("starting", "recording", "finalizing")
+                with self._client_lock:
+                    self._observed_acquisition_active = active
+                return active
+            except Exception:
+                pass
+        with self._client_lock:
+            return self._observed_acquisition_active
+
+    def _on_recording_lease_lost(self, exc: Exception) -> None:
+        """Ignore recording lease handoff errors when 'body' motion lease stays healthy."""
+        with self._client_lock:
+            self.lease_epochs.pop("recording", None)
+            self.auto_recording_lease = False
+            self._ignored_recording_lease_error = exc
+
+    def _acquire_recording_lease_call(
+        self,
+        client: Any,
+        *,
+        mode: AcquireMode,
+        auto_renew: bool,
+        expected_epoch: int | None = None,
+    ) -> Any:
+        kwargs: dict[str, Any] = {
+            "resource": "recording",
+            "mode": mode,
+            "auto_renew": auto_renew,
+        }
+        if expected_epoch is not None:
+            kwargs["expected_epoch"] = int(expected_epoch)
+        if auto_renew:
+            kwargs["on_lease_lost"] = self._on_recording_lease_lost
+        try:
+            return client.acquire_lease(**kwargs)
+        except TypeError:
+            kwargs.pop("on_lease_lost", None)
+            return client.acquire_lease(**kwargs)
+
+    @staticmethod
+    def _conflicting_recording_epoch(exc: BaseException) -> int | None:
+        conflicts = getattr(exc, "conflicting_leases", None) or ()
+        for item in conflicts:
+            if getattr(item, "resource", None) == "recording":
+                epoch = getattr(item, "lease_epoch", None)
+                if isinstance(epoch, int) and epoch > 0:
+                    return epoch
+        return None
+
+    @staticmethod
+    def _list_recording_lease_epoch(client: Any) -> int | None:
+        list_fn = getattr(client, "list_leases", None)
+        if not callable(list_fn):
+            return None
+        try:
+            leases = list_fn(resource="recording")
+        except Exception:
+            return None
+        for item in leases or ():
+            if getattr(item, "resource", None) == "recording":
+                epoch = getattr(item, "lease_epoch", None)
+                if isinstance(epoch, int) and epoch > 0:
+                    return epoch
+        return None
+
+    def acquire_recording_lease(
+        self,
+        client: Any,
+        *,
+        auto_renew: bool,
+        allow_handoff_while_recording: bool = False,
+    ) -> bool:
+        """Acquire 'recording' lease using HANDOFF(expected_epoch) when held, or EXCLUSIVE when free."""
+        if self.has_recording_lease(client):
+            return False
+
+        with self._client_lock:
+            observed_epoch = self._observed_recording_lease_epoch
+            observed_client = self._observed_recording_lease_client_id
+            self._ignored_recording_lease_error = None
+
+        use_handoff_first = (
+            observed_epoch is not None
+            and observed_epoch > 0
+            and observed_client != self.client_id
+            and (
+                allow_handoff_while_recording
+                or not self._is_remote_acquisition_active(client)
+            )
+        )
+
+        info: Any | None = None
+        if use_handoff_first:
+            try:
+                info = self._acquire_recording_lease_call(
+                    client,
+                    mode="handoff",
+                    expected_epoch=observed_epoch,
+                    auto_renew=auto_renew,
+                )
+            except StatorLeaseError as exc:
+                code = str(getattr(exc, "code", "") or "").upper()
+                conflict_epoch = self._conflicting_recording_epoch(exc)
+                if conflict_epoch is not None and conflict_epoch != observed_epoch:
+                    if (
+                        not allow_handoff_while_recording
+                        and self._is_remote_acquisition_active(client)
+                    ):
+                        raise
+                    info = self._acquire_recording_lease_call(
+                        client,
+                        mode="handoff",
+                        expected_epoch=conflict_epoch,
+                        auto_renew=auto_renew,
+                    )
+                elif code == "LEASE_REQUIRED":
+                    with self._client_lock:
+                        self._observed_recording_lease_epoch = None
+                        self._observed_recording_lease_client_id = None
+                    info = self._acquire_recording_lease_call(
+                        client,
+                        mode="exclusive",
+                        auto_renew=auto_renew,
+                    )
+                else:
+                    raise
+        else:
+            try:
+                info = self._acquire_recording_lease_call(
+                    client,
+                    mode="exclusive",
+                    auto_renew=auto_renew,
+                )
+            except StatorLeaseError as exc:
+                if (
+                    not allow_handoff_while_recording
+                    and self._is_remote_acquisition_active(client)
+                ):
+                    raise
+                conflict_epoch = self._conflicting_recording_epoch(exc)
+                if conflict_epoch is None:
+                    conflict_epoch = self._list_recording_lease_epoch(client)
+                if conflict_epoch is not None:
+                    info = self._acquire_recording_lease_call(
+                        client,
+                        mode="handoff",
+                        expected_epoch=conflict_epoch,
+                        auto_renew=auto_renew,
+                    )
+                else:
+                    raise
+
+        epoch = int(info.lease_epoch)
+        with self._client_lock:
+            self.lease_epochs["recording"] = epoch
+            self._observed_recording_lease_epoch = epoch
+            self._observed_recording_lease_client_id = self.client_id
+        return True
+
     def has_recording_lease(self, client: Any) -> bool:
         lease_for = getattr(client, "lease_for", None)
         if callable(lease_for):
             return lease_for("recording") is not None or lease_for("all") is not None
         return "recording" in self.lease_epochs or "all" in self.lease_epochs
 
+    def has_body_lease(self, client: Any) -> bool:
+        lease_for = getattr(client, "lease_for", None)
+        if callable(lease_for):
+            return lease_for("body") is not None or lease_for("all") is not None
+        return "body" in self.lease_epochs or "all" in self.lease_epochs
+
     def release_recording_lease_best_effort(self, client: Any) -> None:
-        self.lease_epochs.pop("recording", None)
-        self.auto_recording_lease = False
+        with self._client_lock:
+            self.lease_epochs.pop("recording", None)
+            self.auto_recording_lease = False
+            if self._observed_recording_lease_client_id == self.client_id:
+                self._observed_recording_lease_epoch = None
+                self._observed_recording_lease_client_id = None
         try:
             client.release_lease(resource="recording")
         except Exception:
@@ -301,6 +584,10 @@ class StatorTransport:
             self.spec = None
             self.lease_epochs.clear()
             self.auto_recording_lease = False
+            self._observed_recording_lease_epoch = None
+            self._observed_recording_lease_client_id = None
+            self._observed_acquisition_active = False
+            self._ignored_recording_lease_error = None
             return client
 
     @classmethod
@@ -363,7 +650,11 @@ class StatorTransport:
         if client is None:
             return None
         err = getattr(client, "lease_error", None)
-        return err if isinstance(err, Exception) else None
+        if not isinstance(err, Exception):
+            return None
+        if err is self._ignored_recording_lease_error and self.has_body_lease(client):
+            return None
+        return err
 
     def list_tools(self) -> tuple[str, ...]:
         client = self.client
@@ -381,6 +672,56 @@ class StatorTransport:
         client = self.require_client()
         res = client.tools.call(name, dict(payload) if payload is not None else {})
         return self.unwrap_tool_result(name, res)
+
+    def trigger_service_fault(
+        self,
+        *,
+        source: str,
+        code: str,
+        severity: Literal["info", "warn"] = "warn",
+        title: str,
+        message: str = "",
+        instance: str = "",
+        ttl_s: float = 5.0,
+    ) -> None:
+        if severity not in ("info", "warn"):
+            raise ValueError(
+                f"Teleop service faults must use 'info' or 'warn' severity, got {severity!r}"
+            )
+        ttl = float(ttl_s)
+        if not math.isfinite(ttl) or ttl <= 0.0:
+            raise ValueError(
+                f"Service fault ttl_s must be finite and > 0, got {ttl_s!r}"
+            )
+        client = self.require_client()
+        faults_client = getattr(client, "faults", None)
+        if faults_client is None or not callable(
+            getattr(faults_client, "trigger", None)
+        ):
+            return
+        faults_client.trigger(
+            Fault(
+                fault_id=FaultId(source=source, code=code, instance=instance),
+                origin="service",
+                severity=severity,
+                title=title,
+                message=message,
+                ttl_s=ttl,
+            )
+        )
+
+    def clear_service_fault(
+        self,
+        *,
+        source: str,
+        code: str,
+        instance: str = "",
+    ) -> None:
+        client = self.require_client()
+        faults_client = getattr(client, "faults", None)
+        if faults_client is None or not callable(getattr(faults_client, "clear", None)):
+            return
+        faults_client.clear(FaultId(source=source, code=code, instance=instance))
 
     def inspect(self) -> dict[str, Any]:
         client = self.require_client()
@@ -606,4 +947,10 @@ class StatorTransport:
             rate_hz=float(rate_hz),
             include_image_manifest=False,
         )
-        return _AcquisitionWatchStream(raw_stream)
+        return _AcquisitionWatchStream(
+            raw_stream,
+            on_snapshot=lambda snap: self.observe_active_leases(
+                getattr(snap, "active_leases", None),
+                active_acquisition=getattr(snap, "active_acquisition", None),
+            ),
+        )

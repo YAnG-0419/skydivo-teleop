@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Mapping
+import inspect
 from typing import Any
 
 from stator.core.acquisition import (
@@ -55,6 +56,22 @@ def sidecar_result_to_dict(result: SidecarResult) -> dict[str, Any]:
     }
 
 
+def _callable_accepts_kwarg(fn: Any, kwarg_name: str) -> bool:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    for param in sig.parameters.values():
+        if param.kind is inspect.Parameter.VAR_KEYWORD:
+            return True
+        if param.name == kwarg_name and param.kind in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        ):
+            return True
+    return False
+
+
 class StatorAcquisition:
     """Routes recording lifecycle and live/batch sidecars directly through DataAcquisitionClient."""
 
@@ -82,6 +99,7 @@ class StatorAcquisition:
         collection_mode: str = "teleop",
         task: str | None = None,
         task_id: str | None = None,
+        task_description: str | None = None,
         operator_id: str | None = None,
         tags: Mapping[str, str] | None = None,
         metadata: Mapping[str, Any] | None = None,
@@ -98,16 +116,13 @@ class StatorAcquisition:
         validated_tp = (
             validate_traceparent(traceparent) if traceparent is not None else None
         )
-        acquired_here = False
-        if not self._transport.has_recording_lease(client):
-            info = client.acquire_lease(
-                resource="recording",
-                mode="exclusive",
-                auto_renew=True,
-            )
-            self._transport.lease_epochs["recording"] = int(info.lease_epoch)
+        acquired_here = self._transport.acquire_recording_lease(
+            client,
+            auto_renew=True,
+            allow_handoff_while_recording=False,
+        )
+        if acquired_here:
             self._transport.auto_recording_lease = True
-            acquired_here = True
 
         merged_metadata: dict[str, Any] | None = (
             dict(metadata) if metadata is not None else None
@@ -119,10 +134,11 @@ class StatorAcquisition:
             if failure_mode is not None:
                 merged_metadata.setdefault("failure_mode", failure_mode)
 
+        effective_task_desc = task_description if task_description is not None else task
         acq_kwargs: dict[str, Any] = {
             "run_id": run_id or "",
             "collection_mode": collection_mode,
-            "task": task or "",
+            "task": (task if task is not None else effective_task_desc) or "",
             "task_id": task_id or "",
             "scene_id": scene_id or "",
             "operator_id": operator_id or "",
@@ -133,6 +149,10 @@ class StatorAcquisition:
             "tags": dict(tags) if tags is not None else None,
             "metadata": merged_metadata,
         }
+        if effective_task_desc is not None and _callable_accepts_kwarg(
+            client.acquisition.start, "task_description"
+        ):
+            acq_kwargs["task_description"] = effective_task_desc
         if validated_tp is not None:
             acq_kwargs["trace_id"] = validated_tp
             acq_kwargs["traceparent"] = validated_tp
@@ -153,11 +173,26 @@ class StatorAcquisition:
         expected_run_id: str | None = None,
     ) -> dict[str, Any]:
         client = self._transport.require_client()
-        res = client.acquisition.mark_event(
-            kind,
-            payload=dict(payload or {}),
-            expected_run_id=expected_run_id or "",
-        )
+        mark_kwargs: dict[str, Any] = {
+            "payload": dict(payload or {}),
+            "expected_run_id": expected_run_id or "",
+        }
+        if (
+            not self._transport.has_recording_lease(client)
+            and self._transport.has_body_lease(client)
+            and _callable_accepts_kwarg(client.acquisition.mark_event, "lease_resource")
+        ):
+            mark_kwargs["lease_resource"] = "body"
+            if _callable_accepts_kwarg(client.acquisition.mark_event, "lease_epoch"):
+                body_epoch = self._transport.lease_epochs.get("body")
+                lease_for = getattr(client, "lease_for", None)
+                if callable(lease_for):
+                    body_info = lease_for("body")
+                    if body_info is not None:
+                        body_epoch = int(body_info.lease_epoch)
+                if body_epoch is not None and body_epoch > 0:
+                    mark_kwargs["lease_epoch"] = int(body_epoch)
+        res = client.acquisition.mark_event(kind, **mark_kwargs)
         return {
             "ok": True,
             "run_id": res.run_id,
@@ -183,15 +218,11 @@ class StatorAcquisition:
         sidecar_drain_timeout_s: float | None = None,
     ) -> dict[str, Any]:
         client = self._transport.require_client()
-        acquired_temp = False
-        if not self._transport.has_recording_lease(client):
-            info = client.acquire_lease(
-                resource="recording",
-                mode="exclusive",
-                auto_renew=False,
-            )
-            self._transport.lease_epochs["recording"] = int(info.lease_epoch)
-            acquired_temp = True
+        acquired_temp = self._transport.acquire_recording_lease(
+            client,
+            auto_renew=False,
+            allow_handoff_while_recording=True,
+        )
 
         merged_metadata: dict[str, Any] | None = (
             dict(metadata_update) if metadata_update is not None else None
@@ -228,15 +259,11 @@ class StatorAcquisition:
         reason: str | None = None,
     ) -> dict[str, Any]:
         client = self._transport.require_client()
-        acquired_temp = False
-        if not self._transport.has_recording_lease(client):
-            info = client.acquire_lease(
-                resource="recording",
-                mode="exclusive",
-                auto_renew=False,
-            )
-            self._transport.lease_epochs["recording"] = int(info.lease_epoch)
-            acquired_temp = True
+        acquired_temp = self._transport.acquire_recording_lease(
+            client,
+            auto_renew=False,
+            allow_handoff_while_recording=True,
+        )
 
         succeeded = False
         terminal = False

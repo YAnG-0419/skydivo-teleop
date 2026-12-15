@@ -10,6 +10,7 @@ from typing import Literal
 from stator_teleop.core import EmbodimentProfile, RobotStateSnapshot, TeleopCommand
 
 HomeState = Literal["idle", "arming", "moving", "completed_wait_release"]
+HomingStatus = Literal["idle", "arming", "moving", "homed", "aborted"]
 HomeOutcomeKind = Literal[
     "started",
     "completed",
@@ -108,6 +109,7 @@ class HoldToHomeController:
         )
 
         self._state: HomeState = "idle"
+        self._status_label: HomingStatus = "idle"
         self._hold_started_s: float | None = None
         self._move_started_s: float | None = None
         self._duration_s: float = 0.0
@@ -121,6 +123,14 @@ class HoldToHomeController:
     @property
     def state(self) -> HomeState:
         return self._state
+
+    @property
+    def status_label(self) -> HomingStatus:
+        return self._status_label
+
+    def clear_aborted_status(self) -> None:
+        if self._state == "idle" and self._status_label == "aborted":
+            self._status_label = "idle"
 
     @property
     def is_moving(self) -> bool:
@@ -150,6 +160,7 @@ class HoldToHomeController:
             return False
         self._clear_trajectory()
         self._state = "arming"
+        self._status_label = "arming"
         self._hold_started_s = float(now_s)
         return True
 
@@ -160,6 +171,7 @@ class HoldToHomeController:
         if self._state == "arming":
             self._clear_trajectory()
             self._state = "idle"
+            self._status_label = "idle"
             return HomeOutcome(
                 kind="disarmed",
                 reason="trigger released before hold threshold",
@@ -167,6 +179,7 @@ class HoldToHomeController:
         if self._state == "completed_wait_release":
             self._clear_trajectory()
             self._state = "idle"
+            self._status_label = "idle"
             return HomeOutcome(
                 kind="released",
                 reason="trigger released",
@@ -174,6 +187,7 @@ class HoldToHomeController:
         groups = self.active_groups
         self._clear_trajectory()
         self._state = "idle"
+        self._status_label = "aborted"
         return HomeOutcome(
             kind="cancelled",
             reason="trigger released",
@@ -187,6 +201,7 @@ class HoldToHomeController:
             groups = self.active_groups
             self._clear_trajectory()
             self._state = "idle"
+            self._status_label = "aborted"
             return HomeOutcome(
                 kind="cancelled",
                 reason=reason,
@@ -194,6 +209,7 @@ class HoldToHomeController:
             )
         self._clear_trajectory()
         self._state = "idle"
+        self._status_label = "idle"
         return HomeOutcome(kind="disarmed", reason=reason)
 
     def _build_command(
@@ -224,9 +240,10 @@ class HoldToHomeController:
             max_joint_step_rad=max_joint_step_rad,
         )
 
-    def _finish_waiting_release(self) -> None:
+    def _finish_waiting_release(self, *, status: HomingStatus = "idle") -> None:
         self._clear_trajectory()
         self._state = "completed_wait_release"
+        self._status_label = status
 
     def tick(
         self,
@@ -245,6 +262,7 @@ class HoldToHomeController:
         if self._state == "arming":
             if self._hold_started_s is None:
                 self._state = "idle"
+                self._status_label = "idle"
                 return HomeTickResult()
             if (
                 now_f < self._hold_started_s
@@ -258,7 +276,7 @@ class HoldToHomeController:
             hand_groups = tuple(g for g in home_joints if g in profile_hands)
             all_groups = (*arm_groups, *hand_groups)
             if not all_groups:
-                self._finish_waiting_release()
+                self._finish_waiting_release(status="idle")
                 return HomeTickResult(
                     outcome=HomeOutcome(
                         kind="noop",
@@ -269,7 +287,7 @@ class HoldToHomeController:
             try:
                 snapshot = observe_fn(arm_groups, hand_groups)
             except Exception as exc:
-                self._finish_waiting_release()
+                self._finish_waiting_release(status="aborted")
                 return HomeTickResult(
                     outcome=HomeOutcome(
                         kind="failed",
@@ -279,9 +297,10 @@ class HoldToHomeController:
                     )
                 )
 
-            if snapshot.active_faults:
-                faults = ", ".join(snapshot.active_faults)
-                self._finish_waiting_release()
+            blocking_faults = snapshot.blocking_faults()
+            if blocking_faults:
+                faults = ", ".join(blocking_faults)
+                self._finish_waiting_release(status="aborted")
                 return HomeTickResult(
                     outcome=HomeOutcome(
                         kind="failed",
@@ -301,7 +320,7 @@ class HoldToHomeController:
                 target = tuple(float(v) for v in home_joints[group])
                 if obs is None or len(obs) != len(target):
                     obs_len = 0 if obs is None else len(obs)
-                    self._finish_waiting_release()
+                    self._finish_waiting_release(status="aborted")
                     return HomeTickResult(
                         outcome=HomeOutcome(
                             kind="failed",
@@ -313,7 +332,7 @@ class HoldToHomeController:
                         )
                     )
                 if not all(math.isfinite(v) for v in obs):
-                    self._finish_waiting_release()
+                    self._finish_waiting_release(status="aborted")
                     return HomeTickResult(
                         outcome=HomeOutcome(
                             kind="failed",
@@ -327,7 +346,7 @@ class HoldToHomeController:
                     max_delta = max(max_delta, abs(t_val - s_val))
 
             if max_delta <= _AT_HOME_TOL_RAD:
-                self._finish_waiting_release()
+                self._finish_waiting_release(status="homed")
                 return HomeTickResult(
                     outcome=HomeOutcome(
                         kind="completed",
@@ -349,6 +368,7 @@ class HoldToHomeController:
             self._duration_s = duration_s
             self._last_tracking_check_s = now_f
             self._state = "moving"
+            self._status_label = "moving"
             cmd = self._build_command(
                 0.0,
                 ttl_s=ttl_s,
@@ -372,7 +392,7 @@ class HoldToHomeController:
         elapsed = now_f - self._move_started_s
         if elapsed < 0.0 or elapsed > (self._duration_s + self._timeout_margin_s):
             groups = self.active_groups
-            self._finish_waiting_release()
+            self._finish_waiting_release(status="aborted")
             return HomeTickResult(
                 outcome=HomeOutcome(
                     kind="cancelled",
@@ -390,7 +410,7 @@ class HoldToHomeController:
             try:
                 snapshot = observe_fn(self._arm_groups, self._hand_groups)
             except Exception as exc:
-                self._finish_waiting_release()
+                self._finish_waiting_release(status="aborted")
                 return HomeTickResult(
                     outcome=HomeOutcome(
                         kind="cancelled",
@@ -399,9 +419,10 @@ class HoldToHomeController:
                         error=exc,
                     )
                 )
-            if snapshot.active_faults:
-                faults = ", ".join(snapshot.active_faults)
-                self._finish_waiting_release()
+            blocking_faults = snapshot.blocking_faults()
+            if blocking_faults:
+                faults = ", ".join(blocking_faults)
+                self._finish_waiting_release(status="aborted")
                 return HomeTickResult(
                     outcome=HomeOutcome(
                         kind="cancelled",
@@ -423,7 +444,7 @@ class HoldToHomeController:
                         if math.isfinite(o_val):
                             max_lag = max(max_lag, abs(o_val - c_val))
                 if max_lag > self._max_tracking_lag_rad:
-                    self._finish_waiting_release()
+                    self._finish_waiting_release(status="aborted")
                     return HomeTickResult(
                         outcome=HomeOutcome(
                             kind="cancelled",
@@ -444,7 +465,7 @@ class HoldToHomeController:
         )
         if tau >= 1.0:
             groups = self.active_groups
-            self._finish_waiting_release()
+            self._finish_waiting_release(status="homed")
             return HomeTickResult(
                 command=cmd,
                 outcome=HomeOutcome(
@@ -462,4 +483,5 @@ __all__ = [
     "HomeOutcomeKind",
     "HomeState",
     "HomeTickResult",
+    "HomingStatus",
 ]

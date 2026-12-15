@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections import deque
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+import inspect
 import logging
 from pathlib import Path
 import tempfile
@@ -42,6 +43,7 @@ from stator_teleop.session.sidecar_finalizer import (
     open_live_sidecar_for_run,
     resolve_sidecar_placement,
 )
+from stator_teleop.session.supervisor_task import ActiveTask, fetch_active_task
 from stator_teleop.session.telemetry import SessionStats
 from stator_teleop.sink import (
     DEFAULT_RUN_DIR_SIDECAR_FILENAME,
@@ -55,6 +57,22 @@ logger = logging.getLogger(__name__)
 _TERMINAL_ACQ_STATES: frozenset[str] = frozenset(
     {"idle", "canceled", "cancelled", "failed", "complete", "completed", "aborted"}
 )
+
+
+def _callable_accepts_kwarg(fn: Any, kwarg_name: str) -> bool:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    for param in sig.parameters.values():
+        if param.kind is inspect.Parameter.VAR_KEYWORD:
+            return True
+        if param.name == kwarg_name and param.kind in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        ):
+            return True
+    return False
 
 
 @dataclass(frozen=True, slots=True)
@@ -106,6 +124,7 @@ class RecordingCoordinator:
         input_device_names: Callable[[], dict[str, Any]],
         hand_retargeter_metadata: Callable[[], dict[str, Any]],
         request_hand_retargeter_reset: Callable[[], None],
+        fetch_active_task_fn: Callable[..., ActiveTask | None] = fetch_active_task,
     ) -> None:
         self._sink = sink
         self._stats = stats
@@ -119,6 +138,7 @@ class RecordingCoordinator:
         self._input_device_names = input_device_names
         self._hand_retargeter_metadata = hand_retargeter_metadata
         self._request_hand_retargeter_reset = request_hand_retargeter_reset
+        self._fetch_active_task = fetch_active_task_fn
 
         self.recording_active: bool = False
         self.active_run_id: str | None = None
@@ -555,6 +575,37 @@ class RecordingCoordinator:
                 trigger_event=trigger_event,
             )
 
+    def _enqueue_stop_attached_locked(
+        self,
+        *,
+        attached_run_id: str,
+        outcome: EpisodeOutcome = "success",
+        outcome_reason: str | None = None,
+        trigger_event: TriggerEvent | None = None,
+    ) -> bool:
+        if self._op_stopped or self._is_closed() or self._session_closed:
+            return False
+        op_gen = self._session_generation
+
+        def _run() -> None:
+            if trigger_event is not None:
+                self.write_trigger(trigger_event)
+            self._stop_attached_episode_impl(
+                expected_run_id=attached_run_id,
+                outcome=outcome,
+                outcome_reason=outcome_reason,
+                expected_generation=op_gen,
+            )
+
+        self._enqueue_op_locked(
+            _RecordingOp(
+                context="stop_attached_episode",
+                generation=op_gen,
+                fn=_run,
+            )
+        )
+        return True
+
     def enqueue_stop_episode(
         self,
         *,
@@ -562,9 +613,19 @@ class RecordingCoordinator:
         outcome_reason: str | None = None,
     ) -> bool:
         with self._op_cond:
-            return self._enqueue_stop_locked(
-                outcome=outcome, outcome_reason=outcome_reason
-            )
+            if self._intended_active:
+                return self._enqueue_stop_locked(
+                    outcome=outcome, outcome_reason=outcome_reason
+                )
+            with self.sidecar_lock:
+                attached_run_id = self._attached_run_id
+            if attached_run_id is not None:
+                return self._enqueue_stop_attached_locked(
+                    attached_run_id=attached_run_id,
+                    outcome=outcome,
+                    outcome_reason=outcome_reason,
+                )
+            return False
 
     def enqueue_toggle_recording(
         self,
@@ -576,6 +637,16 @@ class RecordingCoordinator:
         """Atomically enqueue either a start or a run-identified stop based on intended state."""
         with self._op_cond:
             if not self._intended_active:
+                with self.sidecar_lock:
+                    attached_run_id = self._attached_run_id
+                if attached_run_id is not None:
+                    self._enqueue_stop_attached_locked(
+                        attached_run_id=attached_run_id,
+                        outcome=outcome,
+                        outcome_reason=outcome_reason,
+                        trigger_event=trigger_event,
+                    )
+                    return False
                 payload = trigger_event.payload if trigger_event is not None else {}
                 raw_run_id = payload.get("run_id")
                 extra_tags = payload.get("tags")
@@ -879,11 +950,14 @@ class RecordingCoordinator:
     # ------------------------------------------------------------------
 
     def emit_marker(self, kind: str, payload: Mapping[str, Any] | None = None) -> None:
-        # R09: Atomically capture recording ownership before enqueuing marker.
+        # R09 / Bug #1: Atomically capture owned OR externally-attached run_id before enqueuing marker.
         with self.sidecar_lock:
-            if not self.recording_active or not self.active_run_id:
+            if self.recording_active and self.active_run_id:
+                expected_run_id = self.active_run_id
+            elif self._attached_run_id:
+                expected_run_id = self._attached_run_id
+            else:
                 return
-            expected_run_id = self.active_run_id
         with self._op_cond:
             op_gen = self._session_generation
         if not self._is_connected():
@@ -1244,6 +1318,8 @@ class RecordingCoordinator:
         run_id: str | None = None,
         extra_tags: Mapping[str, str] | None = None,
         extra_metadata: Mapping[str, Any] | None = None,
+        task_id: str | None = None,
+        task_description: str | None = None,
         episode_kind: EpisodeKind | None = None,
         contains_recovery: bool | None = None,
         failure_mode: str | None = None,
@@ -1315,6 +1391,59 @@ class RecordingCoordinator:
                     )
                     sent_start_path = True
 
+                active_task: ActiveTask | None = None
+                if rec.supervisor_socket is not None or (
+                    rec.supervisor_url is not None and rec.supervisor_url.strip()
+                ):
+                    active_task = self._fetch_active_task(
+                        supervisor_url=rec.supervisor_url,
+                        supervisor_socket=rec.supervisor_socket,
+                        timeout_s=rec.supervisor_timeout_s,
+                    )
+
+                resolved_task_id = (
+                    task_id
+                    if task_id is not None
+                    else (
+                        active_task.task_id
+                        if active_task is not None and active_task.task_id is not None
+                        else rec.task_id
+                    )
+                )
+                resolved_task_description = (
+                    task_description
+                    if task_description is not None
+                    else (
+                        active_task.task_description
+                        if active_task is not None
+                        and active_task.task_description is not None
+                        else (
+                            rec.task_description
+                            if rec.task_description is not None
+                            else rec.task
+                        )
+                    )
+                )
+                resolved_scene_id = (
+                    scene_id
+                    if scene_id is not None
+                    else (
+                        active_task.scene_id
+                        if active_task is not None and active_task.scene_id is not None
+                        else rec.scene_id
+                    )
+                )
+                resolved_assignment_id = (
+                    assignment_id
+                    if assignment_id is not None
+                    else (
+                        active_task.assignment_id
+                        if active_task is not None
+                        and active_task.assignment_id is not None
+                        else rec.assignment_id
+                    )
+                )
+
                 start_kwargs: dict[str, Any] = {
                     "run_id": run_id,
                     "collection_mode": rec.collection_mode,
@@ -1324,8 +1453,8 @@ class RecordingCoordinator:
                     "require_action_source": bool(rec.require_action_source),
                 }
                 for key, value in (
-                    ("task", rec.task),
-                    ("task_id", rec.task_id),
+                    ("task", resolved_task_description),
+                    ("task_id", resolved_task_id),
                     ("operator_id", rec.operator_id),
                     (
                         "episode_kind",
@@ -1347,16 +1476,15 @@ class RecordingCoordinator:
                         if retention_policy is not None
                         else rec.retention_policy,
                     ),
-                    (
-                        "assignment_id",
-                        assignment_id
-                        if assignment_id is not None
-                        else rec.assignment_id,
-                    ),
-                    ("scene_id", scene_id if scene_id is not None else rec.scene_id),
+                    ("assignment_id", resolved_assignment_id),
+                    ("scene_id", resolved_scene_id),
                 ):
                     if value is not None:
                         start_kwargs[key] = value
+                if resolved_task_description is not None and _callable_accepts_kwarg(
+                    self._sink.start_recording, "task_description"
+                ):
+                    start_kwargs["task_description"] = resolved_task_description
 
                 res = self._sink.start_recording(**start_kwargs)
                 effective_run_id = str(
@@ -1750,6 +1878,81 @@ class RecordingCoordinator:
                 ev_level,
                 "recorder",
                 f"Episode stopped ({outcome}): {run_id or 'unknown'}",
+            )
+            return res
+
+    def _stop_attached_episode_impl(
+        self,
+        *,
+        expected_run_id: str,
+        outcome: EpisodeOutcome = "success",
+        outcome_reason: str | None = None,
+        expected_generation: int | None = None,
+    ) -> dict[str, Any] | None:
+        with self._op_exec_lock:
+            if expected_generation is not None and self._is_generation_stale(
+                expected_generation
+            ):
+                return None
+            with self.sidecar_lock:
+                if self.recording_active or self._attached_run_id != expected_run_id:
+                    return None
+                target_id, sidecar, live_stream, staging_dir, attached_tp = (
+                    self._detach_attached_locked()
+                )
+
+            mark_payload: dict[str, Any] = {
+                "outcome": outcome,
+                "run_id": target_id,
+            }
+            if outcome_reason is not None:
+                mark_payload["outcome_reason"] = outcome_reason
+
+            self.flush_markers(timeout_s=1.0)
+            try:
+                self._sink.mark_recording(
+                    "episode_end", mark_payload, expected_run_id=target_id
+                )
+            except Exception as exc:
+                logger.warning("Failed to emit episode_end marker: %s", exc)
+            self._request_hand_retargeter_reset()
+
+            if (
+                sidecar is not None
+                or live_stream is not None
+                or staging_dir is not None
+            ):
+                self._finish_watched_sidecar(
+                    target_id,
+                    sidecar,
+                    live_stream,
+                    staging_dir,
+                    abort=False,
+                    traceparent=attached_tp,
+                )
+
+            res = self._sink_stop_recording(
+                outcome=outcome,
+                outcome_reason=outcome_reason,
+                expected_run_id=target_id,
+            )
+            summary: dict[str, Any] = dict(res)
+            summary.setdefault("run_id", target_id)
+            summary["outcome"] = outcome
+            if outcome_reason is not None:
+                summary["outcome_reason"] = outcome_reason
+            self._stats.recording_runs.append(summary)
+            if outcome == "discard":
+                self._stats.episodes_discarded += 1
+            elif outcome in ("success", "fail"):
+                self._stats.episodes_completed += 1
+            ev_level: EventLevel = (
+                "WARN" if outcome in ("discard", "fail", "aborted") else "INFO"
+            )
+            self._record_event(
+                ev_level,
+                "recorder",
+                f"Episode stopped ({outcome}): {target_id}",
             )
             return res
 

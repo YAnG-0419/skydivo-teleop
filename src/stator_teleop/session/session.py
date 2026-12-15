@@ -36,8 +36,14 @@ from stator_teleop.session.control_bridge import (
     DEFAULT_HOLD_TIMEOUT_S,
     SessionControlBridge,
 )
+from stator_teleop.session.fault_reporter import InputFaultReporter
 from stator_teleop.session.hold import HoldController
-from stator_teleop.session.homing import HoldToHomeController, HomeOutcome, HomeState
+from stator_teleop.session.homing import (
+    HoldToHomeController,
+    HomeOutcome,
+    HomeState,
+    HomingStatus,
+)
 from stator_teleop.session.recording import RecordingCoordinator
 from stator_teleop.session.telemetry import (
     SessionStats,
@@ -169,6 +175,12 @@ class TeleopSession:
             ),
             request_hand_retargeter_reset=self._request_hand_retargeter_reset,
         )
+        self._fault_reporter = InputFaultReporter(
+            trigger_fn=self._sink_trigger_service_fault,
+            clear_fn=self._sink_clear_service_fault,
+            is_connected=lambda: self._connection_state == "connected",
+            is_closed=lambda: self._closed,
+        )
 
     def _init_profile_state(self) -> None:
         (
@@ -242,6 +254,18 @@ class TeleopSession:
         )
 
     @property
+    def clutch_engaged_by_side(self) -> dict[ArmSide, bool]:
+        with self._telemetry_lock:
+            mappers = dict(self._arm_mappers)
+            overrides = dict(self._clutch_override)
+        return {
+            side: bool(
+                overrides.get(side, False) or mapper.state in ("aligning", "engaged")
+            )
+            for side, mapper in mappers.items()
+        }
+
+    @property
     def arm_states(self) -> dict[ArmSide, ArmState]:
         return {side: mapper.state for side, mapper in self._arm_mappers.items()}
 
@@ -276,6 +300,10 @@ class TeleopSession:
     @property
     def homing_state(self) -> HomeState:
         return self._homing.state
+
+    @property
+    def homing_status(self) -> HomingStatus:
+        return self._homing.status_label
 
     @property
     def homing_active(self) -> bool:
@@ -349,7 +377,7 @@ class TeleopSession:
     def _emit_hold_confirmed_effects(
         self, reason: str | None, request_id: str | None
     ) -> None:
-        if self.recording_active:
+        if self.recording_active or self.attached_run_id is not None:
             marker_payload: dict[str, Any] = {"reason": reason or ""}
             if request_id is not None:
                 marker_payload["request_id"] = request_id
@@ -358,10 +386,11 @@ class TeleopSession:
             "WARN",
             "control",
             f"Session held ({reason or 'external_request'})",
+            code="SESSION_HELD",
         )
 
     def _emit_resume_effects(self, reason: str | None, request_id: str | None) -> None:
-        if self.recording_active:
+        if self.recording_active or self.attached_run_id is not None:
             marker_payload: dict[str, Any] = {"reason": reason or ""}
             if request_id is not None:
                 marker_payload["request_id"] = request_id
@@ -370,11 +399,16 @@ class TeleopSession:
             "INFO",
             "control",
             f"Session resumed ({reason or 'external_request'}) — re-engage clutch to move",
+            code="SESSION_RESUMED",
         )
 
     def control_status(self) -> dict[str, Any]:
         """Return thread-safe session control status for litchi.teleop.session_control.v1."""
-        return self._hold.control_status(self._recording.effective_recording_status())
+        status = self._hold.control_status(self._recording.effective_recording_status())
+        status["homing_state"] = self._homing.status_label
+        status["clutch_engaged"] = self.clutch_engaged_by_side
+        status["last_event"] = self._telemetry.last_event_dict()
+        return status
 
     def request_hold(
         self,
@@ -510,7 +544,10 @@ class TeleopSession:
             with self._telemetry_lock:
                 self._pending_action = "HOMING"
             self._record_event(
-                "INFO", "homing", f"Hold-to-Home started: {outcome.reason}"
+                "INFO",
+                "homing",
+                f"Hold-to-Home started: {outcome.reason}",
+                code="HOMING_STARTED",
             )
             logger.info("Hold-to-Home started: %s", outcome.reason)
             return
@@ -529,6 +566,7 @@ class TeleopSession:
                 "INFO",
                 "homing",
                 f"Hold-to-Home complete ({outcome.reason}) — clutched idle",
+                code="HOMING_COMPLETED",
             )
             logger.info("Hold-to-Home complete (%s) — clutched idle", outcome.reason)
             return
@@ -547,6 +585,7 @@ class TeleopSession:
                 "WARN",
                 "homing",
                 f"Hold-to-Home cancelled ({outcome.reason}) — clutched idle",
+                code="HOMING_ABORTED",
             )
             logger.warning(
                 "Hold-to-Home cancelled (%s) — clutched idle", outcome.reason
@@ -563,13 +602,17 @@ class TeleopSession:
                 "WARN",
                 "homing",
                 f"Hold-to-Home skipped ({outcome.reason})",
+                code="HOMING_ABORTED" if outcome.kind == "failed" else "HOMING_NOOP",
             )
             logger.warning("Hold-to-Home skipped (%s)", outcome.reason)
             return
 
         if outcome.kind == "disarmed":
             self._record_event(
-                "INFO", "homing", f"Hold-to-Home disarmed ({outcome.reason})"
+                "INFO",
+                "homing",
+                f"Hold-to-Home disarmed ({outcome.reason})",
+                code="HOMING_DISARMED",
             )
 
     def _cancel_homing(
@@ -652,6 +695,41 @@ class TeleopSession:
             raise RuntimeError(f"ControlSink does not support call_tool({name!r})")
         result = call_fn(name, dict(payload) if payload is not None else {})
         return dict(result) if isinstance(result, Mapping) else {}
+
+    def _sink_trigger_service_fault(self, **kwargs: Any) -> None:
+        fn = getattr(self.sink, "trigger_service_fault", None)
+        if callable(fn):
+            fn(**kwargs)
+
+    def _sink_clear_service_fault(self, **kwargs: Any) -> None:
+        fn = getattr(self.sink, "clear_service_fault", None)
+        if callable(fn):
+            fn(**kwargs)
+
+    def _drain_input_events(self) -> None:
+        for adapter in (self._arm_input, self._hand_input):
+            drain_fn = getattr(adapter, "drain_events", None)
+            if callable(drain_fn):
+                for entry in drain_fn():
+                    self._telemetry.record_event_entry(entry)
+
+    def _observe_input_faults(self, tick_s: float) -> None:
+        if self._connection_state != "connected":
+            return
+        arm_diag_fn = getattr(self._arm_input, "diagnostics", None)
+        arm_diag: Mapping[ArmSide, InputHealth] = (
+            arm_diag_fn() if callable(arm_diag_fn) else {}
+        )
+        hand_diag_fn = getattr(self._hand_input, "diagnostics", None)
+        hand_diag: Mapping[ArmSide, InputHealth] = (
+            hand_diag_fn() if callable(hand_diag_fn) else {}
+        )
+        if arm_diag or hand_diag:
+            self._fault_reporter.observe(arm_diag, hand_diag, now_s=tick_s)
+
+    def flush_input_faults(self, timeout_s: float = 2.0) -> bool:
+        """Wait for any queued off-tick FaultService input reports to finish."""
+        return self._fault_reporter.flush(timeout_s=timeout_s)
 
     def _sink_lease_error(self) -> Exception | None:
         err = getattr(self.sink, "lease_error", None)
@@ -752,8 +830,15 @@ class TeleopSession:
     def _ensure_trace_id(self) -> str:
         return self._telemetry.ensure_trace_id()
 
-    def _record_event(self, level: EventLevel, source: str, message: str) -> None:
-        self._telemetry.record_event(level, source, message)
+    def _record_event(
+        self,
+        level: EventLevel,
+        source: str,
+        message: str,
+        *,
+        code: str | None = None,
+    ) -> None:
+        self._telemetry.record_event(level, source, message, code=code)
 
     def _emit_recording_marker(
         self, kind: str, payload: Mapping[str, Any] | None = None
@@ -1013,6 +1098,7 @@ class TeleopSession:
         self._homing.cancel(reason="transport_drop")
         self._clutch_all_locally()
         self._recording.on_transport_drop()
+        self._fault_reporter.on_transport_drop()
 
         retry_s = self.config.reconnect_interval_s
         err_text = f"{type(exc).__name__}: {exc}"
@@ -1080,6 +1166,7 @@ class TeleopSession:
         self._closed = False
         self._connection.reset_for_start()
         self._recording.reset_for_start()
+        self._fault_reporter.reset()
         trace_id = self._ensure_trace_id()
 
         try:
@@ -1403,6 +1490,8 @@ class TeleopSession:
         extra_tags: Mapping[str, str] | None = None,
         extra_metadata: Mapping[str, Any] | None = None,
         *,
+        task_id: str | None = None,
+        task_description: str | None = None,
         episode_kind: EpisodeKind | None = None,
         contains_recovery: bool | None = None,
         failure_mode: str | None = None,
@@ -1416,6 +1505,8 @@ class TeleopSession:
                 run_id=run_id,
                 extra_tags=extra_tags,
                 extra_metadata=extra_metadata,
+                task_id=task_id,
+                task_description=task_description,
                 episode_kind=episode_kind,
                 contains_recovery=contains_recovery,
                 failure_mode=failure_mode,
@@ -1506,7 +1597,7 @@ class TeleopSession:
                     all_fd_ok = False
             with self._telemetry_lock:
                 self._free_drive_active = False
-            if self.recording_active and fd_tools:
+            if (self.recording_active or self.attached_run_id is not None) and fd_tools:
                 self._emit_recording_marker(
                     "free_drive_exited",
                     {
@@ -1515,6 +1606,7 @@ class TeleopSession:
                     },
                 )
 
+        self._fault_reporter.close(is_connected=self._connection_state == "connected")
         self._recording.close(is_connected=self._connection_state == "connected")
         self._clutch_all_locally()
         self._close_local_adapters()

@@ -201,6 +201,13 @@ class _SessionControlRequestHandler(http.server.BaseHTTPRequestHandler):
                     "active_run_id": status.get("active_run_id"),
                     "active_episode_uuid": status.get("active_episode_uuid"),
                     "updated_at": str(status.get("updated_at") or utc_now_rfc3339()),
+                    "homing_state": str(status.get("homing_state") or "idle"),
+                    "clutch_engaged": (
+                        dict(status["clutch_engaged"])
+                        if isinstance(status.get("clutch_engaged"), Mapping)
+                        else {}
+                    ),
+                    "last_event": status.get("last_event"),
                 },
             )
             return

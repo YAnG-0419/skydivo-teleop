@@ -565,6 +565,7 @@ def cmd_run(
             collection_mode=args.collection_mode,
             task=getattr(args, "task", None),
             task_id=getattr(args, "task_id", None),
+            task_description=getattr(args, "task_description", None),
             operator_id=getattr(args, "operator_id", None),
             sidecar_dir=args.sidecar_dir,
             sidecar_in_run_dir=getattr(args, "sidecar_in_run_dir", True),
@@ -577,6 +578,8 @@ def cmd_run(
             assignment_id=getattr(args, "assignment_id", None),
             scene_id=getattr(args, "scene_id", None),
             traceparent=getattr(args, "traceparent", None),
+            supervisor_url=getattr(args, "supervisor_url", None),
+            supervisor_socket=getattr(args, "supervisor_socket", None),
         ),
     )
 

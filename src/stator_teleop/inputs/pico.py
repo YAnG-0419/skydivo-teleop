@@ -1,12 +1,23 @@
 from __future__ import annotations
 
+from collections import deque
 from collections.abc import Mapping, Sequence
 import logging
 import math
 import threading
+import time
 from typing import Any
 
-from stator_teleop.core import ArmInputSample, ArmSide, TriggerEvent, TriggerKind
+from stator_teleop.core import (
+    ArmInputSample,
+    ArmSide,
+    EventEntry,
+    EventLevel,
+    InputHealth,
+    InputHealthStatus,
+    TriggerEvent,
+    TriggerKind,
+)
 from stator_teleop.mapping import (
     GripHysteresis,
     HeadingCalibrationEvent,
@@ -72,6 +83,16 @@ _HEADING_EVENT_MESSAGES: dict[HeadingCalibrationEvent, tuple[int, str]] = {
         logging.INFO,
         "PICO heading cleared: face forward and press right B to recalibrate.",
     ),
+}
+
+_HEADING_EVENT_CODES: dict[HeadingCalibrationEvent, str] = {
+    "first_a_required": "PICO_HEADING_UNCALIBRATED",
+    "a_held_at_start": "PICO_HEADING_UNCALIBRATED",
+    "grips_held": "PICO_HEADING_CAPTURE_BLOCKED",
+    "invalid_head": "PICO_HEADING_CAPTURE_BLOCKED",
+    "captured_release_button": "PICO_HEADING_CAPTURED",
+    "ready": "PICO_HEADING_CALIBRATED",
+    "recalibrating": "PICO_HEADING_RECALIBRATING",
 }
 
 _SDK_LOCK = threading.Lock()
@@ -203,9 +224,28 @@ class PicoArmInput:
         self._started = False
         self._last_stamp_ns: int = 0
         self._last_fresh_s: float | None = None
+        self._last_poll_s: float | None = None
         self._last_reconnect_s: float | None = None
         self._latest_samples: dict[ArmSide, ArmInputSample] = {}
         self._heading_prompt_logged: bool = False
+        self._diag_lock = threading.Lock()
+        self._sdk_stale: bool = True
+        self._reconnecting: bool = False
+        self._disconnected_announced: bool = False
+        self._error_count: int = 0
+        self._last_error: str | None = None
+        self._side_tracking_ok: dict[ArmSide, bool] = {
+            side: False for side in self._sides
+        }
+        self._side_read_count: dict[ArmSide, int] = {side: 0 for side in self._sides}
+        self._side_dropped_count: dict[ArmSide, int] = {side: 0 for side in self._sides}
+        self._side_stamps: dict[ArmSide, deque[float]] = {
+            side: deque(maxlen=32) for side in self._sides
+        }
+        self._side_last_stamp_s: dict[ArmSide, float | None] = {
+            side: None for side in self._sides
+        }
+        self._events: deque[EventEntry] = deque(maxlen=64)
 
     @property
     def name(self) -> str:
@@ -226,16 +266,72 @@ class PicoArmInput:
 
         self._last_stamp_ns = 0
         self._last_fresh_s = None
+        self._last_poll_s = None
         self._last_reconnect_s = None
         self._latest_samples.clear()
         self._heading_prompt_logged = False
+        with self._diag_lock:
+            self._sdk_stale = True
+            self._reconnecting = False
+            self._disconnected_announced = False
+            self._error_count = 0
+            self._last_error = None
+            self._side_tracking_ok = {side: False for side in self._sides}
+            self._side_read_count = {side: 0 for side in self._sides}
+            self._side_dropped_count = {side: 0 for side in self._sides}
+            self._side_stamps = {side: deque(maxlen=32) for side in self._sides}
+            self._side_last_stamp_s = {side: None for side in self._sides}
+            self._events.clear()
         for hyst in self._hysteresis.values():
             hyst.reset()
         if self._heading is not None:
             self._heading.reset()
 
+    def _emit_event(self, level: EventLevel, code: str, message: str) -> None:
+        now_ns = time.time_ns()
+        entry = EventEntry(
+            timestamp_s=now_ns * 1e-9,
+            level=level,
+            source=self.name,
+            message=message,
+            code=code,
+            timestamp_ns=now_ns,
+        )
+        with self._diag_lock:
+            self._events.append(entry)
+
+    def drain_events(self) -> list[EventEntry]:
+        """Drain structured PICO lifecycle/heading events without blocking."""
+        with self._diag_lock:
+            if not self._events:
+                return []
+            out = list(self._events)
+            self._events.clear()
+            return out
+
+    def _is_reconnecting(self) -> bool:
+        with self._diag_lock:
+            if self._reconnecting:
+                return True
+        if self._injected_sdk is None:
+            with _SDK_LOCK:
+                return _SHARED_SDK_RECONNECTING
+        return False
+
     def _mark_all_stale(self) -> None:
         self._latest_samples.clear()
+        with self._diag_lock:
+            self._sdk_stale = True
+            for side in self._sides:
+                self._side_tracking_ok[side] = False
+            should_announce = not self._disconnected_announced
+            self._disconnected_announced = True
+        if should_announce:
+            self._emit_event(
+                "WARN",
+                "PICO_DISCONNECTED",
+                "PICO stream disconnected (no fresh poses)",
+            )
         for hyst in self._hysteresis.values():
             hyst.mark_stale()
 
@@ -250,16 +346,38 @@ class PicoArmInput:
         self._last_reconnect_s = now_f
         self._last_stamp_ns = 0
         if self._injected_sdk is None:
-            _trigger_shared_sdk_reconnect()
+            if _trigger_shared_sdk_reconnect():
+                self._emit_event(
+                    "WARN",
+                    "PICO_RECONNECTING",
+                    "No fresh PICO poses received; reconnecting xrobotoolkit_sdk",
+                )
         elif self._sdk is not None:
+            self._emit_event(
+                "WARN",
+                "PICO_RECONNECTING",
+                "No fresh PICO poses received; reconnecting PICO SDK",
+            )
+            with self._diag_lock:
+                self._reconnecting = True
             try:
-                self._sdk.close()
-            except Exception as exc:
-                logger.warning("PICO SDK close during reconnect failed: %s", exc)
-            try:
-                self._sdk.init()
-            except Exception as exc:
-                logger.warning("PICO SDK init during reconnect failed: %s", exc)
+                try:
+                    self._sdk.close()
+                except Exception as exc:
+                    with self._diag_lock:
+                        self._error_count += 1
+                        self._last_error = f"SDK close failed: {exc}"
+                    logger.warning("PICO SDK close during reconnect failed: %s", exc)
+                try:
+                    self._sdk.init()
+                except Exception as exc:
+                    with self._diag_lock:
+                        self._error_count += 1
+                        self._last_error = f"SDK init failed: {exc}"
+                    logger.warning("PICO SDK init during reconnect failed: %s", exc)
+            finally:
+                with self._diag_lock:
+                    self._reconnecting = False
 
     def _reset_all_hysteresis(self) -> None:
         for hyst in self._hysteresis.values():
@@ -277,10 +395,11 @@ class PicoArmInput:
         self, event: HeadingCalibrationEvent, active_key: str
     ) -> None:
         level, msg = _HEADING_EVENT_MESSAGES[event]
-        if "%s" in msg:
-            logger.log(level, msg, active_key)
-        else:
-            logger.log(level, msg)
+        formatted = msg % active_key if "%s" in msg else msg
+        logger.log(level, "%s", formatted)
+        ev_level: EventLevel = "WARN" if level >= logging.WARNING else "INFO"
+        code = _HEADING_EVENT_CODES.get(event, "PICO_HEADING_EVENT")
+        self._emit_event(ev_level, code, formatted)
 
     def _update_heading(self, raw_grips: Mapping[ArmSide, float | None]) -> bool:
         assert self._heading is not None
@@ -318,11 +437,16 @@ class PicoArmInput:
 
         if self._heading is not None and not self._heading_prompt_logged:
             self._heading_prompt_logged = True
-            logger.info(
-                "PICO heading calibration enabled: face forward with grips released and press right A."
+            prompt_msg = (
+                "PICO heading calibration enabled: face forward with grips released "
+                "and press right A."
             )
+            logger.info("%s", prompt_msg)
+            self._emit_event("INFO", "PICO_HEADING_PROMPT", prompt_msg)
 
         now_f = float(now_s)
+        with self._diag_lock:
+            self._last_poll_s = now_f
         stamp_ns = int(self._sdk.get_time_stamp_ns())
         if stamp_ns <= 0 or stamp_ns <= self._last_stamp_ns:
             if (
@@ -340,6 +464,12 @@ class PicoArmInput:
         self._last_stamp_ns = stamp_ns
         self._last_fresh_s = now_f
         self._last_reconnect_s = now_f
+        with self._diag_lock:
+            was_disconnected = self._disconnected_announced
+            self._sdk_stale = False
+            self._disconnected_announced = False
+        if was_disconnected:
+            self._emit_event("INFO", "PICO_RECONNECTED", "PICO stream reconnected")
 
         raw_grips = {side: self._read_raw_grip(side) for side in self._sides}
         if self._heading is not None and not self._update_heading(raw_grips):
@@ -356,11 +486,21 @@ class PicoArmInput:
             )
             if raw_pose is None:
                 self._hysteresis[side].mark_stale()
+                with self._diag_lock:
+                    self._side_tracking_ok[side] = False
+                    self._side_dropped_count[side] = (
+                        self._side_dropped_count.get(side, 0) + 1
+                    )
                 continue
             try:
                 pose = openxr_to_torso_pose(raw_pose, frame_id=self._operator_frame)
             except (TypeError, ValueError):
                 self._hysteresis[side].mark_stale()
+                with self._diag_lock:
+                    self._side_tracking_ok[side] = False
+                    self._side_dropped_count[side] = (
+                        self._side_dropped_count.get(side, 0) + 1
+                    )
                 continue
 
             if self._heading is not None:
@@ -372,6 +512,12 @@ class PicoArmInput:
             else:
                 gripped = self._hysteresis[side].update(raw_grip, now_f)
 
+            with self._diag_lock:
+                self._side_tracking_ok[side] = True
+                self._side_read_count[side] = self._side_read_count.get(side, 0) + 1
+                self._side_last_stamp_s[side] = now_f
+                self._side_stamps.setdefault(side, deque(maxlen=32)).append(now_f)
+
             samples[side] = ArmInputSample(
                 side=side,
                 pose=pose,
@@ -381,6 +527,86 @@ class PicoArmInput:
             )
         self._latest_samples = dict(samples)
         return samples
+
+    def diagnostics(self) -> dict[ArmSide, InputHealth]:
+        """Return per-side read-only health snapshots without blocking I/O."""
+        reconnecting = self._is_reconnecting()
+        heading_uncalibrated = self._heading is not None and not self._heading.ready
+        with self._diag_lock:
+            started = self._started
+            sdk_stale = self._sdk_stale
+            last_fresh = self._last_fresh_s
+            last_poll = self._last_poll_s
+            error_count = self._error_count
+            last_error = self._last_error
+            tracking_by_side = dict(self._side_tracking_ok)
+            reads_by_side = dict(self._side_read_count)
+            dropped_by_side = dict(self._side_dropped_count)
+            last_stamp_by_side = dict(self._side_last_stamp_s)
+            stamps_by_side = {
+                side: tuple(stamps) for side, stamps in self._side_stamps.items()
+            }
+
+        disconnected = (
+            not started
+            or sdk_stale
+            or last_fresh is None
+            or (
+                last_poll is not None
+                and (
+                    last_poll < last_fresh
+                    or (last_poll - last_fresh) > self._stale_timeout_s
+                )
+            )
+        )
+
+        out: dict[ArmSide, InputHealth] = {}
+        for side in self._sides:
+            status: InputHealthStatus
+            if reconnecting:
+                status = "RECONNECTING"
+            elif disconnected:
+                status = "DISCONNECTED"
+            elif heading_uncalibrated:
+                status = "UNCALIBRATED"
+            elif not tracking_by_side.get(side, False):
+                status = "TRACKING_LOST"
+            else:
+                status = "READY"
+
+            stale = status in ("DISCONNECTED", "RECONNECTING", "TRACKING_LOST")
+            side_stamp = last_stamp_by_side.get(side)
+            ref_stamp = (
+                last_fresh
+                if status == "UNCALIBRATED" and side_stamp is None
+                else side_stamp
+            )
+            sample_age_s: float | None = None
+            if ref_stamp is not None and last_poll is not None:
+                sample_age_s = max(0.0, last_poll - ref_stamp)
+
+            hz = 0.0
+            stamps = stamps_by_side.get(side, ())
+            if not stale and len(stamps) >= 2:
+                span = stamps[-1] - stamps[0]
+                if span > 0.0:
+                    hz = (len(stamps) - 1) / span
+
+            out[side] = InputHealth(
+                device=self.name,
+                side=side,
+                alive=started,
+                hz=hz,
+                sample_age_s=sample_age_s,
+                stale=stale,
+                read_count=reads_by_side.get(side, 0),
+                error_count=error_count,
+                glitch_count=0,
+                dropped_count=dropped_by_side.get(side, 0),
+                last_error=last_error,
+                status=status,
+            )
+        return out
 
     def close(self) -> None:
         if self._started:
@@ -392,9 +618,15 @@ class PicoArmInput:
         self._started = False
         self._last_stamp_ns = 0
         self._last_fresh_s = None
+        self._last_poll_s = None
         self._last_reconnect_s = None
         self._latest_samples.clear()
         self._heading_prompt_logged = False
+        with self._diag_lock:
+            self._sdk_stale = True
+            self._reconnecting = False
+            self._disconnected_announced = False
+            self._side_tracking_ok = {side: False for side in self._sides}
         self._reset_all_hysteresis()
         if self._heading is not None:
             self._heading.reset()

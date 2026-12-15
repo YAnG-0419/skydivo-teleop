@@ -79,15 +79,64 @@ class SessionTelemetry:
             self.stats.trace_id = f"teleop-{uuid.uuid4().hex[:12]}"
         return self.stats.trace_id
 
-    def record_event(self, level: EventLevel, source: str, message: str) -> None:
+    @staticmethod
+    def _default_event_code(source: str, level: EventLevel) -> str:
+        clean = "".join(ch if ch.isalnum() else "_" for ch in source.strip()).strip("_")
+        prefix = clean.upper() if clean else "SESSION"
+        return f"{prefix}_{level}"
+
+    def record_event(
+        self,
+        level: EventLevel,
+        source: str,
+        message: str,
+        *,
+        code: str | None = None,
+    ) -> None:
+        now_ns = time.time_ns()
         entry = EventEntry(
-            timestamp_s=time.time(),
+            timestamp_s=now_ns * 1e-9,
             level=level,
             source=source,
             message=message,
+            code=code or self._default_event_code(source, level),
+            timestamp_ns=now_ns,
         )
         with self.lock:
             self.events.append(entry)
+
+    def record_event_entry(self, entry: EventEntry) -> None:
+        now_ns = (
+            entry.timestamp_ns
+            if entry.timestamp_ns is not None
+            else int(entry.timestamp_s * 1e9)
+        )
+        normalized = EventEntry(
+            timestamp_s=entry.timestamp_s,
+            level=entry.level,
+            source=entry.source,
+            message=entry.message,
+            code=entry.code or self._default_event_code(entry.source, entry.level),
+            timestamp_ns=now_ns,
+        )
+        with self.lock:
+            self.events.append(normalized)
+
+    def last_event_dict(self) -> dict[str, Any] | None:
+        with self.lock:
+            if not self.events:
+                return None
+            last = self.events[-1]
+        ts_ns = (
+            last.timestamp_ns
+            if last.timestamp_ns is not None
+            else int(last.timestamp_s * 1e9)
+        )
+        return {
+            "code": last.code or self._default_event_code(last.source, last.level),
+            "message": last.message,
+            "timestamp_ns": int(ts_ns),
+        }
 
     def record_step_timing(self, step_ms: float, now_mono: float) -> None:
         with self.lock:

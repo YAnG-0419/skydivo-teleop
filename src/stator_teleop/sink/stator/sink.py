@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from typing import Any
+from typing import Any, Literal
 
 from stator.core.acquisition import SidecarChunk
 from stator.core.tls import TlsConfig
@@ -124,6 +124,40 @@ class StatorControlSink:
     ) -> dict[str, Any]:
         return self._transport.call_tool(name, payload)
 
+    def trigger_service_fault(
+        self,
+        *,
+        source: str,
+        code: str,
+        severity: Literal["info", "warn"] = "warn",
+        title: str,
+        message: str = "",
+        instance: str = "",
+        ttl_s: float = 5.0,
+    ) -> None:
+        self._transport.trigger_service_fault(
+            source=source,
+            code=code,
+            severity=severity,
+            title=title,
+            message=message,
+            instance=instance,
+            ttl_s=ttl_s,
+        )
+
+    def clear_service_fault(
+        self,
+        *,
+        source: str,
+        code: str,
+        instance: str = "",
+    ) -> None:
+        self._transport.clear_service_fault(
+            source=source,
+            code=code,
+            instance=instance,
+        )
+
     def inspect(self) -> dict[str, Any]:
         return self._transport.inspect()
 
@@ -195,6 +229,7 @@ class StatorControlSink:
         collection_mode: str = "teleop",
         task: str | None = None,
         task_id: str | None = None,
+        task_description: str | None = None,
         operator_id: str | None = None,
         tags: Mapping[str, str] | None = None,
         metadata: Mapping[str, Any] | None = None,
@@ -212,6 +247,7 @@ class StatorControlSink:
             collection_mode=collection_mode,
             task=task,
             task_id=task_id,
+            task_description=task_description,
             operator_id=operator_id,
             tags=tags,
             metadata=metadata,

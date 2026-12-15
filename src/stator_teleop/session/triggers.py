@@ -658,7 +658,7 @@ def handle_trigger(
             for mapper in session._arm_mappers.values():
                 if mapper.state == "engaged":
                     mapper.begin_align()
-            if session.recording_active:
+            if session.recording_active or session.attached_run_id is not None:
                 session._emit_recording_marker(
                     "takeover",
                     {"source": event.source, "lease_epoch": epoch},

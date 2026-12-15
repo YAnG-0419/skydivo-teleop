@@ -17,7 +17,7 @@ from stator_teleop.core import (
 )
 
 from ..base import verify_stop_confirmed
-from .transport import StatorTransport, format_fault
+from .transport import StatorTransport, format_fault, parse_active_fault
 
 
 class StatorServo:
@@ -174,8 +174,13 @@ class StatorServo:
 
         raw_faults = getattr(snap, "active_faults", ()) or ()
         active_faults = tuple(format_fault(f) for f in raw_faults)
+        active_fault_records = tuple(parse_active_fault(f) for f in raw_faults)
 
         active_acq = getattr(snap, "active_acquisition", None)
+        self._transport.observe_active_leases(
+            getattr(snap, "active_leases", None),
+            active_acquisition=active_acq,
+        )
         active_run_id: str | None = None
         if (
             active_acq is not None
@@ -192,6 +197,7 @@ class StatorServo:
             arm_joints=arm_joints,
             server_monotonic_ns=server_monotonic_ns,
             active_faults=active_faults,
+            active_fault_records=active_fault_records,
             active_run_id=active_run_id,
         )
 
