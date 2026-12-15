@@ -17,7 +17,10 @@ from stator_teleop.inputs import (
 )
 from stator_teleop.inputs.gello import DEFAULT_BAUDRATE
 from stator_teleop.mapping import list_hand_retargeters
-from stator_teleop.session import SHARPA_V4_RETARGETER_NAME
+from stator_teleop.session import (
+    SHARPA_V4_RETARGETER_NAME,
+    WUJI_SDK_RETARGETER_NAME,
+)
 
 CommandHandler = Callable[[argparse.Namespace], int]
 
@@ -224,7 +227,13 @@ def build_parser(*, handlers: Mapping[str, CommandHandler]) -> argparse.Argument
     )
     hand_retargeter_choices = (
         "auto",
-        *sorted({*list_hand_retargeters(), SHARPA_V4_RETARGETER_NAME}),
+        *sorted(
+            {
+                *list_hand_retargeters(),
+                SHARPA_V4_RETARGETER_NAME,
+                WUJI_SDK_RETARGETER_NAME,
+            }
+        ),
     )
     run_parser.add_argument(
         "--retargeter",

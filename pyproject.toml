@@ -30,6 +30,7 @@ sharpa = [
     "litchi-hardware-core==0.3.3; sys_platform == 'linux'",
     "litchi-hardware-sharpa==0.3.3; sys_platform == 'linux'",
 ]
+wuji = ["wuji-sdk>=2026.12.7,<2027"]
 all = [
     "eclipse-zenoh>=1.0",
     "evdev>=1.7; sys_platform == 'linux'",
@@ -38,6 +39,7 @@ all = [
     "litchi-hardware-core==0.3.3; sys_platform == 'linux'",
     "litchi-hardware-manus==0.3.3; sys_platform == 'linux'",
     "litchi-hardware-sharpa==0.3.3; sys_platform == 'linux'",
+    "wuji-sdk>=2026.12.7,<2027",
 ]
 
 [project.scripts]

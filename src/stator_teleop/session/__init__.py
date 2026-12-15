@@ -39,6 +39,13 @@ from .supervisor_task import (
     parse_active_task_payload,
 )
 from .telemetry import SessionStats, SessionTelemetry
+from .wuji_sdk import (
+    WUJI_SDK_RETARGETER_NAME,
+    WujiSdkHandRetargeter,
+    WujiSdkSession,
+    human_hand_frame_to_mediapipe_21,
+    probe_wuji_sdk_available,
+)
 
 __all__ = [
     "ACTIVE_TASK_PATH",
@@ -49,6 +56,7 @@ __all__ = [
     "DEFAULT_SUPERVISOR_TIMEOUT_S",
     "SESSION_CONTROL_SCHEMA_VERSION",
     "SHARPA_V4_RETARGETER_NAME",
+    "WUJI_SDK_RETARGETER_NAME",
     "ActiveTask",
     "AsyncSharpaV4HandRetargeter",
     "ConnectResult",
@@ -73,9 +81,13 @@ __all__ = [
     "SharpaV4Backend",
     "SideScopedHandRetargeter",
     "TeleopSession",
+    "WujiSdkHandRetargeter",
+    "WujiSdkSession",
     "derive_input_faults",
     "fetch_active_task",
+    "human_hand_frame_to_mediapipe_21",
     "human_hand_frame_to_v4_keypoints",
     "parse_active_task_payload",
     "probe_sharpa_v4_available",
+    "probe_wuji_sdk_available",
 ]

@@ -673,6 +673,7 @@ all = [
     { name = "litchi-hardware-core", marker = "sys_platform == 'linux'" },
     { name = "litchi-hardware-manus", marker = "sys_platform == 'linux'" },
     { name = "litchi-hardware-sharpa", marker = "sys_platform == 'linux'" },
+    { name = "wuji-sdk" },
     { name = "xrobotoolkit-sdk" },
 ]
 gello = [
@@ -691,6 +692,9 @@ pico = [
 sharpa = [
     { name = "litchi-hardware-core", marker = "sys_platform == 'linux'" },
     { name = "litchi-hardware-sharpa", marker = "sys_platform == 'linux'" },
+]
+wuji = [
+    { name = "wuji-sdk" },
 ]
 zenoh = [
     { name = "eclipse-zenoh" },
@@ -725,10 +729,12 @@ requires-dist = [
     { name = "stator-api", specifier = "==0.8.3", index = "https://pypi.litchibot.top/simple" },
     { name = "stator-client", specifier = "==0.8.3", index = "https://pypi.litchibot.top/simple" },
     { name = "stator-core", specifier = "==0.8.3", index = "https://pypi.litchibot.top/simple" },
+    { name = "wuji-sdk", marker = "extra == 'all'", specifier = ">=2026.12.7,<2027" },
+    { name = "wuji-sdk", marker = "extra == 'wuji'", specifier = ">=2026.12.7,<2027" },
     { name = "xrobotoolkit-sdk", marker = "extra == 'all'", specifier = ">=1.1.0,<2" },
     { name = "xrobotoolkit-sdk", marker = "extra == 'pico'", specifier = ">=1.1.0,<2" },
 ]
-provides-extras = ["zenoh", "pedal", "gello", "pico", "manus", "sharpa", "all"]
+provides-extras = ["zenoh", "pedal", "gello", "pico", "manus", "sharpa", "wuji", "all"]
 
 [package.metadata.requires-dev]
 dev = [
@@ -745,6 +751,25 @@ source = { registry = "https://pypi.tuna.tsinghua.edu.cn/simple" }
 sdist = { url = "https://pypi.tuna.tsinghua.edu.cn/packages/f6/cc/6253133b5bb138fc3306cebfbda2c520f545d36b5be2c7255cc528bb45d6/typing_extensions-4.16.0.tar.gz", hash = "sha256:dc983d19a509c94dba722ee6abd33940f7c05a89e243c47e907eb4db6f1a43e5", size = 113555, upload-time = "2026-07-02T08:40:05.92Z" }
 wheels = [
     { url = "https://pypi.tuna.tsinghua.edu.cn/packages/49/d3/b8441a820a491ddfc024b0b0cf0393375b75ea13866d9c66727e54c2fc80/typing_extensions-4.16.0-py3-none-any.whl", hash = "sha256:481caa481374e813c1b176ada14e97f1f67a4539ce9cfeb3f350d78d6370c2e8", size = 45571, upload-time = "2026-07-02T08:40:04.659Z" },
+]
+
+[[package]]
+name = "wuji-sdk"
+version = "2026.12.7"
+source = { registry = "https://pypi.tuna.tsinghua.edu.cn/simple" }
+wheels = [
+    { url = "https://pypi.tuna.tsinghua.edu.cn/packages/1f/79/8d9ba451ac3361cdc15a71f047d88fd9999d9fa119ec2f23ba47bfd1a83b/wuji_sdk-2026.12.7-cp312-cp312-macosx_11_0_arm64.whl", hash = "sha256:0bb017440519550bc9698b926df317fccbfe8479af1f1f2faef20ea87b185d17", size = 9876674, upload-time = "2026-12-07T03:23:15.668Z" },
+    { url = "https://pypi.tuna.tsinghua.edu.cn/packages/2a/2f/8762ff9ea12f375b76b8ceb08674f5d8d4ff56fa8c5678a85c19f762c882/wuji_sdk-2026.12.7-cp312-cp312-manylinux_2_17_aarch64.manylinux2014_aarch64.whl", hash = "sha256:8eaa050bbb7212321b6be3697b2caac328f45e735795934f751c979b6c79b174", size = 10701148, upload-time = "2026-12-07T03:23:18.152Z" },
+    { url = "https://pypi.tuna.tsinghua.edu.cn/packages/6c/8b/b692c7d5e13d99bc45418c7ce8f2fa524a6db798b1ecc8169e49ceec2b27/wuji_sdk-2026.12.7-cp312-cp312-manylinux_2_17_x86_64.manylinux2014_x86_64.whl", hash = "sha256:a00c58245392c7beb12b84319fe00215dda140f492f399ee6a63db195ca5727a", size = 11285168, upload-time = "2026-12-07T03:23:21.126Z" },
+    { url = "https://pypi.tuna.tsinghua.edu.cn/packages/94/f7/b606dc97e4d6c058610fac7d23a183a23b7380d2a2f61174495dca6146eb/wuji_sdk-2026.12.7-cp312-cp312-win_amd64.whl", hash = "sha256:565ef864a25e471f61490697cd66f8da7ec43999201e6d60b40a3829086ff826", size = 10192534, upload-time = "2026-12-07T03:23:23.597Z" },
+    { url = "https://pypi.tuna.tsinghua.edu.cn/packages/fa/54/3b01b9f88ea97504f6818b274db1f3508313a66fdb413924c0aa326b40ad/wuji_sdk-2026.12.7-cp313-cp313-macosx_11_0_arm64.whl", hash = "sha256:c9d92ad3bcb37bce4053414c5b3001491e6941e3da60687d4ffc654baa51853e", size = 9876583, upload-time = "2026-12-07T03:23:25.956Z" },
+    { url = "https://pypi.tuna.tsinghua.edu.cn/packages/03/4a/677583a6613ed0193a61519cdfad28ef4f032e61b57fc3d7b0fca40f12b2/wuji_sdk-2026.12.7-cp313-cp313-manylinux_2_17_aarch64.manylinux2014_aarch64.whl", hash = "sha256:7e7fec5587e63f180a6314b152ec74b3578a2ed58511f51d50f22414850d368f", size = 10701617, upload-time = "2026-12-07T03:23:28.576Z" },
+    { url = "https://pypi.tuna.tsinghua.edu.cn/packages/8a/65/bed4d4a8ed4fe3e69804ceb2a5211dcd4deb949a61dde86e8f33502f9341/wuji_sdk-2026.12.7-cp313-cp313-manylinux_2_17_x86_64.manylinux2014_x86_64.whl", hash = "sha256:cfb52652b0cd9c1ac656e5ea673aee64b64e0571f4929bd2cd85dbd14a2167a0", size = 11284756, upload-time = "2026-12-07T03:23:31.484Z" },
+    { url = "https://pypi.tuna.tsinghua.edu.cn/packages/eb/1d/d2ca776a2a404d979577dc1eeceed405583ec2c83f638e22ed57571e3c22/wuji_sdk-2026.12.7-cp313-cp313-win_amd64.whl", hash = "sha256:c16c371ae9656a2d90473a2eed0f6165fb414d70b293fa6023029c93d3e51381", size = 10192765, upload-time = "2026-12-07T03:23:34.351Z" },
+    { url = "https://pypi.tuna.tsinghua.edu.cn/packages/2c/a6/cbc53a98fede1e061e11bb1b44c60e7a9c7d136a16ef1300f906ee226a3f/wuji_sdk-2026.12.7-cp314-cp314-macosx_11_0_arm64.whl", hash = "sha256:db7db0525b43ffc29aae96da9bb20393b6d7fe886e1928255faeb6af47957089", size = 9877080, upload-time = "2026-12-07T03:23:36.765Z" },
+    { url = "https://pypi.tuna.tsinghua.edu.cn/packages/96/b6/a7c36ffe4ede121ec2f2cacd900e2d8c00d36666b0d9d71c084450cc99c7/wuji_sdk-2026.12.7-cp314-cp314-manylinux_2_17_aarch64.manylinux2014_aarch64.whl", hash = "sha256:4c843fd06c3916016661b6e7e5128f2f0200cd7a9ff463350ac376f1cf551a05", size = 10699627, upload-time = "2026-12-07T03:23:39.446Z" },
+    { url = "https://pypi.tuna.tsinghua.edu.cn/packages/b2/9c/9a797aed27584918f8145a44779e6e996c84dc5f044cc7b7a0441df03b01/wuji_sdk-2026.12.7-cp314-cp314-manylinux_2_17_x86_64.manylinux2014_x86_64.whl", hash = "sha256:40a476e3d65ba917d77062e04a10c20c3575944a175a5f29d6c31ef60408cb4d", size = 11285755, upload-time = "2026-12-07T03:23:41.938Z" },
+    { url = "https://pypi.tuna.tsinghua.edu.cn/packages/a9/2f/08c71118eb27564f4016c97cfaef4eeb8cf82382819f945c0b7acc6f722c/wuji_sdk-2026.12.7-cp314-cp314-win_amd64.whl", hash = "sha256:d94de74605a9b72f8c21660c8eabff6ea753512557233298a4387f052013eb47", size = 10193243, upload-time = "2026-12-07T03:23:44.437Z" },
 ]
 
 [[package]]

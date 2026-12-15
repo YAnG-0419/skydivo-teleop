@@ -20,7 +20,10 @@ from stator_teleop.inputs import (
     list_trigger_sources,
 )
 from stator_teleop.mapping import list_hand_retargeters
-from stator_teleop.session import SHARPA_V4_RETARGETER_NAME
+from stator_teleop.session import (
+    SHARPA_V4_RETARGETER_NAME,
+    WUJI_SDK_RETARGETER_NAME,
+)
 from stator_teleop.sink import StatorControlSink
 
 
@@ -81,7 +84,13 @@ def cmd_list_devices(_args: argparse.Namespace) -> int:
         "trigger_sources": list(list_trigger_sources()),
         "hand_retargeters": [
             "auto",
-            *sorted({*list_hand_retargeters(), SHARPA_V4_RETARGETER_NAME}),
+            *sorted(
+                {
+                    *list_hand_retargeters(),
+                    SHARPA_V4_RETARGETER_NAME,
+                    WUJI_SDK_RETARGETER_NAME,
+                }
+            ),
         ],
     }
     print(json.dumps(payload, indent=2))

@@ -37,6 +37,11 @@ from stator_teleop.session.sharpa_v4 import (
     SideScopedHandRetargeter,
     probe_sharpa_v4_available,
 )
+from stator_teleop.session.wuji_sdk import (
+    WUJI_SDK_RETARGETER_NAME,
+    WujiSdkHandRetargeter,
+    probe_wuji_sdk_available,
+)
 from stator_teleop.sink.base import verify_stop_confirmed
 
 logger = logging.getLogger(__name__)
@@ -49,6 +54,10 @@ _V4_CONFIG_KEYS: frozenset[str] = frozenset(
         "startup_timeout_s",
         "response_timeout_s",
     }
+)
+_SIDE_RESETTABLE_TYPES: tuple[type[Any], ...] = (
+    AsyncSharpaV4HandRetargeter,
+    WujiSdkHandRetargeter,
 )
 
 
@@ -184,6 +193,9 @@ class HandRetargeterManager:
         self._shared_v4: dict[tuple[Any, ...], AsyncSharpaV4HandRetargeter] = {}
         self._auto_v4_fallback_reasons: dict[tuple[Any, ...], str] = {}
         self._v4_fallback_warned: bool = False
+        self._prewarmed_wuji_sdk: dict[ArmSide, WujiSdkHandRetargeter] = {}
+        self._auto_wuji_sdk_fallback_reason: str | None = None
+        self._wuji_sdk_fallback_warned: bool = False
         self._prepared: bool = False
         self._meta_lock = threading.Lock()
         self._resolved_names: dict[ArmSide, str] = {}
@@ -192,6 +204,8 @@ class HandRetargeterManager:
         self._cached.clear()
         for v4 in self._shared_v4.values():
             v4.reset()
+        for wuji_sdk in self._prewarmed_wuji_sdk.values():
+            wuji_sdk.reset()
         with self._meta_lock:
             self._resolved_names = {}
 
@@ -219,6 +233,9 @@ class HandRetargeterManager:
         self._shared_v4.clear()
         self._auto_v4_fallback_reasons.clear()
         self._v4_fallback_warned = False
+        self._prewarmed_wuji_sdk.clear()
+        self._auto_wuji_sdk_fallback_reason = None
+        self._wuji_sdk_fallback_warned = False
         self._prepared = False
         with self._meta_lock:
             self._resolved_names = {}
@@ -230,37 +247,52 @@ class HandRetargeterManager:
         *,
         has_hand_input: bool = True,
     ) -> None:
-        """Eagerly construct explicit or auto ``sharpa-v4`` retargeters before the 60 Hz loop starts."""
+        """Eagerly construct explicit or auto ``sharpa-v4`` / ``wuji-sdk`` retargeters before the 60 Hz loop starts."""
         if self._explicit is not None:
             return
-        requested_sides: list[ArmSide] = []
+        requested_v4_sides: list[ArmSide] = []
         auto_sharpa_sides: list[ArmSide] = []
+        requested_wuji_sides: list[ArmSide] = []
+        auto_wuji_sides: list[ArmSide] = []
         for side, hand_prof in profile.hands.items():
             if side in self._explicit_by_side:
                 continue
             name = config.hand_retargeter_overrides.get(side, config.hand_retargeter)
             if name == SHARPA_V4_RETARGETER_NAME:
-                requested_sides.append(side)
+                requested_v4_sides.append(side)
             elif has_hand_input and name == "auto" and hand_prof.hand_model == "sharpa":
                 auto_sharpa_sides.append(side)
+            elif name == WUJI_SDK_RETARGETER_NAME:
+                requested_wuji_sides.append(side)
+            elif has_hand_input and name == "auto" and hand_prof.hand_model == "wuji":
+                auto_wuji_sides.append(side)
         for side, name in config.hand_retargeter_overrides.items():
-            if (
-                name == SHARPA_V4_RETARGETER_NAME
-                and side not in self._explicit_by_side
-                and side not in requested_sides
-            ):
-                requested_sides.append(side)
+            if side in self._explicit_by_side:
+                continue
+            if name == SHARPA_V4_RETARGETER_NAME and side not in requested_v4_sides:
+                requested_v4_sides.append(side)
+            elif name == WUJI_SDK_RETARGETER_NAME and side not in requested_wuji_sides:
+                requested_wuji_sides.append(side)
         try:
-            if requested_sides:
-                for side in requested_sides:
+            if requested_v4_sides:
+                for side in requested_v4_sides:
                     self._get_or_create_v4(self.config_for_side(side, config), config)
             elif config.hand_retargeter == SHARPA_V4_RETARGETER_NAME:
                 self._get_or_create_v4(dict(config.hand_retargeter_config), config)
+            if requested_wuji_sides:
+                for side in requested_wuji_sides:
+                    self._get_or_create_wuji_sdk(side)
+            elif config.hand_retargeter == WUJI_SDK_RETARGETER_NAME:
+                for side in ("left", "right"):
+                    if side not in self._explicit_by_side:
+                        self._get_or_create_wuji_sdk(side)
         except Exception:
             self.close()
             raise
         for side in auto_sharpa_sides:
             self._prepare_auto_v4(self.config_for_side(side, config), config)
+        for side in auto_wuji_sides:
+            self._prepare_auto_wuji_sdk(side)
         if has_hand_input:
             self._prepared = True
 
@@ -277,11 +309,16 @@ class HandRetargeterManager:
             targets.extend(self._explicit_by_side.values())
             targets.extend(self._cached.values())
             targets.extend(self._shared_v4.values())
+            targets.extend(self._prewarmed_wuji_sdk.values())
             for retargeter in targets:
                 obj_id = id(retargeter)
                 if obj_id in seen_ids:
                     continue
                 seen_ids.add(obj_id)
+                cur_inner = getattr(retargeter, "inner", None)
+                while cur_inner is not None:
+                    seen_ids.add(id(cur_inner))
+                    cur_inner = getattr(cur_inner, "inner", None)
                 reset_fn = getattr(retargeter, "reset", None)
                 if callable(reset_fn):
                     reset_fn()
@@ -290,8 +327,9 @@ class HandRetargeterManager:
         side_set = set(sides)
         for side in sorted(side_set):
             explicit = self._explicit_by_side.get(side)
-            if isinstance(explicit, AsyncSharpaV4HandRetargeter):
+            if isinstance(explicit, _SIDE_RESETTABLE_TYPES):
                 explicit.reset(side)
+                seen_ids.add(id(explicit))
             elif explicit is not None:
                 obj_id = id(explicit)
                 if obj_id not in seen_ids:
@@ -302,17 +340,26 @@ class HandRetargeterManager:
             for (cached_side, _), retargeter in self._cached.items():
                 if cached_side != side:
                     continue
-                if isinstance(retargeter, AsyncSharpaV4HandRetargeter):
+                if isinstance(retargeter, _SIDE_RESETTABLE_TYPES):
                     retargeter.reset(side)
+                    seen_ids.add(id(retargeter))
                 else:
                     obj_id = id(retargeter)
                     if obj_id not in seen_ids:
                         seen_ids.add(obj_id)
+                        cur_inner = getattr(retargeter, "inner", None)
+                        while cur_inner is not None:
+                            seen_ids.add(id(cur_inner))
+                            cur_inner = getattr(cur_inner, "inner", None)
                         reset_fn = getattr(retargeter, "reset", None)
                         if callable(reset_fn):
                             reset_fn()
+            prewarmed_wuji = self._prewarmed_wuji_sdk.get(side)
+            if prewarmed_wuji is not None and id(prewarmed_wuji) not in seen_ids:
+                seen_ids.add(id(prewarmed_wuji))
+                prewarmed_wuji.reset(side)
 
-        if isinstance(self._explicit, AsyncSharpaV4HandRetargeter):
+        if isinstance(self._explicit, _SIDE_RESETTABLE_TYPES):
             for side in sorted(side_set):
                 self._explicit.reset(side)
         elif self._explicit is not None and (
@@ -460,6 +507,58 @@ class HandRetargeterManager:
             reason,
         )
 
+    @staticmethod
+    def _wrap_wuji_sdk_for_side(
+        retargeter: WujiSdkHandRetargeter,
+        retargeter_cfg: Mapping[str, Any],
+    ) -> HandRetargeter:
+        raw_lp_alpha = retargeter_cfg.get("lp_alpha")
+        if raw_lp_alpha is not None:
+            lp_alpha = validate_lp_alpha(raw_lp_alpha, label="lp_alpha")
+            if lp_alpha < 1.0:
+                return LowPassHandRetargeter(retargeter, alpha=lp_alpha)
+        return retargeter
+
+    def _get_or_create_wuji_sdk(self, side: ArmSide) -> WujiSdkHandRetargeter:
+        existing = self._prewarmed_wuji_sdk.get(side)
+        if existing is not None:
+            return existing
+        retargeter = WujiSdkHandRetargeter(sides=(side,))
+        self._prewarmed_wuji_sdk[side] = retargeter
+        return retargeter
+
+    def _prepare_auto_wuji_sdk(self, side: ArmSide) -> WujiSdkHandRetargeter | None:
+        existing = self._prewarmed_wuji_sdk.get(side)
+        if existing is not None:
+            return existing
+        if self._auto_wuji_sdk_fallback_reason is not None:
+            self._warn_wuji_sdk_fallback(self._auto_wuji_sdk_fallback_reason)
+            return None
+        if not self._prewarmed_wuji_sdk:
+            available, reason = probe_wuji_sdk_available()
+            if not available:
+                self._auto_wuji_sdk_fallback_reason = reason
+                self._warn_wuji_sdk_fallback(reason)
+                return None
+        try:
+            return self._get_or_create_wuji_sdk(side)
+        except Exception as exc:
+            fail_reason = f"Wuji SDK startup failed: {exc}"
+            self._prewarmed_wuji_sdk.clear()
+            self._auto_wuji_sdk_fallback_reason = fail_reason
+            self._warn_wuji_sdk_fallback(fail_reason)
+            return None
+
+    def _warn_wuji_sdk_fallback(self, reason: str) -> None:
+        if self._wuji_sdk_fallback_warned:
+            return
+        self._wuji_sdk_fallback_warned = True
+        logger.warning(
+            "Wuji SDK retargeter unavailable (%s); falling back to geometric "
+            "'wuji-skeleton'. Install the optional extra with: uv sync --extra wuji",
+            reason,
+        )
+
     def resolved_name(self, side: ArmSide, config: SessionConfig) -> str:
         explicit_side = self._explicit_by_side.get(side)
         if explicit_side is not None:
@@ -514,6 +613,9 @@ class HandRetargeterManager:
             if retargeter_name == SHARPA_V4_RETARGETER_NAME:
                 v4 = self._get_or_create_v4(retargeter_cfg, config)
                 retargeter = self._wrap_v4_for_side(v4, side, retargeter_cfg)
+            elif retargeter_name == WUJI_SDK_RETARGETER_NAME:
+                wuji_sdk = self._get_or_create_wuji_sdk(side)
+                retargeter = self._wrap_wuji_sdk_for_side(wuji_sdk, retargeter_cfg)
             elif (
                 retargeter_name == "auto"
                 and hand_prof.hand_model == "sharpa"
@@ -544,6 +646,49 @@ class HandRetargeterManager:
                     else:
                         retargeter = self._resolve_sharpa_skeleton_fallback(
                             sample, hand_prof, retargeter_cfg
+                        )
+            elif (
+                retargeter_name == "auto"
+                and hand_prof.hand_model == "wuji"
+                and isinstance(sample, HumanHandFrame)
+            ):
+                existing_wuji = self._prewarmed_wuji_sdk.get(side)
+                if existing_wuji is not None:
+                    retargeter = self._wrap_wuji_sdk_for_side(
+                        existing_wuji, retargeter_cfg
+                    )
+                elif self._auto_wuji_sdk_fallback_reason is not None:
+                    retargeter = resolve_hand_retargeter(
+                        "wuji-skeleton",
+                        sample,
+                        hand_prof,
+                        config=retargeter_cfg or None,
+                    )
+                elif self._prepared:
+                    reason = (
+                        "Wuji SDK was not pre-warmed before the control loop started; "
+                        "avoiding synchronous session startup on the 60 Hz tick"
+                    )
+                    self._auto_wuji_sdk_fallback_reason = reason
+                    self._warn_wuji_sdk_fallback(reason)
+                    retargeter = resolve_hand_retargeter(
+                        "wuji-skeleton",
+                        sample,
+                        hand_prof,
+                        config=retargeter_cfg or None,
+                    )
+                else:
+                    wuji_sdk = self._prepare_auto_wuji_sdk(side)
+                    if wuji_sdk is not None:
+                        retargeter = self._wrap_wuji_sdk_for_side(
+                            wuji_sdk, retargeter_cfg
+                        )
+                    else:
+                        retargeter = resolve_hand_retargeter(
+                            "wuji-skeleton",
+                            sample,
+                            hand_prof,
+                            config=retargeter_cfg or None,
                         )
             else:
                 retargeter = resolve_hand_retargeter(

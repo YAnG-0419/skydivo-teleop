@@ -72,7 +72,7 @@ uv run --frozen stator-teleop run \
 Run Tianji-Wuji teleop with PICO VR controllers (headset yaw heading calibration via `A`/`B`, recording toggle/discard via `X`/`Y`) and Manus MetaGloves:
 
 ```bash
-uv sync --frozen --extra pico --extra manus
+uv sync --frozen --extra pico --extra manus --extra wuji
 uv run --frozen stator-teleop run \
   --target localhost:50051 \
   --profile tianji-wuji \
