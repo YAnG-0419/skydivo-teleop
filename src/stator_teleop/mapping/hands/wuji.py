@@ -51,25 +51,27 @@ class WujiHandRetargeter:
         if angles is None:
             return None
 
+        # Wuji Hand 2 URDF sets axis (0, 1, 0) on every *_abd joint for both hands,
+        # so positive *_abd moves every digit ulnar (-e_radial), opposite to anatomical +abd (+e_radial).
         raw = (
             angles.thumb.cmc_flex,
-            angles.thumb.cmc_abd,
+            -angles.thumb.cmc_abd,
             angles.thumb.mcp_flex,
             angles.thumb.ip_flex,
             angles.index.mcp_flex,
-            angles.index.mcp_abd,
+            -angles.index.mcp_abd,
             angles.index.pip_flex,
             angles.index.dip_flex,
             angles.middle.mcp_flex,
-            angles.middle.mcp_abd,
+            -angles.middle.mcp_abd,
             angles.middle.pip_flex,
             angles.middle.dip_flex,
             angles.ring.mcp_flex,
-            angles.ring.mcp_abd,
+            -angles.ring.mcp_abd,
             angles.ring.pip_flex,
             angles.ring.dip_flex,
             angles.pinky.mcp_flex,
-            angles.pinky.mcp_abd,
+            -angles.pinky.mcp_abd,
             angles.pinky.pip_flex,
             angles.pinky.dip_flex,
         )

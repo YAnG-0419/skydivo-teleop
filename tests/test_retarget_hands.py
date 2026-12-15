@@ -430,9 +430,80 @@ def _rpy_matrix(roll: float, pitch: float, yaw: float) -> np.ndarray:
     return _rotation_matrix_zyx(yaw, pitch, roll)
 
 
+def _rot_x(theta: float) -> np.ndarray:
+    c, s = math.cos(theta), math.sin(theta)
+    return np.array([[1.0, 0.0, 0.0], [0.0, c, -s], [0.0, s, c]], dtype=np.float64)
+
+
+def _rot_y(theta: float) -> np.ndarray:
+    c, s = math.cos(theta), math.sin(theta)
+    return np.array([[c, 0.0, s], [0.0, 1.0, 0.0], [-s, 0.0, c]], dtype=np.float64)
+
+
 def _rot_z(theta: float) -> np.ndarray:
     c, s = math.cos(theta), math.sin(theta)
     return np.array([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+
+
+def _wuji_urdf_thumb_dir(side: ArmSide, cmc_flex: float, cmc_abd: float) -> np.ndarray:
+    """Exact Wuji Hand 2 URDF FK thumb shaft unit vector in `(e_fwd, e_radial, e_palmar)`."""
+    if side == "left":
+        r_flex = _rpy_matrix(1.6615, -1.0591, -1.9919) @ _rot_x(-cmc_flex)
+        r_abd = _rpy_matrix(-0.20529, 0.70051, -0.025238) @ _rot_y(cmc_abd)
+        e_palmar = np.array([0.0, -1.0, 0.0], dtype=np.float64)
+    else:
+        r_flex = _rpy_matrix(-1.6617, -1.059, 1.9921) @ _rot_x(cmc_flex)
+        r_abd = _rpy_matrix(0.20529, 0.70051, 0.025238) @ _rot_y(cmc_abd)
+        e_palmar = np.array([0.0, 1.0, 0.0], dtype=np.float64)
+    e_fwd = np.array([0.0, 0.0, -1.0], dtype=np.float64)
+    e_radial = np.array([1.0, 0.0, 0.0], dtype=np.float64)
+    v_wrist = (r_flex @ r_abd) @ np.array([0.0, 0.0, -1.0], dtype=np.float64)
+    return np.array(
+        [
+            float(np.dot(v_wrist, e_fwd)),
+            float(np.dot(v_wrist, e_radial)),
+            float(np.dot(v_wrist, e_palmar)),
+        ],
+        dtype=np.float64,
+    )
+
+
+def _wuji_urdf_finger_dir(
+    side: ArmSide,
+    finger: str,
+    mcp_flex: float,
+    mcp_abd: float,
+) -> np.ndarray:
+    """Exact Wuji Hand 2 URDF FK finger proximal shaft unit vector in `(e_fwd, e_radial, e_palmar)`."""
+    rpy_table: dict[tuple[ArmSide, str], tuple[float, float, float]] = {
+        ("left", "index"): (0.0397801377022703, -0.136929341252724, -0.100403924639931),
+        ("left", "middle"): (
+            0.033913594707111,
+            0.011157971722942,
+            0.000715284906568205,
+        ),
+        ("left", "ring"): (0.016663, 0.14175, 0.068321),
+        ("left", "pinky"): (0.00981701706873381, 0.248975826730062, 0.13602514715951),
+        ("right", "index"): (-0.039792, -0.13705, 0.10041),
+        ("right", "middle"): (-0.03391, 0.011037, -0.00071534),
+        ("right", "ring"): (-0.016655, 0.14163, -0.06832),
+        ("right", "pinky"): (-0.029938, 0.24886, -0.13602),
+    }
+    flex_sign = -1.0 if side == "left" else 1.0
+    r_flex = _rpy_matrix(*rpy_table[(side, finger)]) @ _rot_x(flex_sign * mcp_flex)
+    r_abd = _rot_y(mcp_abd)
+    e_fwd = np.array([0.0, 0.0, -1.0], dtype=np.float64)
+    e_radial = np.array([1.0, 0.0, 0.0], dtype=np.float64)
+    e_palmar = np.array([0.0, -1.0 if side == "left" else 1.0, 0.0], dtype=np.float64)
+    v_wrist = (r_flex @ r_abd) @ np.array([0.0, 0.0, -1.0], dtype=np.float64)
+    return np.array(
+        [
+            float(np.dot(v_wrist, e_fwd)),
+            float(np.dot(v_wrist, e_radial)),
+            float(np.dot(v_wrist, e_palmar)),
+        ],
+        dtype=np.float64,
+    )
 
 
 def _sharpa_urdf_thumb_dir(side: ArmSide, cmc_fe: float, cmc_aa: float) -> np.ndarray:
@@ -503,6 +574,65 @@ def _manus_frame_from_thumb_pts(
         stamp_s=1.0,
         keypoint_names=MANUS_25_KEYPOINT_NAMES,
     )
+
+
+@pytest.mark.parametrize("side", ["left", "right"])
+def test_wuji_urdf_fk_abduction_sign_matches_all_five_digits(side: ArmSide) -> None:
+    """Verify WujiHandRetargeter abduction signs match Wuji Hand 2 URDF FK."""
+    retargeter = WujiHandRetargeter()
+    profile = TIANJI_WUJI_PROFILE.hands[side]
+
+    spread_out = retargeter.retarget(
+        make_synthetic_human_hand_frame(side, curl=0.0, spread=1.0), profile
+    )
+    spread_in = retargeter.retarget(
+        make_synthetic_human_hand_frame(side, curl=0.0, spread=-1.0), profile
+    )
+    assert spread_out is not None and spread_in is not None
+
+    # Thumb: spread=+1.0 moves human thumb radially (+e_radial) -> Wuji thumb_cmc_abd < 0
+    # so URDF FK moves +e_radial; spread=-1.0 (adducted) -> thumb_cmc_abd > 0 (-e_radial).
+    assert spread_out[1] == pytest.approx(-0.25, abs=1e-4)
+    assert spread_in[1] == pytest.approx(0.25, abs=1e-4)
+    t_neutral = _wuji_urdf_thumb_dir(side, 0.0, 0.0)
+    t_out = _wuji_urdf_thumb_dir(side, 0.0, spread_out[1])
+    t_in = _wuji_urdf_thumb_dir(side, 0.0, spread_in[1])
+    assert t_out[1] > t_neutral[1] + 0.08
+    assert t_in[1] < t_neutral[1] - 0.08
+
+    # Four fingers on spread=+1.0: index fans radial (+e_radial), middle=0, ring/pinky fan ulnar (-e_radial).
+    # In Wuji Hand 2 URDF, +mcp_abd rotates about +Y, moving every finger ulnar (-e_radial).
+    assert spread_out[5] < -0.15  # index_finger_mcp_abd
+    assert spread_out[9] == pytest.approx(0.0, abs=1e-5)  # middle_finger_mcp_abd
+    assert spread_out[13] > 0.10  # ring_finger_mcp_abd
+    assert spread_out[17] > 0.20  # pinky_mcp_abd
+
+    f_idx_0 = _wuji_urdf_finger_dir(side, "index", 0.0, 0.0)
+    f_idx_out = _wuji_urdf_finger_dir(side, "index", 0.0, spread_out[5])
+    f_ring_0 = _wuji_urdf_finger_dir(side, "ring", 0.0, 0.0)
+    f_ring_out = _wuji_urdf_finger_dir(side, "ring", 0.0, spread_out[13])
+    f_pinky_0 = _wuji_urdf_finger_dir(side, "pinky", 0.0, 0.0)
+    f_pinky_out = _wuji_urdf_finger_dir(side, "pinky", 0.0, spread_out[17])
+    assert f_idx_out[1] > f_idx_0[1] + 0.15
+    assert f_ring_out[1] < f_ring_0[1] - 0.10
+    assert f_pinky_out[1] < f_pinky_0[1] - 0.20
+
+    # Tilt middle finger radially (+e_radial) by 0.20 rad to verify middle_finger_mcp_abd sign too.
+    radial_sign = 1.0 if side == "right" else -1.0
+    mid_base = make_synthetic_human_hand_frame(side, curl=0.0, spread=0.0)
+    mid_pts = np.array(mid_base.positions, copy=True)
+    tilt = 0.20
+    mid_pts[12] = mid_pts[11] + 0.046 * np.array(
+        [math.cos(tilt), radial_sign * math.sin(tilt), 0.0], dtype=np.float64
+    )
+    q_mid_radial = retargeter.retarget(
+        HumanHandFrame(side=side, positions=mid_pts, stamp_s=1.0), profile
+    )
+    assert q_mid_radial is not None
+    assert q_mid_radial[9] == pytest.approx(-tilt, abs=1e-4)
+    f_mid_0 = _wuji_urdf_finger_dir(side, "middle", 0.0, 0.0)
+    f_mid_radial = _wuji_urdf_finger_dir(side, "middle", 0.0, q_mid_radial[9])
+    assert f_mid_radial[1] > f_mid_0[1] + 0.15
 
 
 @pytest.mark.parametrize("side", ["left", "right"])
