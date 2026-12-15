@@ -227,6 +227,8 @@ include_globs = ["src/stator_teleop/session/tick.py"]
 forbidden_prefixes = [
     "stator_teleop.session.recording",
     "stator_teleop.session.control_bridge",
+    "stator_teleop.session.console",
+    "PIL",
     "http",
 ]
 ignore_type_checking = false

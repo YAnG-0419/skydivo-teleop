@@ -6,6 +6,9 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from typing import Any, Literal
 
 from stator.core.acquisition import SidecarChunk
+from stator.core.control import JointVector, OperationResult
+from stator.core.geometry import Stamp
+from stator.core.state import ImageBatch, StateSnapshot
 from stator.core.tls import TlsConfig
 from stator_teleop.core import (
     AcquireMode,
@@ -21,6 +24,7 @@ from stator_teleop.core import (
     TlsSettings,
 )
 
+from ..base import verify_stop_confirmed
 from ..sidecar import DEFAULT_RUN_DIR_SIDECAR_FILENAME
 from .acquisition import StatorAcquisition
 from .servo import StatorServo
@@ -196,6 +200,50 @@ class StatorControlSink:
         self, arm_groups: Sequence[str], hand_groups: Sequence[str]
     ) -> RobotStateSnapshot:
         return self._servo_ctl.observe(arm_groups, hand_groups)
+
+    def revoke_joint_lease(self, epoch: int) -> bool:
+        """Release only this command's epoch, never issue an unscoped Stop."""
+        result = self._transport.revoke_body_epoch(epoch)
+        if result is None:
+            # A server with no active groups can release without a Stop summary.
+            return False
+        verify_stop_confirmed(result)
+        return True
+
+    def joint_snapshot(self, groups: Sequence[str]) -> StateSnapshot:
+        """Retain named samples, individual timestamps, faults and lease epochs."""
+        return self._transport.require_client().observe(
+            groups=groups, include_image_manifest=False
+        )
+
+    def rgb_images(self, sensors: Sequence[str]) -> ImageBatch:
+        return self._transport.require_client().get_images(
+            sensors=sensors, rgb_format="jpeg", use_cache=False
+        )
+
+    def move_joints(
+        self,
+        groups: Mapping[str, Mapping[str, float]],
+        *,
+        stamp: Stamp,
+        duration_s: float,
+        max_age_s: float,
+        dry_run: bool,
+    ) -> OperationResult:
+        targets = {
+            group: JointVector(
+                positions=tuple(q.values()), joints=tuple(q), units=("rad",) * len(q)
+            )
+            for group, q in groups.items()
+        }
+        return self._transport.require_client().move_ptp(
+            targets,
+            duration_s=duration_s,
+            obs_stamp=stamp,
+            stale_after_s=max_age_s,
+            wait=True,
+            dry_run=dry_run,
+        )
 
     def start_servo(
         self,

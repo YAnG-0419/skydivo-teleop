@@ -11,7 +11,7 @@ from typing import Any, Literal
 
 from stator.client import RobotClient
 from stator.core.acquisition import AcquisitionServiceInfo
-from stator.core.control import ToolCallResult
+from stator.core.control import StopResult, ToolCallResult
 from stator.core.errors import (
     StatorLeaseError,
     StatorTimeoutUnknownError,
@@ -910,6 +910,12 @@ class StatorTransport:
         epoch = int(info.lease_epoch)
         self.lease_epochs[resource] = epoch
         return epoch
+
+    def revoke_body_epoch(self, epoch: int) -> StopResult | None:
+        if self.lease_epochs.get("body") != epoch:
+            raise RuntimeError("No matching body lease to revoke")
+        self.lease_epochs.pop("body")
+        return self.require_client().release_lease(resource="body", lease_epoch=epoch)
 
     def release_lease(self, *, resource: str = "body") -> None:
         client = self.client

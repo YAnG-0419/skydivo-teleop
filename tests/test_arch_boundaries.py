@@ -148,6 +148,11 @@ def test_pyproject_declares_zero_ros_or_ml_dependencies() -> None:
             "TELEOP007",
         ),
         (
+            "src/stator_teleop/session/tick.py",
+            "import stator_teleop.session.console\n",
+            "TELEOP013",
+        ),
+        (
             "src/stator_teleop/session/bad_transport.py",
             "import stator.client\n",
             "TELEOP012",

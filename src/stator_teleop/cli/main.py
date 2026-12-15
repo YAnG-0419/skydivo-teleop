@@ -1,4 +1,4 @@
-"""Thin CLI entrypoint dispatching subcommands to cli/{cmd_inspect,cmd_run,cmd_calibrate}."""
+"""CLI entrypoint for inspection, teleoperation, calibration and console commands."""
 
 from __future__ import annotations
 
@@ -13,6 +13,7 @@ from stator_teleop.cli.cmd_inspect import (
 )
 from stator_teleop.cli.cmd_run import build_triggers as _build_triggers
 from stator_teleop.cli.cmd_run import cmd_run
+from stator_teleop.cli.console.server import cmd_console
 from stator_teleop.cli.parser import build_parser as _build_cli_parser
 from stator_teleop.cli.tui import TeleopTui
 from stator_teleop.session import TeleopSession
@@ -40,6 +41,7 @@ def build_parser() -> argparse.ArgumentParser:
             "list-devices": cmd_list_devices,
             "check-station": _cmd_check_station,
             "run": _cmd_run,
+            "console": cmd_console,
             "calibrate-gello": cmd_calibrate_gello,
         }
     )

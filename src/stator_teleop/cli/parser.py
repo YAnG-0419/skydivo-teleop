@@ -75,6 +75,21 @@ def build_parser(*, handlers: Mapping[str, CommandHandler]) -> argparse.Argument
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
 
+    console = subparsers.add_parser(
+        "console", help="Franka-Wuji joint + RGB browser console (offline by default)"
+    )
+    console.add_argument("--port", type=int, default=8787)
+    console.add_argument(
+        "--target", help="Stator gRPC endpoint (monitor only by default)"
+    )
+    console.add_argument(
+        "--control-config",
+        type=Path,
+        help="Explicit per-station PTP policy JSON to enable control",
+    )
+    add_tls_arguments(console)
+    console.set_defaults(handler=handlers["console"])
+
     list_parser = subparsers.add_parser(
         "list-profiles",
         help="List available embodiment profiles and their groups/frames.",

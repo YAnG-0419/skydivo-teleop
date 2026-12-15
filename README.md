@@ -4,6 +4,10 @@ Zero-ROS human teleoperation, input retargeting, and operator interaction layer 
 
 `stator-teleop` runs on the operator host (Linux/macOS) as a pure-Python `uv` package and communicates with any `stator_control_server` workcell (physical robot or MuJoCo simulation) strictly over `stator.api.v1` gRPC.
 
+## Franka-Wuji browser console
+
+Run `uv run --frozen stator-teleop console` and open `http://127.0.0.1:8787/` for the offline 54-axis demo. Add `--target 127.0.0.1:50051` for read-only joint feedback and three RGB cameras. See the [operator guide and Skydivo HTTP API](docs/franka-wuji-console.md) for SSH access, station configuration, and explicit control mode.
+
 ## Repository Boundaries
 
 ### In Scope

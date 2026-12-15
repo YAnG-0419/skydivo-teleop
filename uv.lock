@@ -658,6 +658,7 @@ version = "0.1.0"
 source = { editable = "." }
 dependencies = [
     { name = "numpy" },
+    { name = "pillow" },
     { name = "pyyaml" },
     { name = "rich" },
     { name = "stator-api" },
@@ -724,6 +725,7 @@ requires-dist = [
     { name = "litchi-hardware-sharpa", marker = "sys_platform == 'linux' and extra == 'all'", specifier = "==0.3.3", index = "https://pypi.litchibot.top/simple" },
     { name = "litchi-hardware-sharpa", marker = "sys_platform == 'linux' and extra == 'sharpa'", specifier = "==0.3.3", index = "https://pypi.litchibot.top/simple" },
     { name = "numpy", specifier = ">=1.26,<3" },
+    { name = "pillow", specifier = ">=11,<14" },
     { name = "pyyaml", specifier = ">=6.0,<7" },
     { name = "rich", specifier = ">=13.7,<15" },
     { name = "stator-api", specifier = "==0.8.3", index = "https://pypi.litchibot.top/simple" },
