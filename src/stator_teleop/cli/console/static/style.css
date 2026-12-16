@@ -768,3 +768,37 @@ dialog p {
     padding-bottom: 76px;
   }
 }
+
+/* Standalone ImageService has no joint feedback or authority. */
+.preview :is(#jointHeading, #panels, .details, footer, #stop) {
+  display: none;
+}
+.preview main {
+  padding-bottom: 0;
+}
+.badge.cameras {
+  background: #dff6ee;
+  color: #08694b;
+}
+#previewInfo {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 5px;
+  margin: 14px 0;
+  color: var(--muted);
+  font-size: 13px;
+}
+@media (min-width: 701px) {
+  .preview #videos {
+    grid-template-columns: 2.4fr 1fr;
+    grid-template-rows: repeat(2, min(20.6vw, 37vh));
+  }
+  .preview .view {
+    min-height: 0;
+    height: 100%;
+  }
+  .preview .head {
+    grid-area: 1 / 1 / 3 / 2;
+  }
+}

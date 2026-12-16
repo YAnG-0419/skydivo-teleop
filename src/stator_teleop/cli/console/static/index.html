@@ -44,7 +44,11 @@
         ><button id="pause" class="text" disabled>暂停预览</button>
       </div>
       <div id="videos"></div>
-      <div class="section">
+      <div id="previewInfo" hidden>
+        <span>仅查看相机 · 未连接机械臂和灵巧手</span>
+        <span>点击画面放大，按 Esc 退出</span>
+      </div>
+      <div class="section" id="jointHeading">
         <svg><use href="#tune" /></svg>
         <h2>关节控制</h2>
         <span id="axes"></span> <span class="grow"></span>

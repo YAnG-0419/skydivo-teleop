@@ -79,7 +79,12 @@ def build_parser(*, handlers: Mapping[str, CommandHandler]) -> argparse.Argument
         "console", help="Franka-Wuji joint + RGB browser console (offline by default)"
     )
     console.add_argument("--port", type=int, default=8787)
-    console.add_argument(
+    source = console.add_mutually_exclusive_group()
+    source.add_argument(
+        "--image-target",
+        help="Standalone Stator ImageService (RGB only, no robot connection)",
+    )
+    source.add_argument(
         "--target", help="Stator gRPC endpoint (monitor only by default)"
     )
     console.add_argument(

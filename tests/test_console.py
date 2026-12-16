@@ -341,3 +341,73 @@ def test_camera_failure_is_local(connected):
         cams.frame("cam_wrist_left")
     for name in ("cam_head", "cam_wrist_right"):
         assert cams.frame(name)[0].startswith(b"\xff\xd8")
+
+
+def test_camera_only_auth_frames_and_no_motion(tmp_path, monkeypatch):
+    from contextlib import closing
+
+    from stator.client import RobotClient
+    from stator_teleop.sink.stator.images import StatorImages
+
+    backend = Station()
+    server = StatorServer(backend, acquisition_dir=tmp_path / "runs")
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("Unexpected connection to the control plane")
+
+    for name in ("describe", "acquire_lease", "observe"):
+        monkeypatch.setattr(RobotClient, name, forbidden)
+
+    with (
+        server.serve_in_background("127.0.0.1:0") as addr,
+        closing(StatorImages(addr)) as images,
+        ConsoleServer(0, None, Cameras(images), "test", addr) as http,
+    ):
+        with pytest.raises(ValueError, match="token"):
+            ConsoleServer(0, None, Cameras(images), "", addr)
+        with pytest.raises(ValueError, match="live"):
+            ConsoleServer(0, None, Cameras(None), "test", addr)
+        thread = threading.Thread(target=http.serve_forever, args=(0.01,))
+        thread.start()
+
+        def call(path, method="GET", token="test"):
+            with closing(
+                HTTPConnection("127.0.0.1", http.server_port, timeout=3)
+            ) as conn:
+                conn.request(
+                    method,
+                    "/api/v1/" + path,
+                    headers={"Authorization": "Bearer " + token},
+                )
+                res = conn.getresponse()
+                return res.status, res.getheader("X-Frame-Ns"), res.read()
+
+        try:
+            assert call("state", token="bad")[0] == 401
+            state = json.loads(call("state")[2])
+            assert state["mode"] == "cameras" and state["sample"] is None
+            assert "positions_rad" not in state
+            for name in CAMERAS:
+                path = f"cameras/{name}.jpg"
+                assert call(path, token="bad")[0] == 401
+                code, stamp, data = call(path)
+                assert code == 200 and int(stamp) > 0 and data.startswith(b"\xff\xd8")
+            assert call("stop", "POST")[0] == call("move", "POST")[0] == 403
+            backend.drop = CAMERAS[0]
+            assert call(f"cameras/{CAMERAS[0]}.jpg")[0] == 503
+            assert call(f"cameras/{CAMERAS[1]}.jpg")[0] == 200
+            assert not backend.moves and not backend.stops
+        finally:
+            http.shutdown()
+            thread.join()
+
+
+def test_camera_only_cannot_enable_control():
+    from stator_teleop.cli.main import main
+
+    with pytest.raises(SystemExit, match="requires --target"):
+        main(["console", "--image-target", "unused", "--control-config", "none"])
+    with pytest.raises(SystemExit):
+        main(["console", "--image-target", "unused", "--target", "unused"])
+    with pytest.raises(SystemExit, match="nonempty"):
+        main(["console", "--image-target", ""])

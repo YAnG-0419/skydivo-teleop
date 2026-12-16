@@ -1,7 +1,7 @@
 """Loopback-only, non-real-time UI and versioned joint API."""
 
 import argparse
-from contextlib import ExitStack
+from contextlib import ExitStack, closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import BytesIO
 import json
@@ -21,6 +21,7 @@ from stator_teleop.cli.cmd_inspect import build_tls_settings
 from stator_teleop.core.console import CAMERAS, ControlPolicy, finite
 from stator_teleop.session.console import JointConsole
 from stator_teleop.sink import StatorControlSink
+from stator_teleop.sink.stator.images import StatorImages
 
 ROOT = Path(__file__).parent
 ASSETS = {
@@ -38,12 +39,20 @@ def demo_console() -> JointConsole:
 class Cameras:
     """Dedicated ImageService connection, no actuation lease or shared state lock."""
 
-    def __init__(self, sink: StatorControlSink | None):
+    def __init__(self, sink: StatorControlSink | StatorImages | None):
         self.sink = sink
         self.locks = {name: threading.Lock() for name in CAMERAS}
         self.sources = {name: name for name in CAMERAS}
-        if sink:
+        self.specs = {}
+        if isinstance(sink, StatorImages):
+            self.specs = {s.name: s for s in sink.list_sources()}
+            if not any(
+                s.name in CAMERAS and s.kind == "rgb" for s in self.specs.values()
+            ):
+                raise ValueError("No named Franka-Wuji RGB sources on ImageService")
+        elif sink:
             spec = sink.describe_spec()
+            self.specs = {s.name: s for s in spec.sensors}
             rgb = {s.name for s in spec.sensors if s.kind == "rgb"}
             # Previous car configuration used cam0=head, cam1=left, cam2=right.
             if (
@@ -66,8 +75,8 @@ class Cameras:
             raise RuntimeError(f"{name}: frame request already in flight")
         try:
             source = self.sources[name]
-            spec = self.sink.describe_spec().sensor(source)
-            if spec.kind != "rgb":
+            spec = self.specs.get(source)
+            if spec is None or spec.kind != "rgb":
                 raise ValueError(f"{name}: expected RGB")
             started = time.monotonic()
             batch = self.sink.rgb_images((source,))
@@ -108,12 +117,16 @@ class ConsoleServer(ThreadingHTTPServer):
     def __init__(
         self,
         port: int,
-        console: JointConsole,
+        console: JointConsole | None,
         cameras: Cameras,
         token: str,
         target: str,
     ):
-        if console.mode != "demo" and not token:
+        if console is None and not isinstance(cameras.sink, StatorImages):
+            raise ValueError("Camera preview requires a live ImageService")
+        if (
+            console is None or console.mode != "demo" or cameras.sink is not None
+        ) and not token:
             raise ValueError("Missing API token")
         self.console, self.cameras, self.token, self.target = (
             console,
@@ -183,7 +196,20 @@ class Handler(BaseHTTPRequestHandler):
         ):
             return self.reply(401, {"error": "Token required"})
         console = self.server.console
-        if get and self.path == "/api/v1/state":
+        if console is None:
+            if not get:
+                return self.reply(403, {"error": "Camera preview is read-only"})
+            if self.path == "/api/v1/state":
+                return self.reply(
+                    200,
+                    {
+                        "mode": "cameras",
+                        "cameras": CAMERAS,
+                        "seq": time.monotonic_ns() // 1000,
+                        "sample": None,
+                    },
+                )
+        elif get and self.path == "/api/v1/state":
             return self.reply(200, console.state() | {"cameras": CAMERAS})
         if get and self.path.startswith("/api/v1/cameras/"):
             name = self.path.removeprefix("/api/v1/cameras/").removesuffix(".jpg")
@@ -243,6 +269,8 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def cmd_console(args: argparse.Namespace) -> int:
+    if args.image_target is not None and not args.image_target.strip():
+        raise SystemExit("--image-target requires a nonempty address")
     if args.control_config and not args.target:
         raise SystemExit("--control-config requires --target")
     logging.basicConfig(
@@ -250,7 +278,8 @@ def cmd_console(args: argparse.Namespace) -> int:
     )
     with ExitStack() as stack:
         token = ""
-        if args.target:
+        target = args.target or args.image_target
+        if target:
             token = os.environ.get("STATOR_CONSOLE_TOKEN") or secrets.token_urlsafe(24)
             if (
                 len(token) < 24
@@ -261,6 +290,13 @@ def cmd_console(args: argparse.Namespace) -> int:
                 raise SystemExit(
                     "Use a random ASCII STATOR_CONSOLE_TOKEN (24+ characters, no spaces)"
                 )
+        if args.image_target:
+            console = None
+            images = stack.enter_context(
+                closing(StatorImages(target, build_tls_settings(args)))
+            )
+            cameras = Cameras(images)
+        elif args.target:
             policy = (
                 ControlPolicy(
                     **json.loads(
@@ -291,15 +327,16 @@ def cmd_console(args: argparse.Namespace) -> int:
             ):
                 raise ValueError("Camera and control station mismatch")
             cameras = Cameras(video)
-            if not os.environ.get("STATOR_CONSOLE_TOKEN"):
-                print(f"Session token: {token}", flush=True)
         else:
             console, cameras = demo_console(), Cameras(None)
+        if token and not os.environ.get("STATOR_CONSOLE_TOKEN"):
+            print(f"Session token: {token}", flush=True)
+        mode = console.mode if console is not None else "cameras"
         http = stack.enter_context(
-            ConsoleServer(args.port, console, cameras, token, args.target or "demo")
+            ConsoleServer(args.port, console, cameras, token, target or "demo")
         )
         print(
-            f"Franka-Wuji [{console.mode}] http://127.0.0.1:{http.server_port}/",
+            f"Franka-Wuji [{mode}] http://127.0.0.1:{http.server_port}/",
             flush=True,
         )
 
@@ -313,11 +350,11 @@ def cmd_console(args: argparse.Namespace) -> int:
         except KeyboardInterrupt:
             LOG.info(
                 "target=%s tick=%d phase=shutdown code=none",
-                args.target,
+                target,
                 time.monotonic_ns(),
             )
         finally:
             signal.signal(signal.SIGTERM, previous)
-            if console.mode == "control":
+            if console is not None and console.mode == "control":
                 console.stop()
     return 0

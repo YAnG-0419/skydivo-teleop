@@ -225,9 +225,20 @@ function controls() {
   $("warn").textContent = reason || "";
   detail();
 }
+function cameraStatus() {
+  if (state?.mode !== "cameras") return;
+  const count = [...views.values()].filter((v) => v.src && !v.img.hidden).length;
+  $("status").className = connected && !paused && count === views.size && count ? "ok" : "";
+  $("status").textContent = !connected ? "连接中断" : paused ? "已暂停" : count + " / 3 路在线";
+}
 function render() {
   if (!state) return;
   $("mode").className = "badge " + state.mode;
+  if (state.mode === "cameras") {
+    $("mode").textContent = "只读预览";
+    cameraStatus();
+    return;
+  }
   $("mode").textContent = { demo: "离线演示", monitor: "只读监视", control: "允许控制" }[state.mode];
   $("status").className = connected && !state.error ? "ok" : "";
   $("status").textContent = !connected
@@ -341,6 +352,7 @@ function clearImage(v, msg) {
   if (v.src) URL.revokeObjectURL(v.src);
   v.src = "";
   v.btn.disabled = true;
+  cameraStatus();
 }
 async function frame(v) {
   if (!paused && !$("login").open) {
@@ -405,6 +417,7 @@ function cameras() {
       v.meta.textContent =
         (demo ? "示例  " : paused ? "已暂停  " : "") + v.img.naturalWidth + " × " + v.img.naturalHeight;
       v.meta.hidden = false;
+      cameraStatus();
     };
     v.img.onerror = () => clearImage(v, "图像解码失败");
     btn.append(v.img, v.error, tag, expand, v.meta);
@@ -419,6 +432,7 @@ $("pause").onclick = () => {
   $("pause").textContent = paused ? "继续预览" : "暂停预览";
   for (const v of views.values()) if (paused && v.src) v.meta.textContent = "已暂停";
   if (paused) $("zoom").close();
+  cameraStatus();
 };
 async function poll() {
   const id = epoch;
@@ -439,8 +453,11 @@ async function poll() {
       failed = false;
     }
     connected = true;
-    if (!rows.size) {
-      panels();
+    if (!views.size) {
+      if (state.mode === "cameras") {
+        document.body.classList.add("preview");
+        $("previewInfo").hidden = false;
+      } else panels();
       cameras();
     }
     render();
@@ -458,7 +475,7 @@ async function poll() {
     }
   } finally {
     // Superseded replies must never terminate feedback polling.
-    setTimeout(poll, state?.mode === "demo" ? 500 : 180);
+    setTimeout(poll, state?.mode === "cameras" ? 1000 : state?.mode === "demo" ? 500 : 180);
   }
 }
 poll();
