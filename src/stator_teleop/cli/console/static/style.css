@@ -770,9 +770,11 @@ dialog p {
 }
 
 /* Standalone ImageService has no joint feedback or authority. */
+.telemetry :is(.legend, footer, #stop),
 .preview :is(#jointHeading, #panels, .details, footer, #stop) {
   display: none;
 }
+.telemetry main,
 .preview main {
   padding-bottom: 0;
 }

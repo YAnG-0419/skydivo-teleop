@@ -26,6 +26,12 @@ uv run --frozen stator-teleop console --image-target 127.0.0.1:50052
 
 此模式仅使用 `ListImageSources` 和 `GetImages`。相机须使用下表中的名称。预览不会调用控制网关、申请租约、生成示例关节或在断流时切回示例帧。与 `--target` 和 `--control-config` 互斥。状态接口仅返回 `mode=cameras`、`cameras`、`seq` 和空的 `sample`，两个写入接口均返回 HTTP 403。预览结束后，先停止预览再启动需要独占相机驱动的工作站。
 
+### 同时显示实测关节
+
+`--image-target` 可同时指定 `--observation-socket` 和 `--observation-max-age-s`，接收本机已有的 Pi05 只读观测记录。只有显示权限，执行与停止接口仍拒绝请求。工位上应确保每个设备只有一个读取程序，已存在驱动时使用网关模式。界面不启动或重连硬件，不执行标定和恢复。
+
+使用当前用户独占的目录（权限 0700）中的绝对 Unix 流套接字路径。每条消息是 4 字节大端长度加 JSON，格式与 `Pi05/deploy/fr3_wuji/observation.py` 的 `send_record` 相同。仅接受 `measured=true`、`units=radian`、`payload_bytes=0` 的完整命名关节组。双臂的时间取自主机收到读数时的 Unix 秒，双手使用 SDK 同步后的主机 Unix 秒。双臂按侧将 `fr3_joint1…7` 一一对应到 `fr3v2_joint1…7`，双手使用固件对应的规范名。缺组、断流和过期时清空对应的值，不用演示值填充。新鲜度上限来自该工位观测配置，单位为秒。此模式的状态返回额外包含 `groups`、`positions_rad`、`limits_rad`、`group_age_s` 和 `max_age_s`。相机与关节独立采样，不能据此假定时间同步。
+
 ## 连接已有网关
 
 先在仿真或隔离测试工位验证。连接前应确认网关的工位身份、设备配置及控制模式。控制台不会启动任何驱动。已启动的网关可直接只读接入。

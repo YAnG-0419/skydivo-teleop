@@ -19,6 +19,7 @@ from PIL import Image
 
 from stator_teleop.cli.cmd_inspect import build_tls_settings
 from stator_teleop.core.console import CAMERAS, ControlPolicy, finite
+from stator_teleop.inputs.observations import Observations, listen
 from stator_teleop.session.console import JointConsole
 from stator_teleop.sink import StatorControlSink
 from stator_teleop.sink.stator.images import StatorImages
@@ -121,7 +122,11 @@ class ConsoleServer(ThreadingHTTPServer):
         cameras: Cameras,
         token: str,
         target: str,
+        observations: Observations | None = None,
     ):
+        if observations is not None and console is not None:
+            raise ValueError("Observation inputs are preview only")
+        self.observations = observations
         if console is None and not isinstance(cameras.sink, StatorImages):
             raise ValueError("Camera preview requires a live ImageService")
         if (
@@ -204,6 +209,11 @@ class Handler(BaseHTTPRequestHandler):
                     200,
                     {
                         "mode": "cameras",
+                        **(
+                            self.server.observations.state()
+                            if self.server.observations
+                            else {}
+                        ),
                         "cameras": CAMERAS,
                         "seq": time.monotonic_ns() // 1000,
                         "sample": None,
@@ -269,6 +279,16 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def cmd_console(args: argparse.Namespace) -> int:
+    if (
+        args.observation_socket is not None or args.observation_max_age_s is not None
+    ) and not (
+        args.image_target
+        and args.observation_socket
+        and args.observation_max_age_s is not None
+    ):
+        raise SystemExit(
+            "--observation-socket requires --image-target and --observation-max-age-s"
+        )
     if args.image_target is not None and not args.image_target.strip():
         raise SystemExit("--image-target requires a nonempty address")
     if args.control_config and not args.target:
@@ -332,8 +352,17 @@ def cmd_console(args: argparse.Namespace) -> int:
         if token and not os.environ.get("STATOR_CONSOLE_TOKEN"):
             print(f"Session token: {token}", flush=True)
         mode = console.mode if console is not None else "cameras"
+        observations = (
+            stack.enter_context(
+                listen(args.observation_socket, args.observation_max_age_s)
+            )
+            if args.observation_socket
+            else None
+        )
         http = stack.enter_context(
-            ConsoleServer(args.port, console, cameras, token, target or "demo")
+            ConsoleServer(
+                args.port, console, cameras, token, target or "demo", observations
+            )
         )
         print(
             f"Franka-Wuji [{mode}] http://127.0.0.1:{http.server_port}/",

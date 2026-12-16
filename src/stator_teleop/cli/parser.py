@@ -92,6 +92,16 @@ def build_parser(*, handlers: Mapping[str, CommandHandler]) -> argparse.Argument
         type=Path,
         help="Explicit per-station PTP policy JSON to enable control",
     )
+    console.add_argument(
+        "--observation-socket",
+        type=Path,
+        help="Private Pi05 measured joint input, preview only",
+    )
+    console.add_argument(
+        "--observation-max-age-s",
+        type=float,
+        help="Station freshness bound for measured preview records",
+    )
     add_tls_arguments(console)
     console.set_defaults(handler=handlers["console"])
 

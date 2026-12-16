@@ -16,6 +16,7 @@ let token = "",
   connected = false,
   paused = false,
   previewEpoch = 0,
+  expiry = null,
   sending = false,
   selected = "";
 let preview = null,
@@ -119,7 +120,7 @@ function panels() {
       const hand = part === "hand";
       const block = el("div", "block");
       const sub = el("div", "subtitle", hand ? "灵巧手" : "机械臂");
-      sub.append(el("span", "", hand ? "20 JOINTS" : "7 JOINTS"));
+      sub.append(el("span", part + "Status", hand ? "20 JOINTS" : "7 JOINTS"));
       const grid = el("div", part);
       const names = state.groups[side + "_" + part];
       if (hand) {
@@ -156,12 +157,23 @@ function drawAxis(name) {
     b = bounds(name);
   const changed = draft.has(name),
     next = changed ? draft.get(name) : now;
+  if (state.mode === "cameras") {
+    value.disabled = slider.disabled = true;
+    value.placeholder = "—";
+    if (!connected || !Number.isFinite(now)) {
+      value.value = "";
+      track.hidden = true;
+      axis.title = name + " · 暂无新反馈";
+      axis.classList.remove("invalid");
+      return;
+    }
+  }
   const invalid = !valid(name, next);
   axis.classList.toggle("changed", changed);
   axis.classList.toggle("invalid", invalid);
   axis.title = name + " · 反馈 " + fmt(now) + " " + unit();
   value.disabled = slider.disabled =
-    !connected || !b || state.mode === "monitor" || sending || Boolean(state.error) || state.busy;
+    !connected || !b || state.mode === "cameras" || state.mode === "monitor" || sending || Boolean(state.error) || state.busy;
   if (document.activeElement !== value) value.value = Number.isFinite(next) ? fmt(next) : "";
   if (!b || b[0] >= b[1]) {
     track.hidden = true;
@@ -180,6 +192,10 @@ function drawAxis(name) {
 }
 function detail() {
   if (!selected || !state) return;
+  if (state.mode === "cameras" && (!connected || !Number.isFinite(state.positions_rad[selected]))) {
+    $("focus").textContent = selected + " · 暂无新反馈";
+    return;
+  }
   const b = bounds(selected);
   $("focus").textContent =
     selected +
@@ -187,7 +203,7 @@ function detail() {
     fmt(state.positions_rad[selected]) +
     " " +
     unit() +
-    (b ? "   /   可选 [" + fmt(b[0]) + ", " + fmt(b[1]) + "] " + unit() : "   /   缺少限位");
+    (state.mode === "cameras" ? "" : b ? "   /   可选 [" + fmt(b[0]) + ", " + fmt(b[1]) + "] " + unit() : "   /   缺少限位");
 }
 function controls() {
   const invalid = [...draft].find(([j, q]) => !valid(j, q));
@@ -238,6 +254,18 @@ function render() {
   if (state.mode === "cameras") {
     $("mode").textContent = "只读预览";
     cameraStatus();
+    if (state.groups) {
+      const live = connected ? Object.keys(state.positions_rad).length : 0;
+      $("axes").textContent = live + " / " + rows.size + " 轴有反馈";
+      $("connection").textContent = "只读 · 未申请控制权";
+      for (const name of rows.keys()) drawAxis(name);
+      for (const group of Object.keys(state.groups)) {
+        const age = state.group_age_s[group];
+        const label = document.querySelector("." + group.replace("_", " .") + "Status");
+        label.textContent = connected && Number.isFinite(age) ? Math.round(age * 1000) + " ms" : "等待反馈";
+      }
+      detail();
+    }
     return;
   }
   $("mode").textContent = { demo: "离线演示", monitor: "只读监视", control: "允许控制" }[state.mode];
@@ -449,16 +477,35 @@ async function poll() {
   const id = epoch;
   try {
     if ($("login").open) return;
+    const started = performance.now();
     const data = await (await request("state", null, 2400)).json();
     if (id !== epoch) return;
     if (
       state &&
-      (state.robot_id !== data.robot_id || state.mode !== data.mode || data.seq <= state.seq)
+      (state.robot_id !== data.robot_id || state.mode !== data.mode || Boolean(state.groups) !== Boolean(data.groups) || data.seq <= state.seq)
     ) {
       location.reload();
       return;
     }
     state = data;
+    if (data.mode === "cameras" && data.groups) {
+      clearTimeout(expiry);
+      const expire = () => {
+        if (state !== data) return;
+        const elapsed = (performance.now() - started) / 1000;
+        let next = Infinity;
+        for (const [group, age] of Object.entries(data.group_age_s)) {
+          const remaining = state.max_age_s - age - elapsed;
+          if (remaining <= 0) {
+            for (const name of state.groups[group]) delete state.positions_rad[name];
+            delete state.group_age_s[group];
+          } else next = Math.min(next, remaining);
+        }
+        if (Number.isFinite(next)) expiry = setTimeout(expire, Math.ceil(next * 1000));
+        if (rows.size) render();
+      };
+      expire();
+    }
     if (!connected && !sending) {
       outcome = "";
       failed = false;
@@ -466,8 +513,14 @@ async function poll() {
     connected = true;
     if (!views.size) {
       if (state.mode === "cameras") {
-        document.body.classList.add("preview");
-        $("previewInfo").hidden = false;
+        if (state.groups) {
+          document.body.classList.add("telemetry");
+          $("jointHeading").querySelector("h2").textContent = "关节反馈";
+          panels();
+        } else {
+          document.body.classList.add("preview");
+          $("previewInfo").hidden = false;
+        }
       } else panels();
       cameras();
     }
@@ -486,7 +539,7 @@ async function poll() {
     }
   } finally {
     // Superseded replies must never terminate feedback polling.
-    setTimeout(poll, state?.mode === "cameras" ? 1000 : state?.mode === "demo" ? 500 : 180);
+    setTimeout(poll, state?.mode === "cameras" ? (state.groups ? 55 : 1000) : state?.mode === "demo" ? 500 : 180);
   }
 }
 poll();
