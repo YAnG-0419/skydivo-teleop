@@ -1,7 +1,9 @@
 """Optional Chromium smoke test using only an ephemeral offline console."""
 
+from pathlib import Path
 import shutil
 import threading
+import time
 
 from playwright.sync_api import expect, sync_playwright
 
@@ -53,10 +55,56 @@ def main() -> None:
             for width, height in [(1280, 720), (390, 844)]:
                 page.set_viewport_size({"width": width, "height": height})
                 assert page.evaluate("document.documentElement.scrollWidth") <= width
+            # Model the browser boundary only. A live view must reject static
+            # fixture stamps, including after pausing or changing the server.
+            sources = ["cam_wrist_left", "cam_head", "cam_wrist_right"]
+            fixture = (
+                Path(__file__).resolve().parents[1]
+                / "src/stator_teleop/cli/console/static/cam_head.jpg"
+            ).read_bytes()
+            page.route(
+                "**/api/v1/state",
+                lambda r: r.fulfill(
+                    json={
+                        "mode": "cameras",
+                        "cameras": sources,
+                        "sample": None,
+                        "seq": time.monotonic_ns() // 1000,
+                    }
+                ),
+            )
+            valid_stamp = False
+
+            def image_reply(route):
+                route.fulfill(
+                    content_type="image/jpeg",
+                    body=fixture,
+                    headers={
+                        "X-Frame-Ns": str(time.monotonic_ns())
+                        if valid_stamp
+                        else "demo"
+                    },
+                )
+
+            page.route("**/api/v1/cameras/*", image_reply)
+            page.reload()
+            expect(page.locator("#mode")).to_have_text("只读预览")
+            expect(page.locator("#apply")).to_be_hidden()
+            expect(page.locator("#stop")).to_be_hidden()
+            expect(page.locator(".frame-error").first).to_contain_text("无效")
+            expect(page.locator(".view:enabled")).to_have_count(0)
+            valid_stamp = True
+            expect(page.locator("#status")).to_have_text("3 / 3 路在线")
+            page.locator("#pause").click()
+            expect(page.locator("#status")).to_have_text("已暂停")
+            valid_stamp = False
+            page.locator("#pause").click()
+            expect(page.locator(".view:enabled")).to_have_count(0)
+            expect(page.locator(".frame-error").first).to_contain_text("无效")
             assert not errors, errors
             browser.close()
             print(
-                "OK: 54 axes, 3 cameras, zoom, delayed state, mixed move, units, reset, desktop/mobile"
+                "OK: 54 axes, 3 cameras, zoom, delayed state, mixed move, units, reset, desktop/mobile, preview source switch, resume"
             )
         finally:
             http.shutdown()

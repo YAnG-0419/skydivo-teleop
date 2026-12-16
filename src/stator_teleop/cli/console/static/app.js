@@ -15,6 +15,7 @@ let token = "",
   state = null,
   connected = false,
   paused = false,
+  previewEpoch = 0,
   sending = false,
   selected = "";
 let preview = null,
@@ -356,12 +357,18 @@ function clearImage(v, msg) {
 }
 async function frame(v) {
   if (!paused && !$("login").open) {
+    const current = previewEpoch;
     try {
       const res = await request("cameras/" + v.name + ".jpg", null, 2600);
       const blob = await res.blob(),
         stamp = res.headers.get("X-Frame-Ns");
-      if (paused) return;
-      if (stamp !== "demo" && (!stamp || (v.last && BigInt(stamp) <= BigInt(v.last)))) {
+      if (current !== previewEpoch) return;
+      const demo = state.mode === "demo";
+      if (demo ? stamp !== "demo" : !/^[1-9][0-9]*$/.test(stamp)) {
+        clearImage(v, "帧来源或时间戳无效");
+        return;
+      }
+      if (!demo && v.last && BigInt(stamp) <= BigInt(v.last)) {
         if (performance.now() - v.updated > 1200) clearImage(v, "画面未更新");
         return;
       }
@@ -380,7 +387,7 @@ async function frame(v) {
         $("caption").textContent = labels[v.name] + " · " + v.name;
       }
     } catch (e) {
-      clearImage(v, "画面不可用 · " + e.message);
+      if (current === previewEpoch) clearImage(v, "画面不可用 · " + e.message);
     } finally {
       if (state.mode !== "demo") setTimeout(() => frame(v), v.src ? 100 : 1000);
     }
@@ -428,9 +435,13 @@ function cameras() {
   }
 }
 $("pause").onclick = () => {
+  previewEpoch++;
   paused = !paused;
   $("pause").textContent = paused ? "继续预览" : "暂停预览";
-  for (const v of views.values()) if (paused && v.src) v.meta.textContent = "已暂停";
+  for (const v of views.values()) {
+    if (paused && v.src) v.meta.textContent = "已暂停";
+    if (!paused) clearImage(v, "等待新帧…");
+  }
   if (paused) $("zoom").close();
   cameraStatus();
 };
