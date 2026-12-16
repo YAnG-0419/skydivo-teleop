@@ -81,6 +81,36 @@ def main() -> None:
             expect(page.locator("#apply")).to_be_disabled()
             page.locator("#reset").click()
             expect(page.locator("#r_pinky_dip")).to_have_value("14.32")
+            # Live control: start -> direct slider & mouse joystick without confirm dialog
+            page.locator("#liveToggle").click()
+            expect(page.locator("#liveToggle")).to_have_text("停止控制")
+            expect(page.locator("#apply")).to_be_hidden()
+            page.locator("#poseMode").click()
+            before_x = float(page.locator("#left-X").input_value())
+            page.get_by_label("left X 加", exact=True).click()
+            page.wait_for_timeout(120)
+            after_x = float(page.locator("#left-X").input_value())
+            assert abs((after_x - before_x) - 5.0) < 0.5
+            page.locator("#joyMode").click()
+            expect(page.locator(".left .joyPad")).to_be_visible()
+            assert page.evaluate("document.documentElement.scrollHeight") <= 720
+            assert page.evaluate(
+                "(() => { const p = document.getElementById('panels'); return p.scrollHeight <= p.clientHeight; })()"
+            )
+            pad_box = page.locator(".left .joyPad").bounding_box()
+            assert pad_box is not None
+            cx = pad_box["x"] + pad_box["width"] / 2
+            cy = pad_box["y"] + pad_box["height"] / 2
+            readout_before = page.locator(".left .joyReadout").text_content()
+            page.mouse.move(cx, cy)
+            page.mouse.down()
+            page.mouse.move(cx + 36, cy)
+            page.wait_for_timeout(160)
+            page.mouse.up()
+            readout_after = page.locator(".left .joyReadout").text_content()
+            assert readout_after != readout_before
+            page.locator("#liveToggle").click()
+            expect(page.locator("#liveToggle")).to_have_text("开始控制")
             for width, height in [(1280, 720), (390, 844)]:
                 page.set_viewport_size({"width": width, "height": height})
                 assert page.evaluate("document.documentElement.scrollWidth") <= width

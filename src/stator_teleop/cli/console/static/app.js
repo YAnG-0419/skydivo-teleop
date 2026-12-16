@@ -80,6 +80,15 @@ function addAxis(parent, name, label) {
     detail();
   };
   function edit(rad) {
+    if (isLive()) {
+      if (!Number.isFinite(rad)) return;
+      const lim = state.limits_rad[name];
+      if (!lim || rad < lim[0] || rad > lim[1]) return;
+      liveJoints.set(name, rad);
+      queueLiveJoint(name, rad);
+      drawAxis(name);
+      return;
+    }
     invalidate();
     draft.set(name, rad);
     outcome = "";
@@ -91,8 +100,10 @@ function addAxis(parent, name, label) {
   value.onblur = () => drawAxis(name);
   value.onkeydown = (e) => {
     if (e.key === "Escape") {
-      invalidate();
-      draft.delete(name);
+      if (!isLive()) {
+        invalidate();
+        draft.delete(name);
+      }
       value.blur();
       render();
     }
@@ -105,21 +116,66 @@ function addAxis(parent, name, label) {
 const sides = ["left", "right"];
 const dimensions = ["X", "Y", "Z", "Roll", "Pitch", "Yaw"];
 const drafts = new Map(),
-  poseCards = new Map();
-let cartesian = true,
+  poseCards = new Map(),
+  joyCards = new Map(),
+  liveJoints = new Map(),
+  livePoses = new Map(),
+  poseAnchors = new Map(),
+  pendingJoints = new Map(),
+  pendingArms = new Map();
+let armMode = "pose",
   lengthScale = 1000,
   solution = null,
   timer,
-  revision = 0;
+  revision = 0,
+  liveBusy = false,
+  liveInFlight = false,
+  liveTimer = null,
+  liveErrors = { left: "", right: "" };
+const isLive = () => Boolean(state?.live && connected && !sending && !liveBusy);
 const frameName = () => $("frame").value;
 const scale = (i) => (i < 3 ? lengthScale : factor);
 const suffix = (i) => (i < 3 ? (lengthScale === 1 ? "m" : "mm") : unit());
 const display = (v, i) => (v * scale(i)).toFixed(scale(i) === 1 ? 5 : 2);
 function measured(side, s = state) {
-  const p = s.poses_6dof?.[frameName()]?.[side];
-  return p && Number.isFinite(s.positions_rad[s.groups[side + "_arm"][0]])
+  const p = s?.poses_6dof?.[frameName()]?.[side];
+  return p && Number.isFinite(s.positions_rad?.[s.groups?.[side + "_arm"]?.[0]])
     ? [...p.xyz_m, ...p.rpy_rad]
     : null;
+}
+function livePoseFor(side) {
+  const cached = livePoses.get(side);
+  if (cached && cached.frame === frameName()) return cached.values;
+  const fromState = state?.live_poses_6dof?.[frameName()]?.[side];
+  if (fromState) return [...fromState.xyz_m, ...fromState.rpy_rad];
+  return measured(side);
+}
+function syncLiveMirrors(s) {
+  if (!s?.live) {
+    liveJoints.clear();
+    livePoses.clear();
+    poseAnchors.clear();
+    pendingJoints.clear();
+    pendingArms.clear();
+    liveErrors = { left: "", right: "" };
+    return;
+  }
+  if (s.live_targets_rad) {
+    for (const [j, v] of Object.entries(s.live_targets_rad)) {
+      if (!pendingJoints.has(j) && document.activeElement?.id !== j) liveJoints.set(j, v);
+    }
+  }
+  const f = frameName();
+  for (const side of sides) {
+    const p = s.live_poses_6dof?.[f]?.[side];
+    if (p && !pendingArms.has(side) && !joyCards.get(side)?.active) {
+      const vals = [...p.xyz_m, ...p.rpy_rad];
+      livePoses.set(side, { frame: f, values: vals });
+      if (!poseAnchors.has(side) || poseAnchors.get(side).frame !== f) {
+        poseAnchors.set(side, { frame: f, values: [...vals] });
+      }
+    }
+  }
 }
 function invalidate() {
   clearTimeout(timer);
@@ -127,8 +183,81 @@ function invalidate() {
   revision++;
   solution = null;
 }
+function queueLiveJoint(name, rad) {
+  pendingJoints.set(name, rad);
+  scheduleLiveFlush();
+}
+function queueLiveArm(side, values) {
+  pendingArms.set(side, [...values]);
+  scheduleLiveFlush();
+}
+function scheduleLiveFlush() {
+  if (liveInFlight || liveTimer != null) return;
+  liveTimer = setTimeout(flushLiveTarget, 35);
+}
+async function flushLiveTarget() {
+  liveTimer = null;
+  if (liveInFlight || !isLive()) return;
+  if (!pendingJoints.size && !pendingArms.size) return;
+  const payload = {};
+  if (pendingJoints.size) {
+    payload.targets_rad = Object.fromEntries(pendingJoints);
+    pendingJoints.clear();
+  }
+  const sentSides = [];
+  if (pendingArms.size) {
+    payload.frame = frameName();
+    payload.arms = {};
+    for (const [side, vals] of pendingArms) {
+      payload.arms[side] = { xyz_m: vals.slice(0, 3), rpy_rad: vals.slice(3) };
+      sentSides.push(side);
+    }
+    pendingArms.clear();
+  }
+  liveInFlight = true;
+  try {
+    const res = await (await request("live/target", payload, 1500)).json();
+    const f = frameName();
+    for (const side of sentSides) {
+      liveErrors[side] = "";
+      const p = res.poses_6dof?.[f]?.[side];
+      if (p && !pendingArms.has(side)) livePoses.set(side, { frame: f, values: [...p.xyz_m, ...p.rpy_rad] });
+    }
+    if (res.targets_rad) {
+      for (const [j, v] of Object.entries(res.targets_rad)) {
+        if (!pendingJoints.has(j)) liveJoints.set(j, v);
+      }
+    }
+    failed = false;
+    outcome = "";
+  } catch (e) {
+    for (const side of sentSides) liveErrors[side] = e.message;
+    failed = true;
+    outcome = e.message;
+  } finally {
+    liveInFlight = false;
+    if (state) {
+      drawPoses();
+      drawJoysticks();
+      controls();
+    }
+    if ((pendingJoints.size || pendingArms.size) && isLive()) scheduleLiveFlush();
+  }
+}
 function editPose(side, i, v) {
-  const values = drafts.get(side) || measured(side);
+  if (!Number.isFinite(v)) return;
+  if (isLive()) {
+    const base = [...(livePoseFor(side) || [0, 0, 0, 0, 0, 0])];
+    base[i] = v;
+    livePoses.set(side, { frame: frameName(), values: base });
+    queueLiveArm(side, base);
+    outcome = "";
+    failed = false;
+    drawPoses();
+    drawJoysticks();
+    return;
+  }
+  const values = [...(drafts.get(side) || measured(side))];
   values[i] = v;
   drafts.set(side, values);
   invalidate();
@@ -142,6 +271,17 @@ function buildPose(side) {
   const badge = el("span", "ik", "FK"),
     reset = el("button", "text", "回到反馈");
   reset.onclick = () => {
+    if (isLive()) {
+      const now = measured(side);
+      if (now) {
+        livePoses.set(side, { frame: frameName(), values: [...now] });
+        poseAnchors.set(side, { frame: frameName(), values: [...now] });
+        queueLiveArm(side, now);
+        liveErrors[side] = "";
+        drawPoses();
+      }
+      return;
+    }
     drafts.delete(side);
     invalidate();
     render();
@@ -164,8 +304,14 @@ function buildPose(side) {
     slider.setAttribute("aria-label", side + " " + name + " 目标滑块");
     input.oninput = () => editPose(side, i, input.valueAsNumber / scale(i));
     slider.oninput = () => editPose(side, i, slider.valueAsNumber);
+    slider.onpointerup = slider.onchange = () => {
+      if (isLive()) {
+        const cur = livePoseFor(side);
+        if (cur) poseAnchors.set(side, { frame: frameName(), values: [...cur] });
+      }
+    };
     input.onkeydown = (e) => {
-      if (e.key === "Escape") editPose(side, i, measured(side)[i]);
+      if (e.key === "Escape" && !isLive()) editPose(side, i, measured(side)[i]);
       if (["Escape", "Enter"].includes(e.key)) input.blur();
     };
     input.onblur = () => drawPoses();
@@ -174,8 +320,14 @@ function buildPose(side) {
       button.setAttribute("aria-label", side + " " + name + " " + (direction < 0 ? "减" : "加"));
       button.onclick = () => {
         const step = i < 3 ? Number($("stride").value) / 1000 : (Number($("turn").value) * Math.PI) / 180;
-        const current = drafts.get(side)?.[i];
-        editPose(side, i, (Number.isFinite(current) ? current : measured(side)[i]) + direction * step);
+        const base = isLive() ? livePoseFor(side)?.[i] : drafts.get(side)?.[i];
+        const fallback = measured(side)?.[i];
+        const nextVal = (Number.isFinite(base) ? base : fallback) + direction * step;
+        editPose(side, i, nextVal);
+        if (isLive()) {
+          const cur = livePoseFor(side);
+          if (cur) poseAnchors.set(side, { frame: frameName(), values: [...cur] });
+        }
       };
       return button;
     };
@@ -190,32 +342,305 @@ function buildPose(side) {
   poseCards.set(side, { panel, badge, reset, fields, details, bar });
   return panel;
 }
+
+const PLANE_LABELS = {
+  xy: { top: "+Y", bottom: "−Y", left: "−X", right: "+X", title: "XY 平动" },
+  xz: { top: "+Z", bottom: "−Z", left: "−X", right: "+X", title: "XZ 平面" },
+  rp: { top: "+Pitch", bottom: "−Pitch", left: "−Roll", right: "+Roll", title: "Roll-Pitch" },
+};
+function deadzone(v, dz = 0.08) {
+  return Math.abs(v) < dz ? 0 : (Math.sign(v) * (Math.abs(v) - dz)) / (1 - dz);
+}
+function buildJoystick(side) {
+  const panel = el("div", "block joystick");
+  panel.hidden = true;
+  const head = el("div", "subtitle");
+  const planes = el("div", "joyPlanes");
+  const badge = el("span", "joyBadge", "待机");
+  const card = {
+    side,
+    panel,
+    badge,
+    plane: "xy",
+    padX: 0,
+    padY: 0,
+    z: 0,
+    yaw: 0,
+    active: false,
+    inFlight: false,
+    lastError: "",
+  };
+  const planeButtons = {};
+  for (const key of ["xy", "xz", "rp"]) {
+    const btn = el("button", "", PLANE_LABELS[key].title);
+    btn.setAttribute("aria-pressed", String(key === "xy"));
+    btn.onclick = () => {
+      card.plane = key;
+      for (const [k, b] of Object.entries(planeButtons)) b.setAttribute("aria-pressed", String(k === key));
+      updatePlaneAxes();
+    };
+    planeButtons[key] = btn;
+    planes.append(btn);
+  }
+  head.append(planes, badge);
+  panel.append(head);
+
+  const grid = el("div", "joyGrid");
+  const padWrap = el("div", "joyPadWrap");
+  const pad = el("div", "joyPad");
+  pad.setAttribute("role", "slider");
+  pad.setAttribute("aria-label", side + " 2D 鼠标摇杆");
+  const ring = el("div", "joyRing");
+  const axTop = el("span", "joyAxis top"),
+    axBot = el("span", "joyAxis bottom"),
+    axLeft = el("span", "joyAxis left"),
+    axRight = el("span", "joyAxis right");
+  const knob = el("div", "joyKnob");
+  pad.append(ring, axTop, axBot, axLeft, axRight, knob);
+  const padLabel = el("span", "joyStickLabel", "拖动摇杆移动");
+  padWrap.append(pad, padLabel);
+
+  function updatePlaneAxes() {
+    const p = PLANE_LABELS[card.plane];
+    axTop.textContent = p.top;
+    axBot.textContent = p.bottom;
+    axLeft.textContent = p.left;
+    axRight.textContent = p.right;
+  }
+  updatePlaneAxes();
+
+  let padPointer = null;
+  function updatePad(e) {
+    const rect = pad.getBoundingClientRect();
+    const maxR = rect.width / 2 - 19;
+    let dx = e.clientX - (rect.left + rect.width / 2);
+    let dy = e.clientY - (rect.top + rect.height / 2);
+    const dist = Math.hypot(dx, dy);
+    if (dist > maxR && dist > 0) {
+      dx = (dx / dist) * maxR;
+      dy = (dy / dist) * maxR;
+    }
+    knob.style.transform = `translate(${dx}px, ${dy}px)`;
+    card.padX = deadzone(dx / maxR);
+    card.padY = deadzone(dy / maxR);
+    card.active = true;
+  }
+  function releasePad() {
+    padPointer = null;
+    pad.classList.remove("dragging");
+    knob.style.transform = "translate(0px, 0px)";
+    card.padX = 0;
+    card.padY = 0;
+    card.active = card.z !== 0 || card.yaw !== 0;
+  }
+  pad.onpointerdown = (e) => {
+    if (!isLive()) {
+      card.lastError = "请先点击上方「开始控制」";
+      drawJoysticks();
+      return;
+    }
+    e.preventDefault();
+    padPointer = e.pointerId;
+    pad.setPointerCapture(e.pointerId);
+    pad.classList.add("dragging");
+    card.lastError = "";
+    updatePad(e);
+  };
+  pad.onpointermove = (e) => {
+    if (padPointer !== e.pointerId) return;
+    updatePad(e);
+  };
+  pad.onpointerup = pad.onpointercancel = (e) => {
+    if (padPointer === e.pointerId) releasePad();
+  };
+
+  function makeRail(field, labelText, ariaLabel) {
+    const col = el("div", "joyStickCol");
+    const rail = el("div", "joyRail");
+    rail.setAttribute("role", "slider");
+    rail.setAttribute("aria-label", ariaLabel);
+    const thumb = el("div", "joyThumb");
+    rail.append(thumb);
+    col.append(rail, el("span", "joyStickLabel", labelText));
+    let ptr = null;
+    function update(e) {
+      const rect = rail.getBoundingClientRect();
+      const maxY = rect.height / 2 - 14;
+      let dy = e.clientY - (rect.top + rect.height / 2);
+      dy = Math.max(-maxY, Math.min(maxY, dy));
+      thumb.style.transform = `translate(0px, ${dy}px)`;
+      card[field] = deadzone(-dy / maxY);
+      card.active = true;
+    }
+    function release() {
+      ptr = null;
+      rail.classList.remove("dragging");
+      thumb.style.transform = "translate(0px, 0px)";
+      card[field] = 0;
+      card.active = card.padX !== 0 || card.padY !== 0 || card.z !== 0 || card.yaw !== 0;
+    }
+    rail.onpointerdown = (e) => {
+      if (!isLive()) {
+        card.lastError = "请先点击上方「开始控制」";
+        drawJoysticks();
+        return;
+      }
+      e.preventDefault();
+      ptr = e.pointerId;
+      rail.setPointerCapture(e.pointerId);
+      rail.classList.add("dragging");
+      card.lastError = "";
+      update(e);
+    };
+    rail.onpointermove = (e) => {
+      if (ptr !== e.pointerId) return;
+      update(e);
+    };
+    rail.onpointerup = rail.onpointercancel = (e) => {
+      if (ptr === e.pointerId) release();
+    };
+    return { col, rail, release };
+  }
+
+  const zStick = makeRail("z", "Z 升降", side + " Z 升降摇杆");
+  const yawStick = makeRail("yaw", "Yaw 旋转", side + " Yaw 旋转摇杆");
+  grid.append(padWrap, zStick.col, yawStick.col);
+  const readout = el("div", "joyReadout", "等待位姿反馈…");
+  panel.append(grid, readout);
+
+  card.pad = pad;
+  card.zRail = zStick.rail;
+  card.yawRail = yawStick.rail;
+  card.readout = readout;
+  card.zero = () => {
+    releasePad();
+    zStick.release();
+    yawStick.release();
+  };
+  joyCards.set(side, card);
+  return panel;
+}
+function zeroAllJoysticks() {
+  for (const c of joyCards.values()) c.zero();
+}
+window.addEventListener("blur", zeroAllJoysticks);
+
+setInterval(() => {
+  if (!isLive() || armMode !== "joy") return;
+  const speed = Number($("speedScale")?.value || 1);
+  const dt = 0.04;
+  const vLin = 0.06 * speed * dt;
+  const vAng = 0.35 * speed * dt;
+  for (const c of joyCards.values()) {
+    if (c.inFlight || (!c.padX && !c.padY && !c.z && !c.yaw)) continue;
+    let dx = 0,
+      dy = 0,
+      dz = c.z * vLin,
+      droll = 0,
+      dpitch = 0,
+      dyaw = c.yaw * vAng;
+    if (c.plane === "xy") {
+      dx = c.padX * vLin;
+      dy = -c.padY * vLin;
+    } else if (c.plane === "xz") {
+      dx = c.padX * vLin;
+      dz += -c.padY * vLin;
+    } else {
+      droll = c.padX * vAng;
+      dpitch = -c.padY * vAng;
+    }
+    c.inFlight = true;
+    const f = frameName();
+    request("live/jog", { side: c.side, frame: f, dxyz_m: [dx, dy, dz], drpy_rad: [droll, dpitch, dyaw] }, 1200)
+      .then((r) => r.json())
+      .then((res) => {
+        c.lastError = "";
+        liveErrors[c.side] = "";
+        const p = res.poses_6dof?.[f]?.[c.side];
+        if (p) {
+          const vals = [...p.xyz_m, ...p.rpy_rad];
+          livePoses.set(c.side, { frame: f, values: vals });
+          poseAnchors.set(c.side, { frame: f, values: [...vals] });
+        }
+        if (res.targets_rad) {
+          for (const [j, v] of Object.entries(res.targets_rad)) liveJoints.set(j, v);
+        }
+        drawJoysticks();
+      })
+      .catch((e) => {
+        c.lastError = e.message;
+        drawJoysticks();
+      })
+      .finally(() => {
+        c.inFlight = false;
+      });
+  }
+}, 40);
+
+function drawJoysticks() {
+  if (!state?.groups) return;
+  const live = isLive();
+  for (const [side, c] of joyCards) {
+    c.panel.hidden = armMode !== "joy";
+    if (armMode !== "joy") continue;
+    c.pad.classList.toggle("disabled", !live);
+    c.zRail.classList.toggle("disabled", !live);
+    c.yawRail.classList.toggle("disabled", !live);
+    const cur = live ? livePoseFor(side) : connected ? measured(side) : null;
+    if (cur) {
+      c.readout.textContent =
+        `X ${display(cur[0], 0)}  Y ${display(cur[1], 1)}  Z ${display(cur[2], 2)} ${suffix(0)}  ·  ` +
+        `R ${display(cur[3], 3)}  P ${display(cur[4], 4)}  Y ${display(cur[5], 5)} ${suffix(3)}`;
+    } else {
+      c.readout.textContent = "等待位姿反馈…";
+    }
+    const err = c.lastError || liveErrors[side];
+    c.badge.textContent = err
+      ? err.slice(0, 22)
+      : !live
+        ? "请先点「开始控制」"
+        : c.active
+          ? "摇杆实时运动中"
+          : "实时跟随就绪";
+    c.badge.classList.toggle("bad", Boolean(err));
+  }
+}
+
 function drawPoses() {
   if (!state.groups) return;
+  const live = isLive();
   for (const [side, c] of poseCards) {
-    c.panel.hidden = !cartesian;
-    document.querySelector("." + side + " .direct").hidden = cartesian;
-    if (!cartesian) continue;
+    c.panel.hidden = armMode !== "pose";
+    document.querySelector("." + side + " .direct").hidden = armMode !== "joint";
+    if (armMode !== "pose") continue;
     const now = connected ? measured(side) : null,
-      target = drafts.get(side);
-    const disabled = !state.sample || !now || sending;
-    c.reset.disabled = !target || sending;
+      target = live ? livePoseFor(side) : drafts.get(side);
+    const disabled = !(live || state.sample) || !now || sending;
+    c.reset.disabled = (live ? !now : !drafts.get(side)) || sending;
+    const anchor = live && poseAnchors.get(side)?.frame === frameName() ? poseAnchors.get(side).values : now;
     c.fields.forEach(({ line, input, feedback, slider, units }, i) => {
       for (const control of line.querySelectorAll("button,input")) control.disabled = disabled;
       units.textContent = suffix(i);
       feedback.textContent = now ? display(now[i], i) : "—";
       const next = target ? target[i] : now?.[i];
       if (document.activeElement !== input) input.value = Number.isFinite(next) ? display(next, i) : "";
-      line.classList.toggle("edited", !!target && target[i] !== now?.[i]);
+      line.classList.toggle("edited", Boolean(!live && target && target[i] !== now?.[i]));
       slider.hidden = !now;
-      if (now) {
+      if (anchor) {
         const span = i < 3 ? 0.1 : Math.PI / 4;
-        slider.min = now[i] - span;
-        slider.max = now[i] + span;
-        slider.value = Number.isFinite(next) ? next : now[i];
-        slider.style.setProperty("--ratio", ((slider.valueAsNumber - now[i]) / span + 1) * 50 + "%");
+        slider.min = anchor[i] - span;
+        slider.max = anchor[i] + span;
+        if (document.activeElement !== slider) slider.value = Number.isFinite(next) ? next : anchor[i];
+        slider.style.setProperty("--ratio", ((slider.valueAsNumber - anchor[i]) / span + 1) * 50 + "%");
       }
     });
+    if (live) {
+      const err = liveErrors[side];
+      c.badge.textContent = err ? "IK · 受限" : "实时跟随中";
+      c.badge.classList.toggle("bad", Boolean(err));
+      c.details.hidden = true;
+      continue;
+    }
     const result = solution?.result,
       info = result?.arms?.[side];
     c.badge.textContent = !now
@@ -245,15 +670,16 @@ function drawPoses() {
         ),
       );
   }
-  $("frame").disabled = !cartesian || !!drafts.size || sending;
-  for (const id of ["poseMode", "jointMode"])
+  $("frame").disabled = armMode === "joint" || (!live && !!drafts.size) || sending;
+  for (const id of ["poseMode", "joyMode", "jointMode"])
     $(id).disabled =
-      !!drafts.size ||
+      (!live && !!drafts.size) ||
       sending ||
-      sides.some((side) => state.groups[side + "_arm"].some((j) => draft.has(j)));
+      (!live && sides.some((side) => state.groups[side + "_arm"].some((j) => draft.has(j))));
 }
 function scheduleIK() {
   if (
+    isLive() ||
     !drafts.size ||
     !connected ||
     !state.sample ||
@@ -300,12 +726,22 @@ function setupPoses() {
     $("frame").options[0].textContent =
       "头部相机系 cam_head · " + meta.calibrated_at_local.slice(5, 10) + " 标定";
   $("frame").value = meta ? "cam_head" : "arm_base";
-  $("frame").onchange = render;
-  for (const mode of ["poseMode", "jointMode"])
-    $(mode).onclick = () => {
-      cartesian = mode === "poseMode";
-      for (const id of ["poseMode", "jointMode"]) $(id).setAttribute("aria-pressed", String(mode === id));
-      $("jogs").hidden = !cartesian;
+  $("frame").onchange = () => {
+    if (state?.live) {
+      livePoses.clear();
+      poseAnchors.clear();
+      syncLiveMirrors(state);
+    }
+    render();
+  };
+  const modeMap = { poseMode: "pose", joyMode: "joy", jointMode: "joint" };
+  for (const [id, mode] of Object.entries(modeMap))
+    $(id).onclick = () => {
+      zeroAllJoysticks();
+      armMode = mode;
+      for (const k of Object.keys(modeMap)) $(k).setAttribute("aria-pressed", String(k === id));
+      $("jogs").hidden = mode !== "pose";
+      $("joySpeed").hidden = mode !== "joy";
       render();
     };
   for (const id of ["mm", "m"])
@@ -320,6 +756,8 @@ function panels() {
   setupPoses();
   $("panels").replaceChildren();
   rows.clear();
+  poseCards.clear();
+  joyCards.clear();
   for (const side of ["left", "right"]) {
     const card = el("article", "panel " + side);
     const left = side === "left";
@@ -332,7 +770,7 @@ function panels() {
       el("small", "", "27 DOF"),
     );
     const blocks = el("div", "blocks");
-    blocks.append(buildPose(side));
+    blocks.append(buildPose(side), buildJoystick(side));
     for (const part of ["arm", "hand"]) {
       const hand = part === "hand";
       const block = hand ? el("details", "block fingers") : el("div", "block direct");
@@ -360,6 +798,7 @@ function panels() {
 function bounds(name) {
   const lim = state.limits_rad[name];
   if (!lim) return null;
+  if (state.live) return lim;
   const val = state.positions_rad[name],
     step = state.max_step_rad;
   return step ? [Math.max(lim[0], val - step), Math.min(lim[1], val + step)] : lim;
@@ -372,8 +811,9 @@ function drawAxis(name) {
   const { axis, slider, value, track } = rows.get(name);
   const now = state.positions_rad[name],
     b = bounds(name);
-  const changed = draft.has(name),
-    next = changed ? draft.get(name) : now;
+  const live = isLive();
+  const changed = !live && draft.has(name);
+  const next = live ? (liveJoints.get(name) ?? now) : changed ? draft.get(name) : now;
   if (state.mode === "cameras") {
     value.disabled = slider.disabled = true;
     value.placeholder = "—";
@@ -386,7 +826,7 @@ function drawAxis(name) {
     }
   }
   const invalid = !valid(name, next);
-  axis.classList.toggle("changed", changed);
+  axis.classList.toggle("changed", changed || (live && Math.abs(next - now) > 0.005));
   axis.classList.toggle("invalid", invalid);
   axis.title = name + " · 反馈 " + fmt(now) + " " + unit();
   value.disabled = slider.disabled =
@@ -395,7 +835,7 @@ function drawAxis(name) {
     state.mode === "cameras" ||
     state.mode === "monitor" ||
     sending ||
-    Boolean(state.error) ||
+    Boolean(state.error && !live) ||
     state.busy;
   if (document.activeElement !== value) value.value = Number.isFinite(next) ? fmt(next) : "";
   if (!b || b[0] >= b[1]) {
@@ -409,7 +849,7 @@ function drawAxis(name) {
   slider.max = hi;
   value.min = lo * factor;
   value.max = hi * factor;
-  slider.value = Number.isFinite(next) ? next : now;
+  if (document.activeElement !== slider) slider.value = Number.isFinite(next) ? next : now;
   slider.style.setProperty("--ratio", pct(slider.valueAsNumber));
   track.style.setProperty("--now", pct(now));
 }
@@ -435,6 +875,9 @@ function detail() {
 function controls() {
   const invalid = [...draft].find(([j, q]) => !valid(j, q));
   const monitor = state?.mode === "monitor";
+  const live = Boolean(state?.live);
+  const locked = Boolean(state?.locked);
+  const canControl = Boolean(state && !monitor && state.mode !== "cameras");
   const dirty = draft.size + drafts.size;
   const ikError = drafts.size && solution?.result.reason;
   const blocked =
@@ -444,6 +887,17 @@ function controls() {
     !dirty ||
     Boolean(invalid) ||
     (!!drafts.size && !solution?.result.policy_ok);
+  $("unlock").hidden = !locked || !canControl;
+  $("unlock").disabled = !connected || sending || liveBusy;
+  $("liveToggle").hidden = !canControl;
+  $("liveToggle").disabled = !connected || sending || liveBusy || (!live && Boolean(state?.busy));
+  $("liveToggle").textContent = live ? "停止控制" : "开始控制";
+  $("liveToggle").classList.toggle("active", live);
+  $("liveFooterBtn").hidden = !live;
+  $("liveFooterBtn").disabled = !connected || sending || liveBusy;
+  $("liveFooterBtn").classList.toggle("active", live);
+  $("reset").hidden = live;
+  $("apply").hidden = live;
   $("reset").disabled = !dirty || sending;
   $("apply").disabled = blocked;
   $("send").disabled = blocked;
@@ -454,24 +908,29 @@ function controls() {
   }
   $("summary").textContent = sending
     ? "正在等待网关反馈"
-    : monitor
-      ? "只读监视"
-      : dirty
-        ? drafts.size + " 个末端 · " + draft.size + " 个关节待确认"
-        : "未修改目标";
+    : live
+      ? "实时控制中 · 拖动滑块或摇杆即时运动"
+      : monitor
+        ? "只读监视"
+        : dirty
+          ? drafts.size + " 个末端 · " + draft.size + " 个关节待确认"
+          : "待机 · 点击上方「开始控制」进入实时跟随";
+  const liveSideErr = liveErrors.left || liveErrors.right;
   const reason = !connected
     ? outcome || "连接中断，已锁定发送"
-    : state.error || ikError || (invalid ? invalid[0] + " 超出可选范围或输入无效" : "");
+    : state.error || liveSideErr || ikError || (invalid ? invalid[0] + " 超出可选范围或输入无效" : "");
   const msg =
     stopFailure ||
     (failed && outcome) ||
     reason ||
     outcome ||
-    (monitor
-      ? "当前连接不会申请控制权。"
-      : state?.mode === "demo"
-        ? "仅修改离线数据，示例帧不会跟随变化。"
-        : "调整滑块或输入目标值，确认后发送一次。");
+    (live
+      ? "实时伺服已接管，拖动任意滑块或摇杆将平滑跟随；按 Esc 或「停止控制」可随时暂停。"
+      : monitor
+        ? "当前连接不会申请控制权。"
+        : state?.mode === "demo"
+          ? "可点击「开始控制」体验实时滑块与摇杆，或直接单步预览。"
+          : "点击「开始控制」进入实时跟随，或拖动后点击「检查目标」单步下发。");
   $("message").textContent = msg;
   $("message").classList.toggle("error", Boolean(stopFailure || reason || failed));
   $("warn").textContent = reason || "";
@@ -485,7 +944,9 @@ function cameraStatus() {
 }
 function render() {
   if (!state) return;
+  syncLiveMirrors(state);
   drawPoses();
+  drawJoysticks();
   scheduleIK();
   $("mode").className = "badge " + state.mode;
   if (state.mode === "cameras") {
@@ -505,14 +966,18 @@ function render() {
     }
     return;
   }
-  $("mode").textContent = { demo: "离线演示", monitor: "只读监视", control: "允许控制" }[state.mode];
+  $("mode").textContent = state.live
+    ? "实时控制"
+    : { demo: "离线演示", monitor: "只读监视", control: "允许控制" }[state.mode];
   $("status").className = connected && !state.error ? "ok" : "";
   $("status").textContent = !connected
     ? "连接中断"
     : state.error
       ? "反馈异常"
       : state.mode === "demo"
-        ? "演示就绪"
+        ? state.live
+          ? "演示实时中"
+          : "演示就绪"
         : state.robot_id + " · " + Math.round(state.age_s * 1000) + " ms";
   $("connection").textContent =
     state.mode === "demo" ? "OFFLINE · 54 DOF" : "STATOR / " + state.robot_id + " · #" + state.seq;
@@ -609,19 +1074,89 @@ $("send").onclick = async () => {
     render();
   }
 };
+async function toggleLive() {
+  if (!state || liveBusy || sending) return;
+  zeroAllJoysticks();
+  pendingJoints.clear();
+  pendingArms.clear();
+  clearTimeout(liveTimer);
+  liveTimer = null;
+  liveBusy = true;
+  draft.clear();
+  drafts.clear();
+  invalidate();
+  liveErrors = { left: "", right: "" };
+  const stopping = Boolean(state.live);
+  outcome = stopping ? "正在停止实时控制…" : "正在开启实时控制…";
+  failed = false;
+  render();
+  try {
+    const r = await (await request(stopping ? "live/stop" : "live/start", {})).json();
+    state.live = Boolean(r.live);
+    state.locked = Boolean(r.locked);
+    if (!state.locked) stopFailure = "";
+    if (state.live) {
+      state.error = "";
+      state.live_targets_rad = { ...state.positions_rad };
+      state.live_poses_6dof = state.poses_6dof;
+      livePoses.clear();
+      poseAnchors.clear();
+      syncLiveMirrors(state);
+      outcome = "实时控制已开启：拖动滑块或鼠标摇杆即可直接运动。";
+    } else {
+      syncLiveMirrors(state);
+      outcome = "已停止实时控制。";
+    }
+  } catch (e) {
+    failed = true;
+    outcome = (stopping ? "停止实时控制失败：" : "开启实时控制失败：") + e.message;
+  } finally {
+    liveBusy = false;
+    render();
+  }
+}
+$("liveToggle").onclick = toggleLive;
+$("liveFooterBtn").onclick = toggleLive;
+$("unlock").onclick = async () => {
+  if (!state || liveBusy || sending) return;
+  liveBusy = true;
+  outcome = "正在解除锁定…";
+  failed = false;
+  render();
+  try {
+    await request("unlock", {});
+    state.locked = false;
+    state.error = "";
+    stopFailure = "";
+    outcome = "控制已解除锁定。";
+  } catch (e) {
+    failed = true;
+    outcome = "解除锁定失败：" + e.message;
+  } finally {
+    liveBusy = false;
+    render();
+  }
+};
 $("stop").onclick = async () => {
   epoch++;
+  zeroAllJoysticks();
+  pendingJoints.clear();
+  pendingArms.clear();
+  clearTimeout(liveTimer);
+  liveTimer = null;
   draft.clear();
   drafts.clear();
   invalidate();
   state.sample = null;
+  state.live = false;
   failed = false;
   outcome = "正在请求停止";
   render();
   try {
     const r = await (await request("stop", {})).json();
-    if (!r.locked) outcome = "已清除离线草稿。";
-    else if (r.stop_rpc_confirmed) outcome = "网关已确认停止，控制已锁定。";
+    state.locked = Boolean(r.locked);
+    if (!r.locked) outcome = "已停止并清除离线草稿。";
+    else if (r.stop_rpc_confirmed) outcome = "网关已确认停止，控制已锁定（可点击「解除锁定」恢复）。";
     else stopFailure = "界面已锁定，未收到停止确认。请核对设备状态。";
   } catch (e) {
     failed = true;
@@ -695,7 +1230,10 @@ async function frame(v) {
   } else if (state.mode !== "demo") setTimeout(() => frame(v), 350);
 }
 document.addEventListener("keydown", (event) => {
-  if (event.key === "Escape" && (sending || state?.busy) && state?.mode === "control") {
+  if (event.key !== "Escape") return;
+  if (state?.live) {
+    toggleLive();
+  } else if ((sending || state?.busy) && state?.mode === "control") {
     $("stop").click();
   }
 });

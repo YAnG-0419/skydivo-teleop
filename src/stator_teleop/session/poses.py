@@ -158,3 +158,60 @@ class PoseFrames:
             targets_rad=targets,
             deltas_rad={j: v - q[j] for j, v in targets.items()},
         )
+
+    def jog_arm(
+        self,
+        *,
+        side: str,
+        frame: str,
+        dxyz_m: list[float],
+        drpy_rad: list[float],
+        q: dict[str, float],
+        limits: dict[str, tuple[float, float]],
+        max_jump_rad: float = 0.25,
+    ) -> tuple[dict[str, float], dict]:
+        if side not in SIDES:
+            raise ValueError("Expected side 'left' or 'right'")
+        if frame != "arm_base" and not (frame == "cam_head" and self.metadata):
+            raise ValueError("Unknown or uncalibrated frame")
+        if (
+            not isinstance(dxyz_m, list)
+            or len(dxyz_m) != 3
+            or not all(map(finite, dxyz_m))
+        ):
+            raise ValueError("Expected 3 finite numbers in dxyz_m")
+        if (
+            not isinstance(drpy_rad, list)
+            or len(drpy_rad) != 3
+            or not all(map(finite, drpy_rad))
+        ):
+            raise ValueError("Expected 3 finite numbers in drpy_rad")
+        dxyz = np.clip(np.asarray(dxyz_m, dtype=float), -0.025, 0.025)
+        drpy = np.clip(np.asarray(drpy_rad, dtype=float), -0.12, 0.12)
+        names = GROUPS[side + "_arm"]
+        if not all(j in q and j in limits for j in names):
+            raise ValueError(f"Missing {side} feedback or limits")
+        seed = np.array([q[j] for j in names], dtype=float)
+        base, _ = fk_jacobian(seed)
+        if frame == "cam_head":
+            current = np.linalg.inv(self.base_from_camera[side]) @ base
+        else:
+            current = base
+        delta_rot = transform([0.0, 0.0, 0.0], rpy=drpy.tolist())[:3, :3]
+        goal = np.eye(4)
+        goal[:3, 3] = current[:3, 3] + dxyz
+        goal[:3, :3] = delta_rot @ current[:3, :3]
+        if frame == "cam_head":
+            goal = self.base_from_camera[side] @ goal
+        solution, info = solve_ik(goal, seed, [limits[j] for j in names])
+        if not info["reachable"]:
+            return {}, info
+        if float(np.max(np.abs(solution - seed))) > max_jump_rad:
+            info = dict(
+                info,
+                reachable=False,
+                reason=f"IK jump {float(np.max(np.abs(solution - seed))):.4f} > {max_jump_rad} rad",
+            )
+            return {}, info
+        targets = dict(zip(names, solution.tolist(), strict=True))
+        return targets, info

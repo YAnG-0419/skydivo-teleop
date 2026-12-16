@@ -519,3 +519,69 @@ def test_pose_gates(connected):
     with pytest.raises(ValueError):
         ui.move_pose(body)
     assert len(station.moves) == 1
+    assert ui.state()["locked"] is True
+    assert ui.unlock()["locked"] is False
+    assert ui.state()["sample"] is not None
+
+
+def test_live_demo_target_and_jog():
+    ui = demo_console()
+    with pytest.raises(ValueError, match="not active"):
+        ui.live_target({"targets_rad": {FINGER: 0.2}})
+    assert ui.live_start()["live"] is True
+    s = ui.state()
+    assert s["live"] is True and s["sample"] is None
+    res = ui.live_target({"targets_rad": {FINGER: 0.25}})
+    assert res["ok"] is True
+    assert abs(ui.state()["positions_rad"][FINGER] - 0.25) < 1e-9
+    before = ui.state()["poses_6dof"]["cam_head"]["left"]["xyz_m"]
+    jogged = ui.live_jog(
+        {
+            "side": "left",
+            "frame": "cam_head",
+            "dxyz_m": [0.005, 0.0, 0.0],
+            "drpy_rad": [0.0, 0.0, 0.0],
+        }
+    )
+    assert jogged["ok"] is True
+    after = ui.state()["poses_6dof"]["cam_head"]["left"]["xyz_m"]
+    assert abs((after[0] - before[0]) - 0.005) < 2e-4
+    assert ui.live_stop()["live"] is False
+    assert ui.state()["locked"] is False and ui.state()["sample"] is not None
+
+
+def test_live_servo_streaming_and_unlock(connected, monkeypatch):
+    station, sink = connected
+    ui = JointConsole(sink=sink, policy=POLICY)
+    sent_cmds = []
+    started_groups = []
+    monkeypatch.setattr(
+        sink,
+        "start_servo",
+        lambda groups, **kwargs: started_groups.append(tuple(groups)),
+    )
+
+    def fake_send_servo(cmd):
+        sent_cmds.append(cmd)
+        # Apply commanded joints respecting reversed group order in Station.
+        for g, vals in {**cmd.arm_joints, **cmd.hand_joints}.items():
+            for j, v in zip(ui._group_order[g], vals, strict=True):
+                station.q[j] = v
+
+    monkeypatch.setattr(sink, "send_servo", fake_send_servo)
+    assert ui.live_start()["live"] is True
+    assert started_groups == [tuple(GROUPS)]
+    try:
+        ui.live_target({"targets_rad": {FINGER: 0.2}})
+        # Give the 30 Hz servo loop a moment to dispatch at least one command.
+        import time
+
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and abs(station.q[FINGER] - 0.2) > 1e-3:
+            time.sleep(0.02)
+        assert sent_cmds
+        assert abs(station.q[FINGER] - 0.2) < 1e-3
+    finally:
+        stop_res = ui.live_stop()
+    assert stop_res["live"] is False and stop_res["locked"] is False
+    assert not sink.joint_snapshot(tuple(GROUPS)).active_leases

@@ -235,8 +235,13 @@ class Handler(BaseHTTPRequestHandler):
         if not get and self.path in (
             "/api/v1/move",
             "/api/v1/stop",
+            "/api/v1/unlock",
             "/api/v1/ik",
             "/api/v1/move_pose",
+            "/api/v1/live/start",
+            "/api/v1/live/stop",
+            "/api/v1/live/target",
+            "/api/v1/live/jog",
         ):
             if (
                 self.headers.get_content_type() != "application/json"
@@ -278,6 +283,26 @@ class Handler(BaseHTTPRequestHandler):
                 )
             if self.path == "/api/v1/stop" and payload == {}:
                 return self.reply(200, console.stop())
+            if self.path == "/api/v1/unlock" and payload == {}:
+                return self.reply(200, console.unlock())
+            if self.path == "/api/v1/live/start" and payload == {}:
+                return self.reply(200, console.live_start())
+            if self.path == "/api/v1/live/stop" and payload == {}:
+                return self.reply(200, console.live_stop())
+            if (
+                self.path == "/api/v1/live/target"
+                and isinstance(payload, dict)
+                and payload.keys() <= {"targets_rad", "frame", "arms", "hands_rad"}
+                and bool(payload)
+            ):
+                return self.reply(200, console.live_target(payload))
+            if (
+                self.path == "/api/v1/live/jog"
+                and isinstance(payload, dict)
+                and payload.keys() <= {"side", "frame", "dxyz_m", "drpy_rad"}
+                and "side" in payload
+            ):
+                return self.reply(200, console.live_jog(payload))
             if (
                 self.path == "/api/v1/move"
                 and isinstance(payload, dict)
