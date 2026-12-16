@@ -271,6 +271,32 @@ def test_http_auth_and_json():
             assert call("move", payload)[0] == 200
             assert call("move", payload)[0] == 409
             assert call("state")[1]["positions_rad"][FINGER] == 0.12
+            s = call("state")[1]
+            arms = {}
+            for side, key in (("left", "rpy_rad"), ("right", "quat_xyzw")):
+                pose = s["poses_6dof"]["cam_head"][side]
+                pose["xyz_m"][0] += 0.005
+                arms[side] = {"xyz_m": pose["xyz_m"], key: pose[key]}
+            body = dict(frame="cam_head", arms=arms, hands_rad={FINGER: 0.2})
+            assert call("ik", json.dumps(body))[1]["reachable"]
+            assert call("move_pose", json.dumps(body))[0] == 409
+            body["sample"] = s["sample"]
+            raw = json.dumps(body)
+            code, preview = call("ik", raw)
+            assert code == 200 and preview["policy_ok"]
+            assert len(preview["targets_rad"]) == 15
+            assert call("state")[1]["positions_rad"] == s["positions_rad"]
+            bad = json.dumps(
+                body | {"arms": {"left": {"xyz_m": [5, 0, 0], "rpy_rad": [0, 0, 0]}}}
+            )
+            assert not call("ik", bad)[1]["reachable"]
+            assert call("move_pose", bad)[0] == 409
+            assert call("move_pose", raw)[0] == 200
+            assert call("move_pose", raw)[0] == 409
+            assert (
+                call("state")[1]["positions_rad"]
+                == s["positions_rad"] | preview["targets_rad"]
+            )
         finally:
             http.shutdown()
             t.join()
@@ -370,14 +396,18 @@ def test_camera_only_auth_frames_and_no_motion(tmp_path, monkeypatch):
         thread = threading.Thread(target=http.serve_forever, args=(0.01,))
         thread.start()
 
-        def call(path, method="GET", token="test"):
+        def call(path, method="GET", token="test", body=None):
             with closing(
                 HTTPConnection("127.0.0.1", http.server_port, timeout=3)
             ) as conn:
                 conn.request(
                     method,
                     "/api/v1/" + path,
-                    headers={"Authorization": "Bearer " + token},
+                    body=body,
+                    headers={
+                        "Authorization": "Bearer " + token,
+                        "Content-Type": "application/json",
+                    },
                 )
                 res = conn.getresponse()
                 return res.status, res.getheader("X-Frame-Ns"), res.read()
@@ -387,6 +417,49 @@ def test_camera_only_auth_frames_and_no_motion(tmp_path, monkeypatch):
             state = json.loads(call("state")[2])
             assert state["mode"] == "cameras" and state["sample"] is None
             assert "positions_rad" not in state
+            assert call("move_pose", "POST")[0] == 403
+            import time
+
+            from stator_teleop.inputs.observations import Observations
+            from stator_teleop.session.poses import BUNDLED, PoseFrames
+
+            view = Observations(2)
+            owner = object()
+            names = GROUPS["left_arm"]
+            view.accept(
+                dict(
+                    source="left_arm",
+                    names=[j.replace("_fr3v2_", "_fr3_") for j in names],
+                    positions=[backend.q[j] for j in names],
+                    stamp=time.time(),
+                    stamp_basis="franka_host_receive",
+                    units="radian",
+                    measured=True,
+                    payload_bytes=0,
+                ),
+                owner,
+            )
+            http.observations = view
+            http.frames = PoseFrames("observations", BUNDLED)
+            observed = json.loads(call("state")[2])
+            assert observed["sample"] is None
+            for frame, values in observed["poses_6dof"].items():
+                assert values == {
+                    "left": demo_console().state()["poses_6dof"][frame]["left"]
+                }
+            assert call("move_pose", "POST")[0] == 403
+            p = observed["poses_6dof"]["cam_head"]["left"]
+            body = json.dumps(
+                dict(
+                    frame="cam_head",
+                    arms={"left": dict(xyz_m=p["xyz_m"], quat_xyzw=p["quat_xyzw"])},
+                )
+            )
+            code, _, raw = call("ik", "POST", body=body)
+            assert code == 200 and json.loads(raw)["policy_ok"]
+            view.drop(owner)
+            assert call("ik", "POST", body=body)[0] == 409
+            assert not json.loads(call("state")[2])["poses_6dof"]["arm_base"]
             for name in CAMERAS:
                 path = f"cameras/{name}.jpg"
                 assert call(path, token="bad")[0] == 401
@@ -411,3 +484,38 @@ def test_camera_only_cannot_enable_control():
         main(["console", "--image-target", "unused", "--target", "unused"])
     with pytest.raises(SystemExit, match="nonempty"):
         main(["console", "--image-target", ""])
+
+
+def test_pose_gates(connected):
+    station, sink = connected
+    ui = JointConsole(sink=sink, policy=POLICY)
+    s = ui.state()
+    p = s["poses_6dof"]["arm_base"]["left"]
+    target = dict(xyz_m=p["xyz_m"], rpy_rad=p["rpy_rad"])
+    target["xyz_m"][1] += 0.003
+    body = dict(frame="arm_base", sample=s["sample"], arms={"left": target})
+    for bad in (
+        dict(frame="cam_head"),
+        dict(hands_rad={ARM: 0}),
+        dict(arms={"left": target | {"quat_xyzw": [0] * 4}}),
+    ):
+        with pytest.raises(ValueError):
+            ui.move_pose(body | bad)
+    large = body | dict(hands_rad={FINGER: 0.6})
+    preview = ui.ik(large)
+    assert preview["limits_ok"] and not preview["policy_ok"]
+    assert "step" in preview["reason"]
+    assert not ui.ik(body | dict(hands_rad={FINGER: 999}))["limits_ok"]
+    with pytest.raises(ValueError, match="step"):
+        ui.move_pose(large)
+    assert not station.moves
+    result = ui.ik(body)
+    assert result["policy_ok"] and not station.moves
+    ui.move_pose(body)
+    assert station.q == s["positions_rad"] | result["targets_rad"]
+    assert len(station.moves) == 1
+    body["sample"] = ui.state()["sample"]
+    ui.stop()
+    with pytest.raises(ValueError):
+        ui.move_pose(body)
+    assert len(station.moves) == 1

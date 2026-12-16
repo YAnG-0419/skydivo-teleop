@@ -32,6 +32,35 @@ def main() -> None:
             page.locator(".view").first.click()
             expect(page.locator("#zoom")).to_be_visible()
             page.keyboard.press("Escape")
+            expect(page.locator("#frame")).to_have_value("cam_head")
+            page.locator("#m").click()
+            x = float(page.locator("#left-X").input_value())
+            page.locator("#mm").click()
+            assert abs(float(page.locator("#left-X").input_value()) - 1000 * x) < 0.02
+            page.get_by_label("left X 加", exact=True).click()
+            expect(page.locator(".left .ik")).to_contain_text("可达")
+            page.locator(".left .solved summary").click()
+            expect(page.locator(".left .deltaBar span")).to_have_count(7)
+            page.locator("#apply").click()
+            expect(page.locator(".change")).to_have_count(7)
+            expect(page.locator("#changes")).to_contain_text("ΔRoll")
+            page.keyboard.press("Escape")
+            expect(page.locator("#confirm")).to_be_hidden()
+            page.locator("#apply").click()
+            page.locator("#send").click()
+            expect(page.locator("#message")).to_contain_text("已应用")
+            page.locator("#frame").select_option("arm_base")
+            page.locator("#right-Z").fill("9000")
+            expect(page.locator(".right .ik")).to_contain_text("受限")
+            expect(page.locator("#apply")).to_be_disabled()
+            page.locator(".right .cartesian .text").click()
+            page.locator("#jointMode").click()
+            page.locator(".left .fingers summary").click()
+            page.locator(".right .fingers summary").click()
+            assert page.evaluate("document.documentElement.scrollHeight") <= 720
+            assert page.evaluate(
+                "(() => { const p = document.getElementById('panels'); return p.scrollHeight <= p.clientHeight; })()"
+            )
             page.locator("#left_fr3v2_joint1").fill("0.24")
             page.locator("#r_pinky_dip").fill("0.25")
             page.locator("#apply").click()
@@ -101,10 +130,34 @@ def main() -> None:
             page.locator("#pause").click()
             expect(page.locator(".view:enabled")).to_have_count(0)
             expect(page.locator(".frame-error").first).to_contain_text("无效")
+            observed = demo_console().state()
+            started = time.monotonic()
+
+            def telemetry(route):
+                age = time.monotonic() - started
+                route.fulfill(
+                    json=observed
+                    | dict(
+                        mode="cameras",
+                        sample=None,
+                        cameras=sources,
+                        seq=time.monotonic_ns() // 1000,
+                        group_age_s={key: age for key in observed["groups"]},
+                        max_age_s=1.5,
+                    )
+                )
+
+            page.route("**/api/v1/state", telemetry)
+            page.reload()
+            expect(page.locator("#left-X")).to_be_disabled()
+            expect(page.locator("#left-X")).not_to_have_value("")
+            expect(page.locator("#left-X")).to_have_value("")
+            expect(page.locator("#apply")).to_be_hidden()
+            assert page.evaluate("document.documentElement.scrollWidth") <= 390
             assert not errors, errors
             browser.close()
             print(
-                "OK: 54 axes, 3 cameras, zoom, delayed state, mixed move, units, reset, desktop/mobile, preview source switch, resume"
+                "OK: pose IK, rejection, 54 axes, 3 cameras, zoom, delayed state, mixed move, units, reset, desktop/mobile, preview source switch, resume, telemetry expiry"
             )
         finally:
             http.shutdown()

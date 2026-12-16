@@ -80,17 +80,18 @@ function addAxis(parent, name, label) {
     detail();
   };
   function edit(rad) {
+    invalidate();
     draft.set(name, rad);
     outcome = "";
     failed = false;
-    drawAxis(name);
-    controls();
+    render();
   }
   slider.oninput = () => edit(slider.valueAsNumber);
   value.oninput = () => edit(value.valueAsNumber / factor);
   value.onblur = () => drawAxis(name);
   value.onkeydown = (e) => {
     if (e.key === "Escape") {
+      invalidate();
       draft.delete(name);
       value.blur();
       render();
@@ -101,7 +102,222 @@ function addAxis(parent, name, label) {
   parent.append(axis);
 }
 
+const sides = ["left", "right"];
+const dimensions = ["X", "Y", "Z", "Roll", "Pitch", "Yaw"];
+const drafts = new Map(),
+  poseCards = new Map();
+let cartesian = true,
+  lengthScale = 1000,
+  solution = null,
+  timer,
+  revision = 0;
+const frameName = () => $("frame").value;
+const scale = (i) => (i < 3 ? lengthScale : factor);
+const suffix = (i) => (i < 3 ? (lengthScale === 1 ? "m" : "mm") : unit());
+const display = (v, i) => (v * scale(i)).toFixed(scale(i) === 1 ? 5 : 2);
+function measured(side, s = state) {
+  const p = s.poses_6dof?.[frameName()]?.[side];
+  return p && Number.isFinite(s.positions_rad[s.groups[side + "_arm"][0]])
+    ? [...p.xyz_m, ...p.rpy_rad]
+    : null;
+}
+function invalidate() {
+  clearTimeout(timer);
+  timer = null;
+  revision++;
+  solution = null;
+}
+function editPose(side, i, v) {
+  const values = drafts.get(side) || measured(side);
+  values[i] = v;
+  drafts.set(side, values);
+  invalidate();
+  outcome = "";
+  failed = false;
+  render();
+}
+function buildPose(side) {
+  const panel = el("div", "block cartesian");
+  const head = el("div", "subtitle", "fr3_link8");
+  const badge = el("span", "ik", "FK"),
+    reset = el("button", "text", "回到反馈");
+  reset.onclick = () => {
+    drafts.delete(side);
+    invalidate();
+    render();
+  };
+  head.append(badge, reset);
+  panel.append(head);
+  const fields = dimensions.map((name, i) => {
+    const line = el("div", "poseRow");
+    const label = el("label", "", name),
+      feedback = el("span", "feedback"),
+      input = el("input", "target"),
+      slider = el("input", "slider"),
+      units = el("small", "");
+    input.id = side + "-" + name;
+    label.htmlFor = input.id;
+    input.type = "number";
+    input.step = "any";
+    slider.type = "range";
+    slider.step = "any";
+    slider.setAttribute("aria-label", side + " " + name + " 目标滑块");
+    input.oninput = () => editPose(side, i, input.valueAsNumber / scale(i));
+    slider.oninput = () => editPose(side, i, slider.valueAsNumber);
+    input.onkeydown = (e) => {
+      if (e.key === "Escape") editPose(side, i, measured(side)[i]);
+      if (["Escape", "Enter"].includes(e.key)) input.blur();
+    };
+    input.onblur = () => drawPoses();
+    const jog = (direction) => {
+      const button = el("button", "jog", direction < 0 ? "−" : "+");
+      button.setAttribute("aria-label", side + " " + name + " " + (direction < 0 ? "减" : "加"));
+      button.onclick = () => {
+        const step = i < 3 ? Number($("stride").value) / 1000 : (Number($("turn").value) * Math.PI) / 180;
+        const current = drafts.get(side)?.[i];
+        editPose(side, i, (Number.isFinite(current) ? current : measured(side)[i]) + direction * step);
+      };
+      return button;
+    };
+    line.append(label, feedback, slider, jog(-1), input, jog(1), units);
+    panel.append(line);
+    return { line, feedback, input, slider, units };
+  });
+  const details = el("details", "solved"),
+    bar = el("div", "deltaBar");
+  details.append(el("summary", "", "IK · 7 轴目标 / Δ rad"), bar);
+  panel.append(details);
+  poseCards.set(side, { panel, badge, reset, fields, details, bar });
+  return panel;
+}
+function drawPoses() {
+  if (!state.groups) return;
+  for (const [side, c] of poseCards) {
+    c.panel.hidden = !cartesian;
+    document.querySelector("." + side + " .direct").hidden = cartesian;
+    if (!cartesian) continue;
+    const now = connected ? measured(side) : null,
+      target = drafts.get(side);
+    const disabled = !state.sample || !now || sending;
+    c.reset.disabled = !target || sending;
+    c.fields.forEach(({ line, input, feedback, slider, units }, i) => {
+      for (const control of line.querySelectorAll("button,input")) control.disabled = disabled;
+      units.textContent = suffix(i);
+      feedback.textContent = now ? display(now[i], i) : "—";
+      const next = target ? target[i] : now?.[i];
+      if (document.activeElement !== input) input.value = Number.isFinite(next) ? display(next, i) : "";
+      line.classList.toggle("edited", !!target && target[i] !== now?.[i]);
+      slider.hidden = !now;
+      if (now) {
+        const span = i < 3 ? 0.1 : Math.PI / 4;
+        slider.min = now[i] - span;
+        slider.max = now[i] + span;
+        slider.value = Number.isFinite(next) ? next : now[i];
+        slider.style.setProperty("--ratio", ((slider.valueAsNumber - now[i]) / span + 1) * 50 + "%");
+      }
+    });
+    const result = solution?.result,
+      info = result?.arms?.[side];
+    c.badge.textContent = !now
+      ? "等待反馈"
+      : !target
+        ? "FK · 实测"
+        : !result
+          ? "IK · 计算中"
+          : !result.policy_ok
+            ? "IK · 受限"
+            : "可达 · Δ " + info.max_delta_rad.toFixed(4) + " rad";
+    c.badge.classList.toggle("bad", !!target && !!result && !result.policy_ok);
+    c.details.hidden = !info?.reachable || !Object.keys(result.targets_rad).length;
+    if (!c.details.hidden)
+      c.bar.replaceChildren(
+        ...state.groups[side + "_arm"].map((j, i) =>
+          el(
+            "span",
+            "",
+            "J" +
+              (i + 1) +
+              "\n" +
+              result.targets_rad[j].toFixed(4) +
+              "\nΔ" +
+              result.deltas_rad[j].toFixed(4),
+          ),
+        ),
+      );
+  }
+  $("frame").disabled = !cartesian || !!drafts.size || sending;
+  for (const id of ["poseMode", "jointMode"])
+    $(id).disabled =
+      !!drafts.size ||
+      sending ||
+      sides.some((side) => state.groups[side + "_arm"].some((j) => draft.has(j)));
+}
+function scheduleIK() {
+  if (
+    !drafts.size ||
+    !connected ||
+    !state.sample ||
+    sending ||
+    $("confirm").open ||
+    timer != null ||
+    solution?.snapshot === state
+  )
+    return;
+  const rev = revision;
+  timer = setTimeout(async () => {
+    if (!state.sample || $("confirm").open) {
+      timer = null;
+      return;
+    }
+    const snapshot = state;
+    const arms = Object.fromEntries(
+      [...drafts].map(([side, v]) => [side, { xyz_m: v.slice(0, 3), rpy_rad: v.slice(3) }]),
+    );
+    const body = {
+      sample: snapshot.sample,
+      frame: frameName(),
+      arms,
+      hands_rad: Object.fromEntries(draft),
+    };
+    let result;
+    try {
+      result = await (await request("ik", body, 2400)).json();
+    } catch (e) {
+      result = { policy_ok: false, reason: e.message };
+    }
+    if (rev !== revision) return;
+    timer = null;
+    if ($("confirm").open || !state.sample) return;
+    solution = { snapshot, body, result };
+    drawPoses();
+    controls();
+  }, 120);
+}
+function setupPoses() {
+  const meta = state.calibration;
+  $("frame").options[0].disabled = !meta;
+  if (meta)
+    $("frame").options[0].textContent =
+      "头部相机系 cam_head · " + meta.calibrated_at_local.slice(5, 10) + " 标定";
+  $("frame").value = meta ? "cam_head" : "arm_base";
+  $("frame").onchange = render;
+  for (const mode of ["poseMode", "jointMode"])
+    $(mode).onclick = () => {
+      cartesian = mode === "poseMode";
+      for (const id of ["poseMode", "jointMode"]) $(id).setAttribute("aria-pressed", String(mode === id));
+      $("jogs").hidden = !cartesian;
+      render();
+    };
+  for (const id of ["mm", "m"])
+    $(id).onclick = () => {
+      lengthScale = id === "m" ? 1 : 1000;
+      for (const k of ["mm", "m"]) $(k).setAttribute("aria-pressed", String(k === id));
+      render();
+    };
+}
+
 function panels() {
+  setupPoses();
   $("panels").replaceChildren();
   rows.clear();
   for (const side of ["left", "right"]) {
@@ -116,10 +332,11 @@ function panels() {
       el("small", "", "27 DOF"),
     );
     const blocks = el("div", "blocks");
+    blocks.append(buildPose(side));
     for (const part of ["arm", "hand"]) {
       const hand = part === "hand";
-      const block = el("div", "block");
-      const sub = el("div", "subtitle", hand ? "灵巧手" : "机械臂");
+      const block = hand ? el("details", "block fingers") : el("div", "block direct");
+      const sub = el(hand ? "summary" : "div", "subtitle", hand ? "Wuji Hand 2 · 灵巧手" : "机械臂");
       sub.append(el("span", part + "Status", hand ? "20 JOINTS" : "7 JOINTS"));
       const grid = el("div", part);
       const names = state.groups[side + "_" + part];
@@ -173,7 +390,13 @@ function drawAxis(name) {
   axis.classList.toggle("invalid", invalid);
   axis.title = name + " · 反馈 " + fmt(now) + " " + unit();
   value.disabled = slider.disabled =
-    !connected || !b || state.mode === "cameras" || state.mode === "monitor" || sending || Boolean(state.error) || state.busy;
+    !connected ||
+    !b ||
+    state.mode === "cameras" ||
+    state.mode === "monitor" ||
+    sending ||
+    Boolean(state.error) ||
+    state.busy;
   if (document.activeElement !== value) value.value = Number.isFinite(next) ? fmt(next) : "";
   if (!b || b[0] >= b[1]) {
     track.hidden = true;
@@ -203,13 +426,25 @@ function detail() {
     fmt(state.positions_rad[selected]) +
     " " +
     unit() +
-    (state.mode === "cameras" ? "" : b ? "   /   可选 [" + fmt(b[0]) + ", " + fmt(b[1]) + "] " + unit() : "   /   缺少限位");
+    (state.mode === "cameras"
+      ? ""
+      : b
+        ? "   /   可选 [" + fmt(b[0]) + ", " + fmt(b[1]) + "] " + unit()
+        : "   /   缺少限位");
 }
 function controls() {
   const invalid = [...draft].find(([j, q]) => !valid(j, q));
   const monitor = state?.mode === "monitor";
-  const blocked = !connected || !state?.sample || sending || !draft.size || Boolean(invalid);
-  $("reset").disabled = !draft.size || sending;
+  const dirty = draft.size + drafts.size;
+  const ikError = drafts.size && solution?.result.reason;
+  const blocked =
+    !connected ||
+    !state?.sample ||
+    sending ||
+    !dirty ||
+    Boolean(invalid) ||
+    (!!drafts.size && !solution?.result.policy_ok);
+  $("reset").disabled = !dirty || sending;
   $("apply").disabled = blocked;
   $("send").disabled = blocked;
   $("stop").disabled = !state || monitor;
@@ -221,12 +456,12 @@ function controls() {
     ? "正在等待网关反馈"
     : monitor
       ? "只读监视"
-      : draft.size
-        ? draft.size + " 个关节待确认"
+      : dirty
+        ? drafts.size + " 个末端 · " + draft.size + " 个关节待确认"
         : "未修改目标";
   const reason = !connected
     ? outcome || "连接中断，已锁定发送"
-    : state.error || (invalid ? invalid[0] + " 超出可选范围或输入无效" : "");
+    : state.error || ikError || (invalid ? invalid[0] + " 超出可选范围或输入无效" : "");
   const msg =
     stopFailure ||
     (failed && outcome) ||
@@ -250,6 +485,8 @@ function cameraStatus() {
 }
 function render() {
   if (!state) return;
+  drawPoses();
+  scheduleIK();
   $("mode").className = "badge " + state.mode;
   if (state.mode === "cameras") {
     $("mode").textContent = "只读预览";
@@ -290,16 +527,47 @@ for (const u of ["rad", "deg"])
   };
 $("reset").onclick = () => {
   draft.clear();
+  drafts.clear();
+  invalidate();
   outcome = "";
   failed = false;
   render();
 };
 $("apply").onclick = () => {
-  preview = { sample: state.sample, targets_rad: Object.fromEntries(draft) };
+  const solved = drafts.size ? solution : null;
+  const snapshot = solved?.snapshot || state;
+  preview = solved?.body || { sample: state.sample, targets_rad: Object.fromEntries(draft) };
   $("changes").replaceChildren();
-  for (const [j, q] of draft) {
+  if (solved) {
+    $("changes").append(el("strong", "", preview.frame + " · fr3_link8"));
+    for (const [side, v] of drafts) {
+      const now = measured(side, snapshot);
+      $("changes").append(
+        el(
+          "p",
+          "",
+          side +
+            " · " +
+            dimensions
+              .map((key, i) => "Δ" + key + " " + display(v[i] - now[i], i) + " " + suffix(i))
+              .join("  "),
+        ),
+      );
+    }
+  }
+  for (const [j, q] of Object.entries(solved?.result.targets_rad || preview.targets_rad)) {
     const line = el("div", "change", j);
-    line.append(el("strong", "", fmt(state.positions_rad[j]) + " → " + fmt(q) + " " + unit()));
+    line.append(
+      el(
+        "strong",
+        "",
+        fmt(snapshot.positions_rad[j]) +
+          " " +
+          unit() +
+          " → " +
+          (solved ? q + " rad" : fmt(q) + " " + unit()),
+      ),
+    );
     $("changes").append(line);
   }
   const demo = state.mode === "demo";
@@ -314,14 +582,17 @@ $("send").onclick = async () => {
   $("confirm").close();
   const id = ++epoch;
   sending = true;
+  invalidate();
   outcome = "";
   render();
   const command = preview;
   state.sample = null;
   try {
-    const result = await (await request("move", command)).json();
+    const result = await (await request(command.arms ? "move_pose" : "move", command)).json();
     if (id !== epoch) return;
     draft.clear();
+    drafts.clear();
+    invalidate();
     failed = false;
     outcome = result.demo
       ? "已应用到离线演示。"
@@ -341,6 +612,8 @@ $("send").onclick = async () => {
 $("stop").onclick = async () => {
   epoch++;
   draft.clear();
+  drafts.clear();
+  invalidate();
   state.sample = null;
   failed = false;
   outcome = "正在请求停止";
@@ -450,7 +723,10 @@ function cameras() {
     v.meta.hidden = true;
     v.img.onload = () => {
       v.meta.textContent =
-        (demo ? "示例  " : paused ? "已暂停  " : "") + v.img.naturalWidth + " × " + v.img.naturalHeight;
+        (demo ? "示例  " : paused ? "已暂停  " : "● LIVE  ") +
+        v.img.naturalWidth +
+        " × " +
+        v.img.naturalHeight;
       v.meta.hidden = false;
       cameraStatus();
     };
@@ -482,8 +758,16 @@ async function poll() {
     if (id !== epoch) return;
     if (
       state &&
-      (state.robot_id !== data.robot_id || state.mode !== data.mode || Boolean(state.groups) !== Boolean(data.groups) || data.seq <= state.seq)
+      (state.robot_id !== data.robot_id ||
+        state.mode !== data.mode ||
+        Boolean(state.groups) !== Boolean(data.groups) ||
+        data.seq <= state.seq)
     ) {
+      location.reload();
+      return;
+    }
+    if (!data.sample && solution) invalidate();
+    if (state && JSON.stringify(state.calibration) !== JSON.stringify(data.calibration)) {
       location.reload();
       return;
     }
@@ -529,6 +813,8 @@ async function poll() {
     if (id !== epoch) return;
     connected = false;
     draft.clear();
+    drafts.clear();
+    invalidate();
     $("confirm").close();
     outcome = e.message;
     failed = true;
@@ -539,7 +825,10 @@ async function poll() {
     }
   } finally {
     // Superseded replies must never terminate feedback polling.
-    setTimeout(poll, state?.mode === "cameras" ? (state.groups ? 55 : 1000) : state?.mode === "demo" ? 500 : 180);
+    setTimeout(
+      poll,
+      state?.mode === "cameras" ? (state.groups ? 55 : 1000) : state?.mode === "demo" ? 500 : 180,
+    );
   }
 }
 poll();

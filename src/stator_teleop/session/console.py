@@ -2,6 +2,7 @@
 
 from collections import OrderedDict
 from dataclasses import dataclass
+from pathlib import Path
 import secrets
 import threading
 import time
@@ -18,6 +19,7 @@ from stator_teleop.core.console import (
     resolve_targets,
     validate_state,
 )
+from stator_teleop.session.poses import PoseFrames
 from stator_teleop.sink import StatorControlSink
 from stator_teleop.sink.stator.transport import format_fault
 
@@ -99,6 +101,7 @@ class JointConsole:
         sink: StatorControlSink | None = None,
         policy: ControlPolicy | None = None,
         demo: Positions | None = None,
+        calibration: Path | None = None,
     ):
         self.sink, self.policy = sink, policy
         if sink is None:
@@ -118,6 +121,7 @@ class JointConsole:
             self.limits = station_limits(sink, policy)
             self.robot_id = sink.describe_spec().robot_id
             self.mode = "control" if policy else "monitor"
+        self.frames = PoseFrames(self.robot_id, calibration)
         self._lock = threading.Lock()
         self._moving = False
         self._halted = False
@@ -148,6 +152,7 @@ class JointConsole:
             generation = self._generation
         try:
             f = self._read()
+            poses = self.frames.state(f.q)
         except Exception:
             with self._lock:
                 self._samples.clear()
@@ -190,12 +195,41 @@ class JointConsole:
                 limits_rad=self.limits,
                 source_stamp_ns={g: str(t) for g, t in f.ticks.items()},
                 positions_rad=f.q,
+                **poses,
                 age_s=age,
                 busy=self._moving,
                 error=error,
                 max_step_rad=self.policy.max_step_rad if self.policy else None,
                 max_age_s=self.policy.max_age_s if self.policy else None,
             )
+
+    def ik(self, payload: dict) -> dict:
+        sample = payload.get("sample")
+        if sample is None:
+            start = time.monotonic()
+            f = (
+                feedback(self.sink.joint_snapshot(tuple(GROUPS)), start)
+                if self.sink
+                else self._read()
+            )
+        else:
+            with self._lock:
+                f = self._samples.get(sample)
+            if not f:
+                raise ValueError("Invalid or expired sample")
+        if self.policy and (
+            f.faults or f.age + time.monotonic() - f.received > self.policy.max_age_s
+        ):
+            raise ValueError("Faulted or expired feedback")
+        return self.frames.preview(payload, f.q, self.limits, self.policy)
+
+    def move_pose(self, payload: dict) -> dict:
+        if not isinstance(payload.get("sample"), str) or self.mode == "monitor":
+            raise ValueError("Read-only or missing sample")
+        result = self.ik(payload)
+        if not result["policy_ok"]:
+            raise ValueError(result["reason"])
+        return self.move(payload["sample"], result["targets_rad"])
 
     def _check(self, f: Feedback, previous: Feedback) -> None:
         assert self.policy and self.sink

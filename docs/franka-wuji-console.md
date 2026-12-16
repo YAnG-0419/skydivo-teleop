@@ -14,6 +14,26 @@ uv run --frozen stator-teleop console
 - 编辑仅修改本地草稿。选择「检查目标」查看逐轴变化，再确认执行。确认使用打开对话框时的样本。样本过期或姿态发生变化时，返回检查反馈，重新预览。Esc 取消当前输入，执行中按 Esc 请求停止。
 - 左腕、头部、右腕三路 RGB 可点击放大。在线时可以暂停预览。缺图、重复帧或错误会在对应窗口标记，其他相机独立读取。离线使用静态示例帧，关节变化只更新内存中的演示值。
 
+## 6DoF 末端位姿
+
+默认以左右两张卡片显示 FR3 实测值与绝对目标。选择 mm / m 和 deg / rad，输入 XYZ、Roll、Pitch、Yaw，或用滑块和加减按钮点动草稿。首次编辑时固定该侧六个目标值，反馈继续刷新。选择「回到反馈」单独撤销该臂。先撤销或完成臂草稿，再切换坐标系或「7轴 关节直控」。展开任一 Wuji Hand 2 可编辑该侧全部 20 轴，手部和末端可以一起提交。只读模式禁止编辑。
+
+展开 IK 可查看七轴解及相对采样值的变化量。检查窗口列出坐标系、六个分量的变化和实际关节目标。RPY 差值是分量相减，在 ±π 附近可能跨周。IK 以旋转矩阵误差求解。检查和发送使用同一次预览的样本，过期后须重新检查。
+
+| 层次 | 输入与输出 |
+| --- | --- |
+| 运动学 | `mapping/fr3.py` 根据七轴关节角计算基座系下的 `fr3_link8` 和几何雅可比。 |
+| 局部逆解 | 同模块以实测关节角为初值，使用阻尼最小二乘、零空间回拉和关节限位。最多迭代 100 次，位置误差须小于 0.0001 m，旋转误差小于 0.001 rad。 |
+| 命令编排 | `session/poses.py` 转换参考系、检查限位和步长，`JointConsole.move()` 负责单次提交。碰撞、路径规划、时间参数化和实时跟踪留给工作站。 |
+
+**可达仅表示局部数值解满足误差要求。** 点动不是直线轨迹。未验证双臂、手部与环境间的碰撞，也未完成现场停止验收。此功能仅做离线验证。
+
+### 头部相机标定
+
+[2026-09-19 标定](../configs/franka_wuji_car_calibration.yaml) 的 ID 为 `fr3-cam0-eye-to-hand-20260919`，采集于 `2026-09-19T10:52:08+08:00`。头部相机 `cam_head` 序列号 `CP4N5630008Z`，光学系 `camera_color_optical_frame` 在接口中命名为 `cam_head_color_optical_frame`。每侧的 `base_to_camera` 表示相机在该臂基座中的位姿，平移单位 m，四元数 xyzw。使用 `T_cam_eef = inv(T_base_cam) @ T_base_eef`。末端固定为 `fr3_link8`，不叠加 Wuji 安装的绕 X 轴 π 旋转或 TCP 偏移。
+
+离线和工位 ID 为 `car` 的网关默认加载内置文件。其他工位和无法识别工位的独立观测流默认只显示 `arm_base`，即各自的 `left_fr3v2_link0` 或 `right_fr3v2_link0`。可显式传入 `--calibration configs/franka_wuji_car_calibration.yaml`。网关要求文件中的工位 ID 匹配。独立观测流没有工位身份，需自行核对文件、序列号和安装状态。界面显示配置中的标定信息，未从图像验证外参。
+
 ## 只看现场相机
 
 当机械臂或手离线时，控制台可以单独连接已启动的 Stator ImageService。运行以下命令，按实际部署填写图像服务地址。服务和预览端应在同一台主机，远程浏览器仍走上面的 SSH 隧道。
@@ -24,7 +44,7 @@ uv run --frozen stator-teleop console --image-target 127.0.0.1:50052
 
 同样支持私有 Unix 套接字，例如 `--image-target "unix:$XDG_RUNTIME_DIR/stator-rgb/image.sock"`。刷新原页面，输入本次会话令牌。左侧大图是头部，右侧从上到下是左腕、右腕。点击可放大。暂停只冻结当前浏览器中的预览，后台相机仍在采集。关闭页面不会停止驱动。
 
-此模式仅使用 `ListImageSources` 和 `GetImages`。相机须使用下表中的名称。预览不会调用控制网关、申请租约、生成示例关节或在断流时切回示例帧。与 `--target` 和 `--control-config` 互斥。状态接口仅返回 `mode=cameras`、`cameras`、`seq` 和空的 `sample`，两个写入接口均返回 HTTP 403。预览结束后，先停止预览再启动需要独占相机驱动的工作站。
+此模式仅使用 `ListImageSources` 和 `GetImages`。相机须使用下表中的名称。预览不会调用控制网关、申请租约、生成示例关节或在断流时切回示例帧。与 `--target` 和 `--control-config` 互斥。状态接口包含 `mode=cameras`、`cameras`、`seq` 和空的 `sample`，所有写入接口均返回 HTTP 403。预览结束后，先停止预览再启动需要独占相机驱动的工作站。
 
 ### 同时显示实测关节
 
@@ -70,10 +90,12 @@ uv run --frozen stator-teleop console --target "$STATOR_TARGET" --control-config
 | --- | --- |
 | `GET /api/v1/state` | `mode` 为 `demo`、`monitor` 或 `control`。返回 `robot_id`、`groups`、`positions_rad`、`limits_rad`、`cameras`、`seq`、`stamp_ns`、`source_stamp_ns`、`age_s`、`max_step_rad`、`max_age_s`、`busy`、`error`、`sample`。时间戳是各自单调时钟的十进制字符串，不要跨主机直接相减。 |
 | `GET /api/v1/cameras/{name}.jpg` | `cam_wrist_left`、`cam_head` 或 `cam_wrist_right` 的 JPEG。响应头 `X-Frame-Ns` 是采集时间戳或 `demo`。各路独立，无同步保证。 |
+| `POST /api/v1/ik` | 只读求解。可省略 `sample` 使用最新反馈，不生成或消费样本，不申请租约，不执行网关 dry-run。 |
+| `POST /api/v1/move_pose` | 需要 `sample`。从相同样本重新求解并通过现有关节提交路径执行，响应与 `move` 一致。 |
 | `POST /api/v1/move` | JSON 仅含本次 `sample` 与 `targets_rad`。后者为非空的关节名到数值的映射。执行后已有样本失效。控制模式返回 `operation_id`、`worst_joint` 和 `error_rad`。 |
 | `POST /api/v1/stop` | JSON 空对象。返回 `locked` 与 `stop_rpc_confirmed`。只读模式拒绝写入。 |
 
-两个 POST 均要求 `Content-Type: application/json`。收到非 2xx、超时、空样本、故障或忙碌状态时停止提交，检查现场和最新读数。控制台不会排队或重放动作。以下示例仅允许离线演示，修改一侧手指后读回。
+所有 POST 均要求 `Content-Type: application/json`。收到非 2xx、超时、空样本、故障或忙碌状态时停止提交，检查现场和最新读数。控制台不会排队或重放动作。以下示例仅允许离线演示，修改一侧手指后读回。
 
 ```python
 import json
@@ -98,6 +120,34 @@ joint = "r_pinky_dip"
 call("move", {"sample": state["sample"], "targets_rad": {joint: 0.25}})
 print(call("state")["positions_rad"][joint])
 ```
+
+### Skydivo 位姿示例
+
+`state.poses_6dof[frame][side]` 返回 `frame_id`、`eef_frame`、`xyz_m`、`rpy_rad` 与 `quat_xyzw`。`state.calibration` 为标定元数据或 null。只读观测模式仅返回具备新鲜七轴反馈的侧，启用观测套接字后允许无样本 IK。
+
+两种位姿 POST 使用同一请求结构。指定 `frame` 为 `arm_base` 或 `cam_head`，`arms` 允许 `left`、`right` 或两者。每侧提供绝对 `xyz_m` 和一种旋转表示，即固定轴 XYZ 的 `rpy_rad`（Rz Ry Rx）或 `quat_xyzw`。可附加或单独指定按关节名索引的 `hands_rad`。以下示例沿用上面的 `call` 函数，仅用于离线模式。
+
+```python
+state = call("state")
+if state["mode"] != "demo" or not state["sample"]:
+    raise SystemExit("仅可操作离线演示")
+p = state["poses_6dof"]["cam_head"]["left"]
+x, y, z = p["xyz_m"]
+body = {
+    "sample": state["sample"],
+    "frame": "cam_head",
+    "arms": {"left": {"xyz_m": [x + 0.005, y, z], "quat_xyzw": p["quat_xyzw"]}},
+    "hands_rad": {"r_pinky_dip": 0.2},
+}
+preview = call("ik", body)
+print(preview["arms"], preview["targets_rad"], preview["deltas_rad"])
+if preview["reachable"] and preview["policy_ok"]:
+    print(call("move_pose", body))
+else:
+    print(preview["reason"])
+```
+
+`arms[side]` 含 `position_error_m`、`rotation_error_rad`、`max_delta_rad`、`reachable` 和 `reason`。顶层 `limits_ok` 表示整组解通过关节范围检查，`max_step_rad` 为当前策略上限或 null。IK 未收敛或超出策略时，检查 HTTP 200 响应中的 `policy_ok=false` 和 `reason`，不得发送。格式错误、缺少反馈、样本失效或提交被拒绝时可返回 HTTP 409。只读预览成功不授予执行权限。
 
 ## 数据来源与进程边界
 

@@ -21,6 +21,7 @@ from stator_teleop.cli.cmd_inspect import build_tls_settings
 from stator_teleop.core.console import CAMERAS, ControlPolicy, finite
 from stator_teleop.inputs.observations import Observations, listen
 from stator_teleop.session.console import JointConsole
+from stator_teleop.session.poses import PoseFrames
 from stator_teleop.sink import StatorControlSink
 from stator_teleop.sink.stator.images import StatorImages
 
@@ -33,8 +34,10 @@ ASSETS = {
 LOG = logging.getLogger(__name__)
 
 
-def demo_console() -> JointConsole:
-    return JointConsole(demo=json.loads((ROOT / "demo.json").read_text()))
+def demo_console(calibration: Path | None = None) -> JointConsole:
+    return JointConsole(
+        calibration=calibration, demo=json.loads((ROOT / "demo.json").read_text())
+    )
 
 
 class Cameras:
@@ -123,10 +126,14 @@ class ConsoleServer(ThreadingHTTPServer):
         token: str,
         target: str,
         observations: Observations | None = None,
+        calibration: Path | None = None,
     ):
         if observations is not None and console is not None:
             raise ValueError("Observation inputs are preview only")
         self.observations = observations
+        self.frames = (
+            console.frames if console else PoseFrames("observations", calibration)
+        )
         if console is None and not isinstance(cameras.sink, StatorImages):
             raise ValueError("Camera preview requires a live ImageService")
         if (
@@ -202,22 +209,22 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(401, {"error": "Token required"})
         console = self.server.console
         if console is None:
-            if not get:
+            if not get and (self.path != "/api/v1/ik" or not self.server.observations):
                 return self.reply(403, {"error": "Camera preview is read-only"})
             if self.path == "/api/v1/state":
+                obs = (
+                    self.server.observations.state() if self.server.observations else {}
+                )
                 return self.reply(
                     200,
-                    {
-                        "mode": "cameras",
-                        **(
-                            self.server.observations.state()
-                            if self.server.observations
-                            else {}
-                        ),
-                        "cameras": CAMERAS,
-                        "seq": time.monotonic_ns() // 1000,
-                        "sample": None,
-                    },
+                    dict(
+                        mode="cameras",
+                        cameras=CAMERAS,
+                        seq=time.monotonic_ns() // 1000,
+                        sample=None,
+                        **obs,
+                        **self.server.frames.state(obs.get("positions_rad", {})),
+                    ),
                 )
         elif get and self.path == "/api/v1/state":
             return self.reply(200, console.state() | {"cameras": CAMERAS})
@@ -225,7 +232,12 @@ class Handler(BaseHTTPRequestHandler):
             name = self.path.removeprefix("/api/v1/cameras/").removesuffix(".jpg")
             data, stamp = self.server.cameras.frame(name)
             return self.reply(200, data, "image/jpeg", stamp)
-        if not get and self.path in ("/api/v1/move", "/api/v1/stop"):
+        if not get and self.path in (
+            "/api/v1/move",
+            "/api/v1/stop",
+            "/api/v1/ik",
+            "/api/v1/move_pose",
+        ):
             if (
                 self.headers.get_content_type() != "application/json"
                 or self.headers.get("Transfer-Encoding")
@@ -238,6 +250,32 @@ class Handler(BaseHTTPRequestHandler):
             if len(raw) != size:
                 raise ValueError("Incomplete body")
             payload = json.loads(raw, object_pairs_hook=unique_keys)
+            if self.path in ("/api/v1/ik", "/api/v1/move_pose"):
+                if (
+                    not isinstance(payload, dict)
+                    or not payload.keys() <= {"frame", "sample", "arms", "hands_rad"}
+                    or (
+                        payload.get("sample") is not None
+                        and not isinstance(payload["sample"], str)
+                    )
+                ):
+                    raise ValueError("Unexpected pose request schema")
+                if console is None:
+                    if payload.get("sample") is not None:
+                        raise ValueError("Observation preview has no sample")
+                    obs = self.server.observations.state()
+                    return self.reply(
+                        200,
+                        self.server.frames.preview(
+                            payload, obs["positions_rad"], obs["limits_rad"]
+                        ),
+                    )
+                return self.reply(
+                    200,
+                    console.ik(payload)
+                    if self.path == "/api/v1/ik"
+                    else console.move_pose(payload),
+                )
             if self.path == "/api/v1/stop" and payload == {}:
                 return self.reply(200, console.stop())
             if (
@@ -338,7 +376,9 @@ def cmd_console(args: argparse.Namespace) -> int:
                     )
                 )
 
-            console = JointConsole(sink=connect("joints"), policy=policy)
+            console = JointConsole(
+                sink=connect("joints"), policy=policy, calibration=args.calibration
+            )
             video = connect("video")
             if (
                 video.describe_spec().robot_id != console.robot_id
@@ -348,7 +388,7 @@ def cmd_console(args: argparse.Namespace) -> int:
                 raise ValueError("Camera and control station mismatch")
             cameras = Cameras(video)
         else:
-            console, cameras = demo_console(), Cameras(None)
+            console, cameras = demo_console(args.calibration), Cameras(None)
         if token and not os.environ.get("STATOR_CONSOLE_TOKEN"):
             print(f"Session token: {token}", flush=True)
         mode = console.mode if console is not None else "cameras"
@@ -361,7 +401,13 @@ def cmd_console(args: argparse.Namespace) -> int:
         )
         http = stack.enter_context(
             ConsoleServer(
-                args.port, console, cameras, token, target or "demo", observations
+                args.port,
+                console,
+                cameras,
+                token,
+                target or "demo",
+                observations,
+                args.calibration,
             )
         )
         print(

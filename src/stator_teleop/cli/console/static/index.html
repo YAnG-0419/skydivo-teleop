@@ -50,12 +50,36 @@
       </div>
       <div class="section" id="jointHeading">
         <svg><use href="#tune" /></svg>
-        <h2>关节控制</h2>
+        <h2>双臂控制</h2>
         <span id="axes"></span> <span class="grow"></span>
         <div class="legend"><b></b>反馈 <b></b>目标</div>
+        <div class="units" aria-label="长度单位">
+          <button id="mm" aria-pressed="true">mm</button><button id="m" aria-pressed="false">m</button>
+        </div>
         <div class="units" aria-label="角度单位">
           <button id="rad" aria-pressed="true">rad</button
           ><button id="deg" aria-pressed="false">deg</button>
+        </div>
+      </div>
+      <div id="toolbar">
+        <div class="units">
+          <button id="poseMode" aria-pressed="true">6DoF 末端位姿</button
+          ><button id="jointMode" aria-pressed="false">7轴 关节直控</button>
+        </div>
+        <select id="frame" aria-label="参考坐标系">
+          <option value="cam_head">头部相机系 cam_head</option>
+          <option value="arm_base">各自基座系 arm_base</option>
+        </select>
+        <div id="jogs">
+          点动步长
+          <select id="stride" aria-label="平移步长">
+            <option value="5">5 mm</option>
+            <option value="20">20 mm</option>
+          </select>
+          <select id="turn" aria-label="角步长">
+            <option value="2">2°</option>
+            <option value="10">10°</option>
+          </select>
         </div>
       </div>
       <div id="panels"></div>
@@ -78,7 +102,7 @@
       </div>
     </footer>
     <dialog id="confirm">
-      <h2 id="confirmTitle">检查关节目标</h2>
+      <h2 id="confirmTitle">检查目标</h2>
       <p id="note"></p>
       <div id="changes"></div>
       <p id="warn" role="alert"></p>
@@ -90,13 +114,11 @@
       <h2>工作站访问令牌</h2>
       <p>输入启动控制台时设置或生成的令牌。</p>
       <form id="auth">
-        <input
-          id="token"
-          type="password"
-          autocomplete="off"
-          required
-          placeholder="Session token"
-        /><button class="primary">连接</button>
+        <input id="token" type="password" autocomplete="off" required placeholder="Session token" /><button
+          class="primary"
+        >
+          连接
+        </button>
       </form>
       <p id="authError" role="alert"></p>
     </dialog>

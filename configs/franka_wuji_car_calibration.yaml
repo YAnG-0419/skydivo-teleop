@@ -1,0 +1,23 @@
+calibration_id: fr3-cam0-eye-to-hand-20260919
+calibrated_at_local: "2026-09-19T10:52:08+08:00"
+robot_id: car
+camera:
+  semantic: head
+  name: cam_head
+  serial: CP4N5630008Z
+  optical_frame: camera_color_optical_frame
+  frame_id: cam_head_color_optical_frame
+stored_transform: base_to_camera
+translation_unit: meter
+quaternion_order: xyzw
+eef_frame: fr3_link8
+# T_cam_eef = inv(T_base_cam) @ T_base_eef
+arms:
+  left:
+    base_to_camera:
+      translation_xyz_m: [-0.247674, -0.2132, 0.109807]
+      quaternion_xyzw: [0.411099, 0.0373179, -0.256108, 0.874079]
+  right:
+    base_to_camera:
+      translation_xyz_m: [-0.274855, 0.239778, 0.0814419]
+      quaternion_xyzw: [0.807085, -0.0938607, 0.477958, -0.333708]

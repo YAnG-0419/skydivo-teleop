@@ -394,7 +394,7 @@ dialog p {
   align-items: center;
   height: 17px;
 }
-.track input {
+:is(.track, .poseRow) input[type="range"] {
   width: 100%;
   margin: 0;
   height: 5px;
@@ -403,10 +403,10 @@ dialog p {
   cursor: pointer;
   background: linear-gradient(90deg, var(--accent) var(--ratio, 0%), #e3e9f1 var(--ratio, 0%));
 }
-.track input:disabled {
+:is(.track, .poseRow) input[type="range"]:disabled {
   cursor: default;
 }
-.track input::-webkit-slider-thumb {
+:is(.track, .poseRow) input[type="range"]::-webkit-slider-thumb {
   appearance: none;
   width: 12px;
   height: 12px;
@@ -415,7 +415,7 @@ dialog p {
   border-radius: 50%;
   box-shadow: 0 0 0 1px #0001;
 }
-.track input::-moz-range-thumb {
+:is(.track, .poseRow) input[type="range"]::-moz-range-thumb {
   height: 8px;
   width: 8px;
   background: white;
@@ -802,5 +802,406 @@ dialog p {
   }
   .preview .head {
     grid-area: 1 / 1 / 3 / 2;
+  }
+}
+
+/* Cartesian controls and fold-out hand banks */
+#toolbar,
+#jogs,
+.poseRow {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+#toolbar {
+  flex-wrap: wrap;
+  margin: 0 0 12px;
+}
+#toolbar .units {
+  margin: 0;
+}
+#toolbar .units button {
+  padding: 8px 13px;
+}
+select {
+  background: white;
+  border: 1px solid #cfd9e8;
+  border-radius: 7px;
+  color: #31445e;
+  font-size: 13px;
+  padding: 7px;
+}
+#jogs {
+  margin-left: auto;
+  font-size: 12px;
+  color: var(--muted);
+}
+.preview #toolbar,
+.telemetry #jogs {
+  display: none;
+}
+.blocks {
+  display: block;
+  padding-bottom: 0;
+}
+.blocks .block + .block {
+  border: none;
+  margin: 0;
+  padding-top: 0;
+}
+.blocks .fingers {
+  border-top: 1px solid var(--line) !important;
+  margin-top: 12px !important;
+}
+summary {
+  cursor: pointer;
+}
+.fingers summary {
+  margin: 0;
+  padding: 12px 0;
+}
+.fingers summary::before {
+  content: "＋";
+  color: var(--accent);
+  margin-right: 7px;
+}
+.fingers[open] summary::before {
+  content: "−";
+}
+.fingers summary span {
+  margin-left: auto;
+}
+.fingers[open] {
+  padding-bottom: 12px;
+}
+.cartesian .subtitle {
+  font: 600 12px var(--mono);
+  color: var(--muted);
+  margin-bottom: 4px;
+}
+.cartesian .text {
+  font-size: 12px;
+  padding: 4px;
+}
+.ik {
+  color: #087665;
+  background: #e8f7f2;
+  padding: 4px 8px;
+  border-radius: 6px;
+}
+.ik.bad {
+  background: #fff0e4;
+  color: #a34912;
+}
+.poseRow {
+  min-height: 35px;
+  font: 12px var(--mono);
+}
+.poseRow:nth-child(5) {
+  border-top: 1px dashed var(--line);
+  margin-top: 5px;
+  padding-top: 5px;
+}
+.poseRow label {
+  width: 40px;
+  font-weight: bold;
+}
+.poseRow small {
+  width: 22px;
+  color: var(--muted);
+}
+.feedback {
+  width: 72px;
+  text-align: right;
+  color: #50647f;
+}
+.poseRow input.slider[type="range"] {
+  flex: 1;
+  width: 0;
+  min-width: 0;
+  margin: 0 10px;
+}
+.target {
+  width: 86px;
+  padding: 6px 2px;
+  font: 600 13px var(--mono);
+  text-align: center;
+  appearance: textfield;
+  border-radius: 6px;
+  border: 1px solid #dce4ef;
+}
+.target::-webkit-inner-spin-button {
+  appearance: none;
+}
+.edited .target {
+  color: var(--accent);
+  background: #eef6ff;
+  border-color: var(--accent);
+}
+.jog {
+  height: 28px;
+  width: 30px;
+  padding: 0;
+  font: 17px var(--mono);
+  color: var(--accent);
+}
+.solved {
+  color: var(--muted);
+  font: 12px var(--mono);
+  padding-top: 8px;
+}
+.deltaBar {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(59px, 1fr));
+  gap: 4px;
+  margin-top: 7px;
+}
+.deltaBar span {
+  white-space: pre;
+  text-align: center;
+  background: #f4f7fb;
+  border-radius: 6px;
+  padding: 5px 0;
+  line-height: 1.6;
+  font-size: 11px;
+}
+@media (min-width: 960px) {
+  #panels {
+    grid-template-columns: 1fr 1fr;
+  }
+}
+@media (max-width: 540px) {
+  #jointHeading {
+    flex-wrap: wrap;
+  }
+  #axes {
+    display: none;
+  }
+  #jogs {
+    margin: 0;
+  }
+  .poseRow {
+    gap: 4px;
+    flex-wrap: wrap;
+    margin-top: 7px;
+  }
+  .poseRow input.slider[type="range"] {
+    order: 1;
+    flex-basis: 100%;
+    margin: 7px 0;
+  }
+  .feedback {
+    margin-right: auto;
+  }
+  .poseRow label {
+    width: 36px;
+  }
+  .target {
+    width: 72px;
+    font-size: 12px;
+  }
+  .poseRow small {
+    width: 17px;
+  }
+}
+.cartesian .text:disabled {
+  visibility: visible;
+}
+#confirm {
+  width: min(610px, 94vw);
+}
+.change strong {
+  overflow-wrap: anywhere;
+}
+@media (min-width: 960px) and (min-height: 600px) {
+  html,
+  body {
+    height: 100dvh;
+    overflow: hidden;
+  }
+  body {
+    display: flex;
+    flex-direction: column;
+  }
+  .wrap {
+    width: min(1720px, 97%);
+  }
+  header,
+  footer {
+    flex: none;
+  }
+  header .wrap {
+    height: 44px;
+  }
+  footer {
+    position: static;
+  }
+  footer .wrap {
+    min-height: 48px;
+    padding: 5px 0;
+  }
+  main {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    padding: 5px 0 6px;
+    overflow: hidden;
+  }
+  .section {
+    flex: none;
+    margin: 0;
+    gap: 8px;
+  }
+  #videos {
+    flex: 1 1 0;
+    min-height: 112px;
+    max-height: 34vh;
+    gap: 12px;
+  }
+  body:not(.preview) .view {
+    height: 100%;
+    min-height: 0;
+  }
+  .preview #videos {
+    max-height: none;
+    grid-template-columns: 2.4fr 1fr;
+    grid-template-rows: 1fr 1fr;
+  }
+  .preview .view {
+    height: 100%;
+  }
+  #toolbar {
+    flex: none;
+    margin: 0;
+    gap: 8px;
+  }
+  #toolbar .units button {
+    padding: 5px 11px;
+  }
+  select {
+    font-size: 12px;
+    padding: 5px 8px;
+  }
+  #panels {
+    flex: 0 1 auto;
+    min-height: 0;
+    gap: 12px;
+    overflow-y: auto;
+  }
+  .panelhead {
+    padding: 7px 13px;
+  }
+  .blocks {
+    padding: 8px 0 0;
+  }
+  .block {
+    padding: 0 12px;
+  }
+  .poseRow {
+    min-height: 30px;
+  }
+  .target {
+    padding: 4px 2px;
+  }
+  .jog {
+    height: 25px;
+    width: 26px;
+    font-size: 15px;
+  }
+  .solved {
+    padding-top: 5px;
+  }
+  .deltaBar {
+    grid-template-columns: repeat(7, minmax(0, 1fr));
+    gap: 3px;
+    margin-top: 4px;
+  }
+  .deltaBar span {
+    font-size: 10px;
+    line-height: 1.35;
+    padding: 3px 0;
+  }
+  .arm,
+  .hand {
+    height: 196px;
+    gap: 3px;
+  }
+  .blocks .fingers {
+    margin-top: 6px !important;
+  }
+  .fingers summary {
+    padding: 7px 0;
+  }
+  .fingers[open] {
+    padding-bottom: 8px;
+  }
+  .details {
+    flex: none;
+    margin: 0 1px;
+  }
+}
+@media (min-width: 1120px) and (min-height: 600px) {
+  .blocks:has(.fingers[open]) {
+    display: grid;
+    grid-template-columns: minmax(0, 56fr) minmax(0, 44fr);
+    align-items: start;
+    padding: 8px 0;
+  }
+  .blocks:has(.fingers[open]) > .block {
+    padding: 0 10px;
+  }
+  .blocks:has(.fingers[open]) .fingers[open] {
+    border-top: none !important;
+    margin-top: 0 !important;
+    border-left: 1px solid var(--line) !important;
+    padding: 0 10px;
+  }
+  .blocks:has(.fingers[open]) .fingers[open] summary {
+    padding: 0 0 6px;
+    font-size: 12px;
+  }
+  .blocks:has(.fingers[open]) .poseRow {
+    gap: 4px;
+    min-height: 28px;
+    font-size: 11px;
+  }
+  .blocks:has(.fingers[open]) .poseRow label {
+    width: 32px;
+  }
+  .blocks:has(.fingers[open]) .feedback {
+    width: 50px;
+  }
+  .blocks:has(.fingers[open]) .poseRow input.slider[type="range"] {
+    margin: 0 3px;
+    min-width: 34px;
+  }
+  .blocks:has(.fingers[open]) .jog {
+    width: 22px;
+    height: 24px;
+    font-size: 14px;
+  }
+  .blocks:has(.fingers[open]) .target {
+    width: 64px;
+    padding: 3px 2px;
+    font-size: 12px;
+  }
+  .blocks:has(.fingers[open]) .poseRow small {
+    width: 20px;
+  }
+  .blocks:has(.fingers[open]) .hand {
+    height: 196px;
+    grid-template-columns: 30px repeat(4, minmax(0, 1fr));
+    grid-template-rows: 14px repeat(5, 1fr);
+    column-gap: 4px;
+    row-gap: 3px;
+  }
+  .blocks:has(.fingers[open]) .finger {
+    font-size: 11px;
+  }
+  .blocks:has(.fingers[open]) .hand .value {
+    font-size: 11px;
+    padding: 2px 0;
   }
 }
