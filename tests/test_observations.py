@@ -95,3 +95,15 @@ def test_no_control_with_observations():
         main(
             ["console", "--observation-socket", "/tmp/fake", "--target", "unreachable"]
         )
+
+
+def test_stale_socket_does_not_own_group(monkeypatch):
+    view = Observations(1)
+    old, fresh = object(), object()
+    view.accept(record("left_arm") | {"stamp": time.time() - 3}, old)
+    view.accept(record("left_arm"), fresh)
+    later = time.monotonic() + 2
+    monkeypatch.setattr(time, "monotonic", lambda: later)
+    view.accept(record("left_arm"), old)
+    view.drop(fresh)
+    assert len(view.state()["positions_rad"]) == 7

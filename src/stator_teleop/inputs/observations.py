@@ -56,12 +56,18 @@ class Observations:
             raise ValueError(f"{group}: invalid measured joint record")
         positions = {mapping[j]: v for j, v in zip(names, q, strict=True)}
         with self.lock:
-            if stamp > time.time() + self.max_age_s:
+            wall, now = time.time(), time.monotonic()
+            if wall - stamp > self.max_age_s:
+                return  # Old queued records cannot claim a group or refresh its age.
+            if stamp > wall + self.max_age_s:
                 raise ValueError(f"{group}: observation clock ahead of host")
             old = self.groups.get(group)
-            if old and (old[0] is not owner or stamp <= old[1]):
+            if old and (
+                (old[0] is not owner and now - old[2] <= self.max_age_s)
+                or stamp <= old[1]
+            ):
                 raise ValueError(f"{group}: conflicting source or non-advancing clock")
-            self.groups[group] = (owner, stamp, time.monotonic(), positions)
+            self.groups[group] = (owner, stamp, now, positions)
 
     def drop(self, owner):
         with self.lock:
