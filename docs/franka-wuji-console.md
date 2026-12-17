@@ -14,6 +14,14 @@ uv run --frozen stator-teleop console
 - 编辑仅修改本地草稿。选择「检查目标」查看逐轴变化，再确认执行。确认使用打开对话框时的样本。样本过期或姿态发生变化时，返回检查反馈，重新预览。Esc 取消当前输入，执行中按 Esc 请求停止。
 - 左腕、头部、右腕三路 RGB 可点击放大。在线时可以暂停预览。缺图、重复帧或错误会在对应窗口标记，其他相机独立读取。离线使用静态示例帧，关节变化只更新内存中的演示值。
 
+## 三路视频与网络
+
+在控制台主机上运行 `uv run --frozen --extra webrtc stator-teleop console` 可启用 WebRTC。配合下文的 `--image-target`、`--target` 或控制参数使用时，视频仍为只读。只用 HTTP JPEG 时可加 `--no-webrtc`，未安装可选依赖时也会自动使用 JPEG。
+
+- 浏览器通过原有的回环 HTTP 地址和 SSH 隧道交换 SDP。视频使用局域网或 Tailscale 的主机 ICE 候选地址，浏览器与控制台主机之间须允许双向 UDP 动态端口通信。无需外部 STUN 或 TURN。仅转发 TCP 8787 即可使用 JPEG。
+- 每个页面只建立一个连接，按左腕、头部、右腕顺序接收视频，优先 H.264，兼容 VP8。放大视图复用同一条流。控制台最多同时接入 6 个 WebRTC 对端。协商失败、约 3.5 秒未连通或连接中断时自动切换到 HTTP JPEG，约 10 秒后重试 WebRTC。
+- 每路独立采集，在线最多约 30 帧/秒，演示模式以约 5 帧/秒发送静态图。所有查看者共享最新图像，每帧按需编码一次 JPEG。JPEG 短时请求失败时暂留上一帧并约每 200 毫秒重试，持续失败时清空并标记错误。暂停只冻结本页画面。
+
 ## 6DoF 末端位姿
 
 默认以左右两张卡片显示 FR3 实测值与绝对目标。选择 mm / m 和 deg / rad，输入 XYZ、Roll、Pitch、Yaw，或用滑块和加减按钮点动草稿。首次编辑时固定该侧六个目标值，反馈继续刷新。选择「回到反馈」单独撤销该臂。先撤销或完成臂草稿，再切换坐标系或「7轴 关节直控」。展开任一 Wuji Hand 2 可编辑该侧全部 20 轴，手部和末端可以一起提交。只读模式禁止编辑。
@@ -44,7 +52,7 @@ uv run --frozen stator-teleop console --image-target 127.0.0.1:50052
 
 同样支持私有 Unix 套接字，例如 `--image-target "unix:$XDG_RUNTIME_DIR/stator-rgb/image.sock"`。刷新原页面，输入本次会话令牌。左侧大图是头部，右侧从上到下是左腕、右腕。点击可放大。暂停只冻结当前浏览器中的预览，后台相机仍在采集。关闭页面不会停止驱动。
 
-此模式仅使用 `ListImageSources` 和 `GetImages`。相机须使用下表中的名称。预览不会调用控制网关、申请租约、生成示例关节或在断流时切回示例帧。与 `--target` 和 `--control-config` 互斥。状态接口包含 `mode=cameras`、`cameras`、`seq` 和空的 `sample`，所有写入接口均返回 HTTP 403。预览结束后，先停止预览再启动需要独占相机驱动的工作站。
+此模式仅使用 `ListImageSources` 和 `GetImages`。相机须使用下表中的名称。预览不会调用控制网关、申请租约、生成示例关节或在断流时切回示例帧。与 `--target` 和 `--control-config` 互斥。状态接口包含 `mode=cameras`、`cameras`、`seq` 和空的 `sample`，运动写入接口均返回 HTTP 403，允许只读视频协商。预览结束后，先停止预览再启动需要独占相机驱动的工作站。
 
 ### 同时显示实测关节
 
@@ -60,7 +68,7 @@ uv run --frozen stator-teleop console --image-target 127.0.0.1:50052
 uv run --frozen stator-teleop console --target 127.0.0.1:50051 --port 8788
 ```
 
-连接模式下每次启动生成访问令牌，在终端查看并输入浏览器。也可通过环境变量 `STATOR_CONSOLE_TOKEN` 提供至少 24 个无空格的随机可打印 ASCII 字符。令牌仅保留在页面内存中。支持项目现有的 TLS 参数。浏览器只连接本机 HTTP 服务，gRPC 由运行控制台的主机发起。
+连接模式下每次启动生成访问令牌，在终端查看并输入浏览器。也可通过环境变量 `STATOR_CONSOLE_TOKEN` 提供至少 24 个无空格的随机可打印 ASCII 字符。令牌仅保留在页面内存中。支持项目现有的 TLS 参数。浏览器通过本机 HTTP 服务访问控制接口，gRPC 由运行控制台的主机发起。
 
 **允许写入需要显式提供 `--target` 和 `--control-config`。** 控制配置是本机 JSON 文件，以下五项全部必填。参数由工位负责人根据已验证的调试工况给定。不要用测试中的数值驱动真机。
 
@@ -88,12 +96,21 @@ uv run --frozen stator-teleop console --target "$STATOR_TARGET" --control-config
 
 | 方法与路径 | 约定 |
 | --- | --- |
-| `GET /api/v1/state` | `mode` 为 `demo`、`monitor` 或 `control`。返回 `robot_id`、`groups`、`positions_rad`、`limits_rad`、`cameras`、`seq`、`stamp_ns`、`source_stamp_ns`、`age_s`、`max_step_rad`、`max_age_s`、`busy`、`error`、`sample`。时间戳是各自单调时钟的十进制字符串，不要跨主机直接相减。 |
+| `POST /api/v1/webrtc/offer` | 各模式均可提交含 3 条只收视频轨的 `{type: "offer", sdp}`，返回 `{type: "answer", sdp, tracks}`。不可用时返回 503。 |
+| `GET /api/v1/state` | 各模式均含 `webrtc_available` 和 `camera_status`，按相机名列出 `ok`、`width`、`height`、`stamp_ns`、`age_s`、`error`。除只读相机预览外，`mode` 为 `demo`、`monitor` 或 `control`。返回 `robot_id`、`groups`、`positions_rad`、`limits_rad`、`cameras`、`seq`、`stamp_ns`、`source_stamp_ns`、`age_s`、`max_step_rad`、`max_age_s`、`busy`、`error`、`sample`。时间戳是各自单调时钟的十进制字符串，不要跨主机直接相减。 |
 | `GET /api/v1/cameras/{name}.jpg` | `cam_wrist_left`、`cam_head` 或 `cam_wrist_right` 的 JPEG。响应头 `X-Frame-Ns` 是采集时间戳或 `demo`。各路独立，无同步保证。 |
 | `POST /api/v1/ik` | 只读求解。可省略 `sample` 使用最新反馈，不生成或消费样本，不申请租约，不执行网关 dry-run。 |
 | `POST /api/v1/move_pose` | 需要 `sample`。从相同样本重新求解并通过现有关节提交路径执行，响应与 `move` 一致。 |
 | `POST /api/v1/move` | JSON 仅含本次 `sample` 与 `targets_rad`。后者为非空的关节名到数值的映射。执行后已有样本失效。控制模式返回 `operation_id`、`worst_joint` 和 `error_rad`。 |
-| `POST /api/v1/stop` | JSON 空对象。返回 `locked` 与 `stop_rpc_confirmed`。只读模式拒绝写入。 |
+| `POST /api/v1/live/start` | JSON 空对象。核对无故障反馈后零跳变开启 30 Hz 限速实时伺服（`live=true`，并自动解除既有锁定）。 |
+| `POST /api/v1/live/stop` | JSON 空对象。停止实时伺服并释放租约，不永久锁死。 |
+| `POST /api/v1/live/target` | 实时模式下直接更新 `targets_rad` 或 `{frame, arms, hands_rad}`，后台 30 Hz 平滑限速跟随。 |
+| `POST /api/v1/live/jog` | 实时模式下按 `{side, frame, dxyz_m, drpy_rad}` 做 6DoF 增量摇杆点动（供鼠标摇杆与外部遥操调用）。 |
+| `POST /api/v1/unlock` | JSON 空对象。在核对实时反馈无故障且在限位内后解除控制锁定（`locked=false`）。 |
+| `GET /api/v1/hand_presets` | 返回持久化保存的 Wuji 手形预设列表（含 `id`、`name`、`note`、`side`、`joints_rad`、`updated_at`）。可用 `--hand-presets` 指定 JSON 路径。 |
+| `POST /api/v1/hand_presets` | 新建或按 `id` 更新手形预设（支持 `left` / `right` / `any` / `both`，保存前校验全部关节上下限）。 |
+| `DELETE /api/v1/hand_presets/{id}` | 删除指定手形预设。 |
+| `POST /api/v1/stop` | JSON 空对象。立即停止实时伺服或离散动作并撤销租约，返回 `locked` 与 `stop_rpc_confirmed`。只读模式拒绝写入。 |
 
 所有 POST 均要求 `Content-Type: application/json`。收到非 2xx、超时、空样本、故障或忙碌状态时停止提交，检查现场和最新读数。控制台不会排队或重放动作。以下示例仅允许离线演示，修改一侧手指后读回。
 
@@ -153,8 +170,8 @@ else:
 
 | 进程 | 负责内容 |
 | --- | --- |
-| 浏览器 | 草稿、确认、显示。串行轮询状态，三路相机各自最多约 10 次请求每秒，按需丢弃旧帧。 |
-| `stator-teleop console` | 非实时 HTTP 和离散 gRPC 请求。图像使用独立的只读 Stator 连接，每路只允许一个在途请求。无 ROS、厂商控制循环或执行器总线。 |
+| 浏览器 | 草稿、确认、显示。串行轮询状态，WebRTC 接收三路视频，回退时各路串行请求最新 JPEG。 |
+| `stator-teleop console` | 非实时 HTTP、可选 WebRTC 和离散 gRPC 请求。图像使用独立的只读 Stator 连接，每路一个后台采集线程。无 ROS、厂商控制循环或执行器总线。 |
 | 工作站的 `stator_control_server`、`stator_image_server`、机器人控制器和驱动 | 控制网关处理租约和 PTP，图像网关处理 RGB。实时周期、调度预算与看门狗由工作站管理。控制台不设定其控制频率或抖动预算。 |
 
 关节命名来自 [Franka-Wuji 配置](../src/stator_teleop/core/profiles.py)。`car` 的关节限位来自 `stator-workcell` 版本 `4c9d48a`，使用 `dual_fr3.urdf.xacro left_hand:=wuji right_hand:=wuji` 展开，双臂双手共 54 轴。当 Describe 未返回上下限时，仅对 `car` 使用核对过的 URDF 范围。网关有上下限时取交集。其他工位缺少范围则禁止进入控制模式。旧版 `car` 的 `cam0/1/2` 分别映射到头部、左腕、右腕。

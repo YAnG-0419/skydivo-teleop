@@ -4,9 +4,42 @@ Zero-ROS human teleoperation, input retargeting, and operator interaction layer 
 
 `stator-teleop` runs on the operator host (Linux/macOS) as a pure-Python `uv` package and communicates with any `stator_control_server` workcell (physical robot or MuJoCo simulation) strictly over `stator.api.v1` gRPC.
 
-## Franka-Wuji browser console
+## Franka-Wuji Browser Console (Skydivo-Ready)
 
-Run `uv run --frozen stator-teleop console` and open `http://127.0.0.1:8787/` for the offline 54-axis demo. Add `--target 127.0.0.1:50051` for read-only joint feedback and three RGB cameras. See the [operator guide and Skydivo HTTP API](docs/franka-wuji-console.md) for SSH access, station configuration, and explicit control mode.
+Single-window 54-DOF workstation for dual Franka FR3 arms + dual Wuji Hand 2 hands + three RGB cameras (`cam_head`, `cam_wrist_left`, `cam_wrist_right`):
+
+- **Dual-arm 6DoF & 7-axis control**: Calibrated `cam_head` (`fr3-cam0-eye-to-hand-20260919`, [configs/franka_wuji_car_calibration.yaml](configs/franka_wuji_car_calibration.yaml)) and `arm_base` FK/IK ([mapping/fr3.py](src/stator_teleop/mapping/fr3.py)), discrete check-before-move, **one-click real-time 30 Hz servo (`开始控制`)**, and **2D + Z + Yaw mouse joystick** control.
+- **Persistent Wuji hand presets**: Save, annotate with remarks, manage, and apply 20-DOF / 40-DOF / bilateral hand poses via UI or `/api/v1/hand_presets` ([session/hand_presets.py](src/stator_teleop/session/hand_presets.py)).
+- **Low-latency 3-camera WebRTC**: Optional `[webrtc]` transport ([cli/console/webrtc.py](src/stator_teleop/cli/console/webrtc.py)) multiplexing all three cameras over a single `RTCPeerConnection` (H.264/VP8, zero-bandwidth zoom reuse) with shared background frame caching and automatic HTTP JPEG fallback.
+- **Skydivo versioned HTTP API**: `/api/v1/state`, `/api/v1/ik`, `/api/v1/move`, `/api/v1/move_pose`, `/api/v1/live/{start,stop,target,jog}`, `/api/v1/unlock`, `/api/v1/stop`, `/api/v1/hand_presets`, and `/api/v1/webrtc/offer`.
+
+```bash
+# Offline demo (with WebRTC):
+uv sync --frozen --extra webrtc
+uv run --frozen --extra webrtc stator-teleop console
+
+# Connected live control station:
+uv run --frozen --extra webrtc stator-teleop console \
+  --target 127.0.0.1:50051 \
+  --control-config /path/to/control-policy.json \
+  --calibration configs/franka_wuji_car_calibration.yaml
+```
+
+Open `http://127.0.0.1:8787/` (or forward `:8787` over SSH). See [docs/franka-wuji-console.md](docs/franka-wuji-console.md) for the complete operator guide, calibration notes, WebRTC/SSH setup, and Skydivo HTTP API.
+
+## Architecture (Plumb-Enforced Acyclic Layers)
+
+```text
+src/stator_teleop/
+├── core/        # Layer 1: pure domain types, profiles, joint limits, config (zero I/O)
+├── mapping/     # Layer 2: pure NumPy math — SE(3), FR3 FK/Jacobian/IK, filters, retargeters
+├── inputs/      # Layer 3: read-only non-blocking input adapters (GELLO, PICO, Manus, observations)
+├── sink/        # Layer 4: single gRPC/Stator transport boundary (stator.api.v1, leases, servo, images)
+├── session/     # Layer 4: teleop FSM, console controller, 30 Hz live servo, poses, hand presets
+└── cli/         # Layer 5: CLI entrypoints, TUI, and browser console HTTP + optional WebRTC server
+```
+
+All boundaries are verified by `just check` (`ruff` + `plumb check --audit-rules` + `pytest`).
 
 ## Repository Boundaries
 

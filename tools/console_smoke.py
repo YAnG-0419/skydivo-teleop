@@ -29,9 +29,23 @@ def main() -> None:
             page.goto(f"http://127.0.0.1:{http.server_port}/")
             expect(page.locator(".value")).to_have_count(54)
             expect(page.locator(".view:not(:disabled)")).to_have_count(3)
+            expect(page.locator(".view video:visible")).to_have_count(3, timeout=7500)
+            expect(page.locator("#videoNote")).to_contain_text("WebRTC")
+            assert page.evaluate("document.documentElement.scrollHeight") <= 720
             page.locator(".view").first.click()
             expect(page.locator("#zoom")).to_be_visible()
+            expect(page.locator("#largeVideo")).to_be_visible()
+            expect(page.locator("#largeVideo")).to_have_js_property("readyState", 4)
+            assert page.evaluate(
+                "document.querySelector('#largeVideo').srcObject === document.querySelector('.view video').srcObject"
+            )
             page.keyboard.press("Escape")
+            page.locator("#pause").click()
+            expect(page.locator(".view video").first).to_have_js_property(
+                "paused", True
+            )
+            page.locator("#pause").click()
+            expect(page.locator(".view video:visible")).to_have_count(3)
             expect(page.locator("#frame")).to_have_value("cam_head")
             page.locator("#m").click()
             x = float(page.locator("#left-X").input_value())
@@ -135,6 +149,15 @@ def main() -> None:
             for width, height in [(1280, 720), (390, 844)]:
                 page.set_viewport_size({"width": width, "height": height})
                 assert page.evaluate("document.documentElement.scrollWidth") <= width
+            page.route(
+                "**/api/v1/webrtc/offer",
+                lambda route: route.fulfill(status=503, json={"error": "offline"}),
+            )
+            page.reload()
+            expect(page.locator(".view img:visible")).to_have_count(3)
+            expect(page.locator("#videoNote")).to_contain_text("HTTP JPEG")
+            page.unroute("**/api/v1/webrtc/offer")
+            expect(page.locator(".view video:visible")).to_have_count(3, timeout=16000)
             # Model the browser boundary only. A live view must reject static
             # fixture stamps, including after pausing or changing the server.
             sources = ["cam_wrist_left", "cam_head", "cam_wrist_right"]
@@ -154,8 +177,11 @@ def main() -> None:
                 ),
             )
             valid_stamp = False
+            outage = False
 
             def image_reply(route):
+                if outage:
+                    return route.fulfill(status=503, json={"error": "missing RGB"})
                 route.fulfill(
                     content_type="image/jpeg",
                     body=fixture,
@@ -174,6 +200,12 @@ def main() -> None:
             expect(page.locator(".frame-error").first).to_contain_text("无效")
             expect(page.locator(".view:enabled")).to_have_count(0)
             valid_stamp = True
+            expect(page.locator("#status")).to_have_text("3 / 3 路在线")
+            outage = True
+            page.wait_for_timeout(350)
+            expect(page.locator(".view img:visible")).to_have_count(3)
+            expect(page.locator(".frame-error").first).to_contain_text("missing RGB")
+            outage = False
             expect(page.locator("#status")).to_have_text("3 / 3 路在线")
             page.locator("#pause").click()
             expect(page.locator("#status")).to_have_text("已暂停")
@@ -208,7 +240,7 @@ def main() -> None:
             assert not errors, errors
             browser.close()
             print(
-                "OK: pose IK, rejection, 54 axes, 3 cameras, zoom, delayed state, mixed move, units, reset, desktop/mobile, preview source switch, resume, telemetry expiry"
+                "OK: pose IK, rejection, 54 axes, 3 WebRTC cameras, shared zoom, HTTP JPEG fallback, reconnect, transient and sustained loss, delayed state, mixed move, units, reset, desktop/mobile, preview source switch, resume, telemetry expiry"
             )
         finally:
             http.shutdown()

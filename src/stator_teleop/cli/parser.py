@@ -89,6 +89,7 @@ def build_parser(*, handlers: Mapping[str, CommandHandler]) -> argparse.Argument
         type=Path,
         help="Persistent Wuji hand presets JSON path (default: ~/.config/stator-teleop/hand_presets.json)",
     )
+    console.add_argument("--no-webrtc", action="store_true", help="Use HTTP JPEG only")
     source = console.add_mutually_exclusive_group()
     source.add_argument(
         "--image-target",

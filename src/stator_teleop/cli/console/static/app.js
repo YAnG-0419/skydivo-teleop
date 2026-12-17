@@ -29,9 +29,10 @@ let zoomed = "",
 const fmt = (rad) => (rad * factor).toFixed(factor === 1 ? 3 : 2);
 const unit = () => (factor === 1 ? "rad" : "°");
 
-async function request(path, body, timeout, method) {
+async function request(path, body, timeout, method, after) {
   const headers = token ? { Authorization: "Bearer " + token } : {};
   const init = { headers, cache: "no-store" };
+  if (after) headers["X-Frame-Ns"] = after;
   if (method) init.method = method;
   if (timeout) init.signal = AbortSignal.timeout(timeout);
   if (body) {
@@ -1187,7 +1188,7 @@ function controls() {
 }
 function cameraStatus() {
   if (state?.mode !== "cameras") return;
-  const count = [...views.values()].filter((v) => v.src && !v.img.hidden).length;
+  const count = [...views.values()].filter((v) => !v.btn.disabled).length;
   $("status").className = connected && !paused && count === views.size && count ? "ok" : "";
   $("status").textContent = !connected ? "连接中断" : paused ? "已暂停" : count + " / 3 路在线";
 }
@@ -1415,69 +1416,191 @@ $("stop").onclick = async () => {
   render();
 };
 
+function updateZoom(v) {
+  if (zoomed !== v.name) return;
+  $("large").hidden = v.img.hidden;
+  $("largeVideo").hidden = v.video.hidden;
+  if (!v.img.hidden) $("large").src = v.src;
+  const stream = v.video.hidden ? null : v.video.srcObject;
+  if ($("largeVideo").srcObject !== stream) $("largeVideo").srcObject = stream;
+  $("caption").textContent = v.error.textContent || labels[v.name] + " · " + v.name;
+}
 function zoom(view) {
-  if (!view.src || sending || state.busy) return;
+  if (paused || view.btn.disabled || sending || state.busy) return;
   zoomed = view.name;
-  $("large").hidden = false;
-  $("large").src = view.src;
-  $("caption").textContent = labels[view.name] + " · " + view.name;
+  updateZoom(view);
   $("zoom").showModal();
 }
 $("close").onclick = () => $("zoom").close();
 $("zoom").onclose = () => {
   zoomed = "";
   $("large").removeAttribute("src");
+  $("largeVideo").srcObject = null;
 };
 function clearImage(v, msg) {
-  v.img.hidden = true;
+  v.img.hidden = v.video.hidden = true;
   v.error.textContent = msg;
   v.meta.hidden = true;
-  if (zoomed === v.name) {
-    $("large").hidden = true;
-    $("caption").textContent = msg;
-  }
   if (v.src) URL.revokeObjectURL(v.src);
   v.src = "";
   v.btn.disabled = true;
+  updateZoom(v);
   cameraStatus();
 }
+function displayFrame(v, rtc, width, height) {
+  v.img.hidden = rtc;
+  v.video.hidden = !rtc;
+  v.btn.disabled = v.meta.hidden = false;
+  v.error.textContent = "";
+  v.meta.textContent = (rtc ? "● WebRTC  " : "● HTTP JPEG  ") + width + " × " + height;
+  updateZoom(v);
+  cameraStatus();
+}
+
+let peer = null, retryAt = 0;
+function fallback(pc) {
+  if (peer !== pc) return;
+  peer = null;
+  pc.close();
+  retryAt = performance.now() + 10000;
+  $("videoNote").textContent = "HTTP JPEG · 3 路";
+  for (const v of views.values()) {
+    v.track = null;
+    if (!paused) {
+      v.video.srcObject = null;
+      if (!v.video.hidden) clearImage(v, "正在切换 HTTP JPEG…");
+    }
+  }
+}
+async function startVideo() {
+  if (paused || peer || !state.webrtc_available || !window.RTCPeerConnection ||
+      performance.now() < retryAt || $("login").open) return;
+  let pc;
+  try {
+    pc = peer = new RTCPeerConnection({ iceServers: [] });
+    const fail = () => fallback(pc);
+    const receivers = state.cameras.map(() => pc.addTransceiver("video", { direction: "recvonly" }));
+    pc.ontrack = ({track, transceiver}) => {
+      if (peer !== pc) return;
+      const v = views.get(state.cameras[receivers.indexOf(transceiver)]);
+      if (!v) return fail();
+      v.track = track;
+      v.video.srcObject = new MediaStream([track]);
+      v.video.onerror = track.onended = fail;
+      track.onmute = () => {
+        if (peer === pc && !paused) clearImage(v, "视频流中断");
+      };
+      v.video.play().catch(() => { if (!paused) fail(); });
+    };
+    pc.oniceconnectionstatechange = () => {
+      if (["failed", "closed", "disconnected"].includes(pc.iceConnectionState)) fail();
+    };
+    pc.onconnectionstatechange = () => {
+      if (peer !== pc) return;
+      if (pc.connectionState === "connected") {
+        retryAt = 0;
+        previewEpoch++;
+        $("videoNote").textContent = "WebRTC · 3 路";
+        for (const v of views.values()) {
+          v.progress = performance.now();
+          v.decoded = 0;
+        }
+      } else if (["failed", "closed", "disconnected"].includes(pc.connectionState)) fail();
+    };
+    setTimeout(() => { if (pc.connectionState !== "connected") fail(); }, 3500);
+    await pc.setLocalDescription(await pc.createOffer());
+    if (pc.iceGatheringState !== "complete") {
+      await new Promise((resolve) => {
+        pc.onicegatheringstatechange = () => {
+          if (pc.iceGatheringState === "complete") resolve();
+        };
+        setTimeout(resolve, 900);
+      });
+    }
+    if (peer !== pc) return;
+    const answer = await (await request("webrtc/offer", pc.localDescription.toJSON(), 3000)).json();
+    if (peer !== pc) return;
+    if (answer.tracks.join() !== state.cameras.join()) return fail();
+    await pc.setRemoteDescription(answer);
+  } catch {
+    if (pc) fallback(pc);
+    else retryAt = performance.now() + 10000;
+  }
+}
+function videoHealth() {
+  if (paused) return;
+  if (peer && !state.webrtc_available) fallback(peer);
+  startVideo();
+  for (const v of views.values()) {
+    const status = state.camera_status?.[v.name];
+    if (peer?.connectionState !== "connected") {
+      if (status && !status.ok && (!v.src || performance.now() - v.updated > 1200))
+        clearImage(v, status.error || "画面不可用");
+      continue;
+    }
+    if (status && !status.ok) {
+      clearImage(v, status.error || "画面不可用");
+      v.progress = performance.now();
+      continue;
+    }
+    const decoded = v.video.getVideoPlaybackQuality?.().totalVideoFrames ?? v.video.currentTime;
+    if (v.track && !v.track.muted && v.video.videoWidth && decoded > v.decoded) {
+      v.progress = performance.now();
+      v.decoded = decoded;
+      if (v.video.hidden || v.width !== v.video.videoWidth || v.height !== v.video.videoHeight) {
+        v.width = v.video.videoWidth;
+        v.height = v.video.videoHeight;
+        displayFrame(v, true, v.width, v.height);
+      }
+    } else if (performance.now() - v.progress > 2000) {
+      fallback(peer);
+      break;
+    }
+  }
+}
+window.addEventListener("pagehide", () => { if (peer) peer.close(); });
+
 async function frame(v) {
-  if (!paused && !$("login").open) {
-    const current = previewEpoch;
+  let delay = 200;
+  const current = previewEpoch;
+  try {
+    // Keep JPEG polling during a reconnect until the peer takes over.
+    if (paused || $("login").open || !v.video.hidden || (peer && !retryAt)) return;
+    const demo = state.mode === "demo";
+    if (demo && !v.img.hidden) return;
+    const res = await request("cameras/" + v.name + ".jpg", null, 2600, null, v.last || "0");
+    const blob = await res.blob(), stamp = res.headers.get("X-Frame-Ns");
+    if (current !== previewEpoch || !v.video.hidden) return;
+    if (demo ? stamp !== "demo" : !/^[1-9][0-9]*$/.test(stamp)) {
+      clearImage(v, "帧来源或时间戳无效");
+      return;
+    }
+    if (!demo && v.last && BigInt(stamp) <= BigInt(v.last)) {
+      if (performance.now() - v.updated > 1200) clearImage(v, "画面未更新");
+      delay = 20;
+      return;
+    }
+    const src = URL.createObjectURL(blob);
+    const image = new Image();
+    image.src = src;
     try {
-      const res = await request("cameras/" + v.name + ".jpg", null, 2600);
-      const blob = await res.blob(),
-        stamp = res.headers.get("X-Frame-Ns");
-      if (current !== previewEpoch) return;
-      const demo = state.mode === "demo";
-      if (demo ? stamp !== "demo" : !/^[1-9][0-9]*$/.test(stamp)) {
-        clearImage(v, "帧来源或时间戳无效");
-        return;
-      }
-      if (!demo && v.last && BigInt(stamp) <= BigInt(v.last)) {
-        if (performance.now() - v.updated > 1200) clearImage(v, "画面未更新");
-        return;
-      }
+      await image.decode();
+      if (current !== previewEpoch || !v.video.hidden) return;
+      if (v.src) URL.revokeObjectURL(v.src);
+      v.src = v.img.src = src;
       v.last = stamp;
       v.updated = performance.now();
-      const src = URL.createObjectURL(blob);
-      if (v.src) URL.revokeObjectURL(v.src);
-      v.src = src;
-      v.img.src = src;
-      v.img.hidden = false;
-      v.btn.disabled = false;
-      v.error.textContent = "";
-      if (zoomed === v.name) {
-        $("large").hidden = false;
-        $("large").src = src;
-        $("caption").textContent = labels[v.name] + " · " + v.name;
-      }
-    } catch (e) {
-      if (current === previewEpoch) clearImage(v, "画面不可用 · " + e.message);
+      displayFrame(v, false, image.naturalWidth, image.naturalHeight);
+      delay = 0;
     } finally {
-      if (state.mode !== "demo") setTimeout(() => frame(v), v.src ? 100 : 1000);
+      if (v.src !== src) URL.revokeObjectURL(src);
     }
-  } else if (state.mode !== "demo") setTimeout(() => frame(v), 350);
+  } catch (e) {
+    if (current === previewEpoch && v.video.hidden && (!v.src || performance.now() - v.updated > 1200))
+      clearImage(v, state.camera_status?.[v.name]?.error || "画面不可用 · " + e.message);
+  } finally {
+    setTimeout(() => frame(v), delay);
+  }
 }
 document.addEventListener("keydown", (event) => {
   if (event.key !== "Escape") return;
@@ -1488,9 +1611,8 @@ document.addEventListener("keydown", (event) => {
   }
 });
 function cameras() {
-  const demo = state.mode === "demo";
-  $("videoNote").textContent = demo ? "MuJoCo 静态示例" : "RGB · 3 路";
-  $("pause").disabled = demo;
+  $("videoNote").textContent = "HTTP JPEG · 3 路";
+  $("pause").disabled = false;
   for (const [index, name] of state.cameras.entries()) {
     const btn = el("button", "view " + (name === "cam_head" ? "head" : ""));
     const tag = el("span", "label", labels[name]);
@@ -1502,6 +1624,7 @@ function cameras() {
       name,
       src: "",
       img: el("img", ""),
+      video: el("video", ""),
       meta: el("span", "metadata"),
       error: el("span", "frame-error", "正在获取画面…"),
     };
@@ -1509,30 +1632,30 @@ function cameras() {
     v.img.alt = labels[name];
     v.img.hidden = true;
     v.meta.hidden = true;
-    v.img.onload = () => {
-      v.meta.textContent =
-        (demo ? "示例  " : paused ? "已暂停  " : "● LIVE  ") +
-        v.img.naturalWidth +
-        " × " +
-        v.img.naturalHeight;
-      v.meta.hidden = false;
-      cameraStatus();
-    };
-    v.img.onerror = () => clearImage(v, "图像解码失败");
-    btn.append(v.img, v.error, tag, expand, v.meta);
+    v.video.autoplay = v.video.playsInline = v.video.muted = v.video.hidden = true;
+    btn.append(v.video, v.img, v.error, tag, expand, v.meta);
     btn.disabled = true;
     btn.onclick = () => zoom(v);
     $("videos").append(btn);
-    frame(v);
   }
+  videoHealth();
+  setInterval(videoHealth, 200);
+  for (const v of views.values()) frame(v);
 }
 $("pause").onclick = () => {
   previewEpoch++;
   paused = !paused;
   $("pause").textContent = paused ? "继续预览" : "暂停预览";
   for (const v of views.values()) {
-    if (paused && v.src) v.meta.textContent = "已暂停";
-    if (!paused) clearImage(v, "等待新帧…");
+    if (paused) {
+      v.video.pause();
+      v.meta.textContent = "已暂停";
+    } else {
+      clearImage(v, "等待新帧…");
+      v.progress = performance.now();
+      if (v.track) v.video.play().catch(() => { if (peer && !paused) fallback(peer); });
+      else v.video.srcObject = null;
+    }
   }
   if (paused) $("zoom").close();
   cameraStatus();

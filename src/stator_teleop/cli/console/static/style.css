@@ -214,12 +214,15 @@ dialog p {
 .view:enabled:hover {
   background: #102234;
 }
+.view video,
 .view img {
   width: 100%;
   height: 100%;
   object-fit: contain;
   display: block;
 }
+.view video[hidden],
+#largeVideo[hidden],
 .view img[hidden],
 #large[hidden] {
   display: none;
@@ -605,6 +608,7 @@ dialog p {
   padding: 0;
   text-align: center;
 }
+#largeVideo,
 #large {
   width: 100%;
   max-height: 82vh;

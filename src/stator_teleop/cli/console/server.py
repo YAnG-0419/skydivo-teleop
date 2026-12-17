@@ -2,6 +2,7 @@
 
 import argparse
 from contextlib import ExitStack, closing
+from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import BytesIO
 import json
@@ -15,6 +16,7 @@ import threading
 import time
 from typing import Any
 
+import numpy as np
 from PIL import Image
 
 from stator_teleop.cli.cmd_inspect import build_tls_settings
@@ -43,6 +45,23 @@ def demo_console(calibration: Path | None = None) -> JointConsole:
     return JointConsole(
         calibration=calibration, demo=json.loads((ROOT / "demo.json").read_text())
     )
+
+
+@dataclass
+class Frame:
+    rgb: np.ndarray
+    stamp: int | None
+    captured: float
+    jpeg: bytes | None = None
+    encoding: threading.Lock = field(default_factory=threading.Lock)
+
+    def encoded(self):
+        with self.encoding:
+            if self.jpeg is None:
+                buf = BytesIO()
+                Image.fromarray(self.rgb).save(buf, format="JPEG", quality=86)
+                self.jpeg = buf.getvalue()
+            return self.jpeg, str(self.stamp or "demo")
 
 
 class Cameras:
@@ -75,51 +94,166 @@ class Cameras:
                     "cam_wrist_right": "cam2",
                 }
 
+        self.changed = threading.Condition()
+        self.stop = threading.Event()
+        self.threads = []
+        self.frames = {}
+        self.errors = {}
+        self.started = {}
+
+    def _pull(self, name):
+        if not self.sink:
+            data = (ROOT / "static" / f"{name}.jpg").read_bytes()
+            with Image.open(BytesIO(data)) as image:
+                return Frame(
+                    np.asarray(image.convert("RGB")), None, time.monotonic(), data
+                )
+        source = self.sources[name]
+        spec = self.specs.get(source)
+        if spec is None or spec.kind != "rgb":
+            raise ValueError(f"{name}: expected RGB")
+        started = time.monotonic()
+        batch = self.sink.rgb_images((source,))
+        if source in batch.errors:
+            err = batch.errors[source]
+            raise RuntimeError(f"{name} {err.code}: {err.message}")
+        image = batch.get(source)
+        if image is None or image.sensor != source or image.kind != "rgb":
+            raise RuntimeError(f"Missing RGB frame: {name}")
+        stamp = image.stamp
+        if (
+            not stamp.server_monotonic_ns
+            or stamp.server_monotonic_ns < 0
+            or not finite(stamp.age_s)
+            or stamp.age_s < 0
+        ):
+            raise RuntimeError(f"{name}: invalid image stamp")
+        a = image.array
+        if a.dtype != "uint8" or a.ndim != 3 or a.shape[-1] != 3:
+            raise RuntimeError(f"{name}: unexpected {a.shape} {a.dtype}")
+
+        frame = Frame(a, stamp.server_monotonic_ns, started - stamp.age_s)
+        if self._stale(name, frame):
+            raise RuntimeError(f"{name}: stale frame")
+        return frame
+
+    def _stale(self, name, frame):
+        spec = self.specs.get(self.sources[name])
+        if not spec:
+            return False
+        limit = spec.max_age_s if spec.max_age_s > 0 else 1.2
+        return time.monotonic() - frame.captured > limit
+
     def frame(self, name: str) -> tuple[bytes, str]:
+        """Synchronous diagnostic read, independent of the HTTP/RTC cache."""
         if name not in CAMERAS:
             raise ValueError("Unknown camera")
-        if not self.sink:
-            return (ROOT / "static" / f"{name}.jpg").read_bytes(), "demo"
         if not self.locks[name].acquire(blocking=False):
             raise RuntimeError(f"{name}: frame request already in flight")
         try:
-            source = self.sources[name]
-            spec = self.specs.get(source)
-            if spec is None or spec.kind != "rgb":
-                raise ValueError(f"{name}: expected RGB")
-            started = time.monotonic()
-            batch = self.sink.rgb_images((source,))
-            if source in batch.errors:
-                err = batch.errors[source]
-                raise RuntimeError(f"{name} {err.code}: {err.message}")
-            image = batch.get(source)
-            if image is None or image.sensor != source or image.kind != "rgb":
-                raise RuntimeError(f"Missing RGB frame: {name}")
-            stamp = image.stamp
-            if (
-                not stamp.server_monotonic_ns
-                or stamp.server_monotonic_ns < 0
-                or not finite(stamp.age_s)
-                or stamp.age_s < 0
-            ):
-                raise RuntimeError(f"{name}: invalid image stamp")
-            a = image.array
-            if a.dtype != "uint8" or a.ndim != 3 or a.shape[-1] != 3:
-                raise RuntimeError(f"{name}: unexpected {a.shape} {a.dtype}")
-            buf = BytesIO()
-            Image.fromarray(a).save(buf, format="JPEG", quality=86)
-            if (
-                spec.max_age_s > 0
-                and stamp.age_s + time.monotonic() - started > spec.max_age_s
-            ):
-                raise RuntimeError(f"{name}: stale frame")
-            return buf.getvalue(), str(stamp.server_monotonic_ns)
-
+            return self._pull(name).encoded()
         finally:
             self.locks[name].release()
 
+    def start(self):
+        for name in CAMERAS:
+            if not self.sink:
+                self.frames[name] = self._pull(name)
+                continue
+            worker = threading.Thread(
+                target=self._grab, args=(name,), name=f"video-{name}"
+            )
+            worker.start()
+            self.threads.append(worker)
+
+    def close(self):
+        self.stop.set()
+        for worker in self.threads:
+            worker.join()
+
+    def _grab(self, name):
+        while not self.stop.is_set():
+            started = time.monotonic()
+            try:
+                frame = self._pull(name)
+                previous = self.frames.get(name)
+                if previous and frame.stamp < previous.stamp:
+                    raise RuntimeError(f"{name}: backwards image stamp")
+                if previous and frame.stamp == previous.stamp:
+                    frame = previous
+                error = None
+            except Exception as exc:
+                frame = None
+                error = str(exc) or type(exc).__name__
+            with self.changed:
+                if frame:
+                    self.frames[name] = frame
+                self.errors[name] = error
+                self.started[name] = started
+                self.changed.notify_all()
+            self.stop.wait(started + (0.2 if error else 1 / 30) - time.monotonic())
+
+    def _error(self, name, frame):
+        if self.errors.get(name):
+            return self.errors[name]
+        if frame is None:
+            return "Waiting for RGB frame"
+        if self._stale(name, frame):
+            return f"{name}: stale frame"
+        return None
+
+    def status(self):
+        result = {}
+        with self.changed:
+            for name in CAMERAS:
+                frame = self.frames.get(name)
+                error = self._error(name, frame)
+                result[name] = dict(
+                    ok=not error,
+                    error=error,
+                    width=frame.rgb.shape[1] if frame else None,
+                    height=frame.rgb.shape[0] if frame else None,
+                    stamp_ns=str(frame.stamp) if frame and frame.stamp else None,
+                    age_s=time.monotonic() - frame.captured
+                    if frame and frame.stamp
+                    else None,
+                )
+        return result
+
+    def latest(self, name):
+        with self.changed:
+            frame = self.frames.get(name)
+            return None if self._error(name, frame) else frame
+
+    def jpeg(self, name, after):
+        if name not in CAMERAS:
+            raise ValueError("Unknown camera")
+        start = time.monotonic()
+
+        def ready():
+            # Legacy snapshots request a fresh capture. Pollers can immediately
+            # consume any cached frame newer than their last displayed stamp.
+            if after is None:
+                return self.started.get(name, 0) >= start
+            return self.errors.get(name) or (
+                name in self.frames and str(self.frames[name].stamp) != after
+            )
+
+        with self.changed:
+            if self.sink:
+                self.changed.wait_for(ready, timeout=0.075)
+            frame = self.frames.get(name)
+            error = self._error(name, frame)
+            if error:
+                raise RuntimeError(error)
+        data = frame.encoded()
+        if self._stale(name, frame):
+            raise RuntimeError(f"{name}: stale frame")
+        return data
+
 
 class ConsoleServer(ThreadingHTTPServer):
+    request_queue_size = 64
     daemon_threads = False
     allow_reuse_address = True
 
@@ -133,6 +267,7 @@ class ConsoleServer(ThreadingHTTPServer):
         observations: Observations | None = None,
         calibration: Path | None = None,
         hand_presets: Path | None = None,
+        webrtc: bool = True,
     ):
         if observations is not None and console is not None:
             raise ValueError("Observation inputs are preview only")
@@ -153,7 +288,33 @@ class ConsoleServer(ThreadingHTTPServer):
             token,
             target,
         )
+        self.rtc = None
         super().__init__(("127.0.0.1", port), Handler)
+        try:
+            cameras.start()
+            if webrtc:
+                try:
+                    from .webrtc import WebRTCManager
+                except (ImportError, OSError):
+                    LOG.info("WebRTC unavailable, using HTTP JPEG")
+                else:
+                    self.rtc = WebRTCManager(cameras)
+        except BaseException:
+            self.server_close()
+            raise
+
+    def video_state(self):
+        return dict(
+            cameras=CAMERAS,
+            camera_status=self.cameras.status(),
+            webrtc_available=self.rtc is not None,
+        )
+
+    def server_close(self):
+        super().server_close()
+        if self.rtc:
+            self.rtc.close()
+        self.cameras.close()
 
 
 def unique_keys(items: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -189,7 +350,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header(
             "Content-Security-Policy",
-            "default-src 'self'; img-src 'self' blob:; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
+            "default-src 'self'; img-src 'self' blob:; media-src 'self' blob:; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
         )
         if stamp:
             self.send_header("X-Frame-Ns", stamp)
@@ -215,7 +376,8 @@ class Handler(BaseHTTPRequestHandler):
         ):
             return self.reply(401, {"error": "Token required"})
         console = self.server.console
-        if console is None:
+        offer = self.command == "POST" and self.path == "/api/v1/webrtc/offer"
+        if console is None and not offer:
             if not get and (self.path != "/api/v1/ik" or not self.server.observations):
                 return self.reply(403, {"error": "Camera preview is read-only"})
             if self.path == "/api/v1/state":
@@ -226,7 +388,7 @@ class Handler(BaseHTTPRequestHandler):
                     200,
                     dict(
                         mode="cameras",
-                        cameras=CAMERAS,
+                        **self.server.video_state(),
                         seq=time.monotonic_ns() // 1000,
                         sample=None,
                         **obs,
@@ -234,7 +396,7 @@ class Handler(BaseHTTPRequestHandler):
                     ),
                 )
         elif get and self.path == "/api/v1/state":
-            return self.reply(200, console.state() | {"cameras": CAMERAS})
+            return self.reply(200, console.state() | self.server.video_state())
         if get and self.path == "/api/v1/hand_presets":
             return self.reply(200, {"presets": self.server.hand_presets.list()})
         if self.command == "DELETE" and self.path.startswith("/api/v1/hand_presets/"):
@@ -244,9 +406,10 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(200, self.server.hand_presets.delete(preset_id))
         if get and self.path.startswith("/api/v1/cameras/"):
             name = self.path.removeprefix("/api/v1/cameras/").removesuffix(".jpg")
-            data, stamp = self.server.cameras.frame(name)
+            data, stamp = self.server.cameras.jpeg(name, self.headers.get("X-Frame-Ns"))
             return self.reply(200, data, "image/jpeg", stamp)
         if self.command == "POST" and self.path in (
+            "/api/v1/webrtc/offer",
             "/api/v1/move",
             "/api/v1/stop",
             "/api/v1/unlock",
@@ -264,12 +427,16 @@ class Handler(BaseHTTPRequestHandler):
             ):
                 return self.reply(415, {"error": "JSON required"})
             size = int(self.headers.get("Content-Length", "0"))
-            if not 0 < size <= 16384:
+            if not 0 < size <= (65536 if offer else 16384):
                 raise ValueError("Invalid request length")
             raw = self.rfile.read(size)
             if len(raw) != size:
                 raise ValueError("Incomplete body")
             payload = json.loads(raw, object_pairs_hook=unique_keys)
+            if offer:
+                if not self.server.rtc:
+                    return self.reply(503, {"error": "WebRTC unavailable"})
+                return self.reply(200, self.server.rtc.answer(payload))
             if self.path == "/api/v1/hand_presets":
                 if console is None or console.mode == "monitor":
                     return self.reply(403, {"error": "Read-only mode"})
@@ -454,6 +621,7 @@ def cmd_console(args: argparse.Namespace) -> int:
                 observations,
                 args.calibration,
                 args.hand_presets or DEFAULT_HAND_PRESETS_PATH,
+                webrtc=not args.no_webrtc,
             )
         )
         print(

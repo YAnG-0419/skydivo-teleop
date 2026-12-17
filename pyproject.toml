@@ -19,6 +19,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+webrtc = ["aiortc>=1.14,<2"]
 zenoh = ["eclipse-zenoh>=1.0"]
 pedal = ["evdev>=1.7; sys_platform == 'linux'"]
 gello = ["dynamixel-sdk>=3.7"]
