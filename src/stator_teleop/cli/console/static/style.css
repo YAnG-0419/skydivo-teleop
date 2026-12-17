@@ -770,8 +770,8 @@ dialog p {
 }
 
 /* Standalone ImageService has no joint feedback or authority. */
-.telemetry :is(.legend, footer, #stop, #liveToggle, #unlock, #joySpeed),
-.preview :is(#jointHeading, #panels, .details, footer, #stop, #liveToggle, #unlock, #joySpeed) {
+.telemetry :is(.legend, footer, #stop, #liveToggle, #unlock, #joySpeed, .presetBar),
+.preview :is(#jointHeading, #panels, .details, footer, #stop, #liveToggle, #unlock, #joySpeed, .presetBar) {
   display: none;
 }
 .telemetry main,
@@ -1437,4 +1437,146 @@ summary {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+/* Hand pose presets */
+.presetBar {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+.presetSelect {
+  max-width: 190px;
+  min-width: 108px;
+  padding: 4px 6px;
+  font-size: 12px;
+  border-radius: 6px;
+}
+.smallBtn {
+  padding: 4px 9px;
+  font-size: 12px;
+  border-radius: 6px;
+  gap: 4px;
+}
+.presetForm {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 10px;
+}
+.presetForm label {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  font-size: 13px;
+  font-weight: 600;
+  color: #30435c;
+}
+.presetForm input[type="text"],
+.presetForm select {
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  font-weight: 400;
+}
+.presetForm .checkRow {
+  flex-direction: row;
+  align-items: center;
+  gap: 8px;
+  font-weight: 500;
+}
+#presetFormError {
+  color: #b52e30;
+  margin: 0;
+  min-height: 16px;
+}
+#presetManager {
+  width: min(640px, 94vw);
+}
+.managerHead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 12px;
+}
+#presetList {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: 52vh;
+  overflow: auto;
+  margin-bottom: 14px;
+}
+.presetItem {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: #f8fafd;
+  flex-wrap: wrap;
+}
+.presetInfo {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+  flex: 1;
+}
+.presetTitleRow {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+}
+.presetTag {
+  font: 600 11px var(--mono);
+  padding: 2px 7px;
+  border-radius: 5px;
+  background: #e7efff;
+  color: #245ddf;
+}
+.presetNoteText {
+  font-size: 12px;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+.presetEmpty {
+  padding: 20px;
+  text-align: center;
+  color: var(--muted);
+  font-size: 13px;
+  border: 1px dashed var(--line);
+  border-radius: 10px;
+}
+.presetBtns {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.dangerBtn {
+  color: #b52e30;
+  border-color: #f3c6c6;
+  background: #fff6f6;
+}
+.dangerBtn:enabled:hover {
+  background: #ffe5e5;
+}
+@media (max-width: 700px) {
+  .panelhead {
+    flex-wrap: wrap;
+  }
+  .presetBar {
+    flex-basis: 100%;
+    justify-content: flex-end;
+  }
+  .presetSelect {
+    flex: 1;
+    max-width: none;
+  }
 }

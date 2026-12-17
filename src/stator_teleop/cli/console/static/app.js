@@ -29,12 +29,13 @@ let zoomed = "",
 const fmt = (rad) => (rad * factor).toFixed(factor === 1 ? 3 : 2);
 const unit = () => (factor === 1 ? "rad" : "°");
 
-async function request(path, body, timeout) {
+async function request(path, body, timeout, method) {
   const headers = token ? { Authorization: "Bearer " + token } : {};
   const init = { headers, cache: "no-store" };
+  if (method) init.method = method;
   if (timeout) init.signal = AbortSignal.timeout(timeout);
   if (body) {
-    init.method = "POST";
+    init.method = method || "POST";
     init.headers["Content-Type"] = "application/json";
     init.body = JSON.stringify(body);
   }
@@ -752,12 +753,260 @@ function setupPoses() {
     };
 }
 
+const presetBars = new Map();
+let handPresets = [],
+  presetEdit = null,
+  presetSourceSide = "left";
+const SIDE_LABELS = { left: "左手", right: "右手", any: "左右通用", both: "双手" };
+
+function currentHandJointValue(joint) {
+  let v = isLive() ? liveJoints.get(joint) : draft.get(joint);
+  if (!Number.isFinite(v)) v = state?.positions_rad?.[joint];
+  const lim = state?.limits_rad?.[joint];
+  if (lim && Number.isFinite(v)) v = Math.min(lim[1], Math.max(lim[0], v));
+  return v;
+}
+function captureHandJoints(sideKey, sourceSide) {
+  const out = {};
+  if (sideKey === "left" || sideKey === "right") {
+    for (const j of state.groups[sideKey + "_hand"]) out[j] = currentHandJointValue(j);
+  } else if (sideKey === "both") {
+    for (const s of sides) {
+      for (const j of state.groups[s + "_hand"]) out[j] = currentHandJointValue(j);
+    }
+  } else {
+    const src = sourceSide === "right" ? "right" : "left";
+    const prefix = src === "right" ? "r_" : "l_";
+    for (const j of state.groups[src + "_hand"]) out[j.slice(prefix.length)] = currentHandJointValue(j);
+  }
+  return out;
+}
+function presetTargets(preset, targetSide) {
+  if (preset.side !== "any") return { ...preset.joints_rad };
+  const prefix = targetSide === "right" ? "r_" : "l_";
+  const out = {};
+  for (const [k, v] of Object.entries(preset.joints_rad)) out[prefix + k] = v;
+  return out;
+}
+function applyHandPreset(preset, targetSide) {
+  if (!preset || !state?.groups) return;
+  const targets = presetTargets(preset, targetSide);
+  if (isLive()) {
+    for (const [j, v] of Object.entries(targets)) {
+      liveJoints.set(j, v);
+      queueLiveJoint(j, v);
+    }
+    clearTimeout(liveTimer);
+    liveTimer = null;
+    flushLiveTarget();
+    outcome = "已应用手形预设「" + preset.name + "」" + (preset.note ? "（" + preset.note + "）" : "");
+    failed = false;
+    render();
+    return;
+  }
+  invalidate();
+  for (const [j, v] of Object.entries(targets)) draft.set(j, v);
+  outcome = "已载入手形预设「" + preset.name + "」，可点「检查目标」或先点「开始控制」。";
+  failed = false;
+  render();
+}
+function drawPresetBars() {
+  const editable = Boolean(state && state.mode !== "monitor" && state.mode !== "cameras" && connected && !sending);
+  for (const [side, bar] of presetBars) {
+    const items = handPresets.filter((p) => p.side === side || p.side === "any" || p.side === "both");
+    const key = JSON.stringify(items.map((p) => [p.id, p.name, p.note, p.side]));
+    if (bar.renderKey !== key) {
+      const prev = bar.select.value;
+      bar.select.replaceChildren();
+      const emptyOpt = document.createElement("option");
+      emptyOpt.value = "";
+      emptyOpt.textContent = items.length ? "选择手形预设 (" + items.length + ")" : "暂无手形预设";
+      bar.select.append(emptyOpt);
+      for (const p of items) {
+        const opt = document.createElement("option");
+        opt.value = p.id;
+        const tag = p.side === "both" ? "[双] " : p.side === "any" ? "[通] " : "";
+        opt.textContent = tag + p.name + (p.note ? " · " + p.note : "");
+        opt.title = p.note ? p.name + " — " + p.note : p.name;
+        bar.select.append(opt);
+      }
+      if (items.some((p) => p.id === prev)) bar.select.value = prev;
+      else if (items.length) bar.select.value = items[0].id;
+      bar.renderKey = key;
+    }
+    const chosen = items.find((p) => p.id === bar.select.value);
+    bar.select.title = chosen ? (chosen.note ? chosen.name + " — " + chosen.note : chosen.name) : "选择手形预设";
+    bar.select.disabled = !items.length || !editable;
+    bar.applyBtn.disabled = !chosen || !editable;
+    bar.saveBtn.disabled = !editable;
+    bar.manageBtn.disabled = !editable;
+  }
+}
+async function loadHandPresets() {
+  try {
+    const res = await (await request("hand_presets", null, 2400)).json();
+    handPresets = Array.isArray(res.presets) ? res.presets : [];
+    drawPresetBars();
+    if ($("presetManager").open) renderPresetManager();
+  } catch {
+    // Non-fatal in preview or transient disconnect.
+  }
+}
+function openSavePreset(sourceSide, existing = null) {
+  presetSourceSide = sourceSide || "left";
+  presetEdit = existing;
+  $("presetFormError").textContent = "";
+  $("presetDialogTitle").textContent = existing ? "编辑手形预设" : "保存手形预设";
+  $("presetSaveBtn").textContent = existing ? "保存修改" : "保存预设";
+  $("presetName").value = existing ? existing.name : "";
+  $("presetNote").value = existing ? existing.note : "";
+  $("presetSide").value = existing ? existing.side : presetSourceSide;
+  $("presetSide").disabled = Boolean(existing);
+  $("presetRecaptureWrap").hidden = !existing;
+  $("presetRecapture").checked = false;
+  $("presetHint").textContent = existing
+    ? "修改名称或备注；勾选下方选项可将关节角度更新为当前手形。"
+    : "将保存当前" + (presetSourceSide === "left" ? "左" : "右") + "手（或双手）的关节角度，后续可直接选取。";
+  $("presetDialog").showModal();
+  $("presetName").focus();
+}
+function renderPresetManager() {
+  const list = $("presetList");
+  list.replaceChildren();
+  if (!handPresets.length) {
+    list.append(el("div", "presetEmpty", "还没有保存任何手形预设，点击右上角「+ 保存当前手形」新建。"));
+    return;
+  }
+  for (const p of handPresets) {
+    const row = el("div", "presetItem");
+    const info = el("div", "presetInfo");
+    const top = el("div", "presetTitleRow");
+    top.append(el("strong", "", p.name), el("span", "presetTag", SIDE_LABELS[p.side] || p.side));
+    info.append(top, el("div", "presetNoteText", p.note || "无备注"));
+    const btns = el("div", "presetBtns");
+    if (p.side === "left" || p.side === "any") {
+      const b = el("button", "smallBtn", p.side === "any" ? "应用左手" : "应用");
+      b.onclick = () => {
+        applyHandPreset(p, "left");
+        $("presetManager").close();
+      };
+      btns.append(b);
+    }
+    if (p.side === "right" || p.side === "any") {
+      const b = el("button", "smallBtn", p.side === "any" ? "应用右手" : "应用");
+      b.onclick = () => {
+        applyHandPreset(p, "right");
+        $("presetManager").close();
+      };
+      btns.append(b);
+    }
+    if (p.side === "both") {
+      const b = el("button", "smallBtn", "应用双手");
+      b.onclick = () => {
+        applyHandPreset(p, "left");
+        $("presetManager").close();
+      };
+      btns.append(b);
+    }
+    const editBtn = el("button", "smallBtn", "编辑");
+    editBtn.onclick = () => openSavePreset(p.side === "right" ? "right" : "left", p);
+    const delBtn = el("button", "smallBtn dangerBtn", "删除");
+    delBtn.onclick = async () => {
+      try {
+        const res = await (await request("hand_presets/" + encodeURIComponent(p.id), null, 2400, "DELETE")).json();
+        handPresets = res.presets || [];
+        outcome = "已删除手形预设「" + p.name + "」";
+        failed = false;
+        drawPresetBars();
+        if ($("presetManager").open) renderPresetManager();
+        controls();
+      } catch (e) {
+        failed = true;
+        outcome = "删除失败：" + e.message;
+        controls();
+      }
+    };
+    btns.append(editBtn, delBtn);
+    row.append(info, btns);
+    list.append(row);
+  }
+}
+$("presetCancel").onclick = () => $("presetDialog").close();
+$("presetMgrClose").onclick = () => $("presetManager").close();
+$("presetNewFromMgr").onclick = () => openSavePreset("left", null);
+$("presetForm").onsubmit = async (e) => {
+  e.preventDefault();
+  const name = $("presetName").value.trim();
+  const note = $("presetNote").value.trim();
+  const sideKey = $("presetSide").value;
+  if (!name) {
+    $("presetFormError").textContent = "请输入手形名称";
+    return;
+  }
+  const joints_rad =
+    presetEdit && !$("presetRecapture").checked
+      ? presetEdit.joints_rad
+      : captureHandJoints(sideKey, presetSourceSide);
+  const body = { name, note, side: sideKey, joints_rad };
+  if (presetEdit) body.id = presetEdit.id;
+  $("presetSaveBtn").disabled = true;
+  $("presetFormError").textContent = "";
+  try {
+    const res = await (await request("hand_presets", body, 2400)).json();
+    handPresets = res.presets || [];
+    const saved = res.preset;
+    $("presetDialog").close();
+    drawPresetBars();
+    if (saved) {
+      for (const [s, bar] of presetBars) {
+        if (saved.side === s || saved.side === "any" || saved.side === "both") bar.select.value = saved.id;
+      }
+      drawPresetBars();
+      if ($("presetManager").open) renderPresetManager();
+      outcome = "已保存手形预设「" + saved.name + "」" + (saved.note ? "（" + saved.note + "）" : "");
+      failed = false;
+      controls();
+    }
+  } catch (err) {
+    $("presetFormError").textContent = err.message;
+  } finally {
+    $("presetSaveBtn").disabled = false;
+  }
+};
+
+function buildPresetBar(side) {
+  const bar = el("div", "presetBar");
+  const select = document.createElement("select");
+  select.className = "presetSelect";
+  select.setAttribute("aria-label", side + " 手形预设");
+  const applyBtn = el("button", "smallBtn", "应用");
+  applyBtn.setAttribute("aria-label", side + " 应用手形预设");
+  const saveBtn = el("button", "smallBtn", "存手形");
+  saveBtn.setAttribute("aria-label", side + " 保存当前手形");
+  const manageBtn = el("button", "smallBtn", "管理");
+  manageBtn.setAttribute("aria-label", side + " 管理手形预设");
+  select.onchange = () => drawPresetBars();
+  applyBtn.onclick = () => {
+    const chosen = handPresets.find((p) => p.id === select.value);
+    if (chosen) applyHandPreset(chosen, side);
+  };
+  saveBtn.onclick = () => openSavePreset(side, null);
+  manageBtn.onclick = () => {
+    renderPresetManager();
+    $("presetManager").showModal();
+  };
+  bar.append(select, applyBtn, saveBtn, manageBtn);
+  presetBars.set(side, { bar, select, applyBtn, saveBtn, manageBtn });
+  return bar;
+}
+
 function panels() {
   setupPoses();
   $("panels").replaceChildren();
   rows.clear();
   poseCards.clear();
   joyCards.clear();
+  presetBars.clear();
   for (const side of ["left", "right"]) {
     const card = el("article", "panel " + side);
     const left = side === "left";
@@ -765,9 +1014,9 @@ function panels() {
     title.append(
       el("span", "side", left ? "L" : "R"),
       el("span", "", left ? "左侧" : "右侧"),
-      el("small", "", "FR3 + Wuji Hand 2"),
+      el("small", "", "FR3 + Wuji"),
       el("span", "grow"),
-      el("small", "", "27 DOF"),
+      buildPresetBar(side),
     );
     const blocks = el("div", "blocks");
     blocks.append(buildPose(side), buildJoystick(side));
@@ -947,6 +1196,7 @@ function render() {
   syncLiveMirrors(state);
   drawPoses();
   drawJoysticks();
+  drawPresetBars();
   scheduleIK();
   $("mode").className = "badge " + state.mode;
   if (state.mode === "cameras") {
@@ -1343,7 +1593,10 @@ async function poll() {
           document.body.classList.add("preview");
           $("previewInfo").hidden = false;
         }
-      } else panels();
+      } else {
+        panels();
+        loadHandPresets();
+      }
       cameras();
     }
     render();

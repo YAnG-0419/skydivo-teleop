@@ -138,5 +138,47 @@
       <button id="close" aria-label="关闭">×</button><img id="large" alt="相机放大视图" />
       <p id="caption"></p>
     </dialog>
+    <dialog id="presetDialog">
+      <h2 id="presetDialogTitle">保存手形预设</h2>
+      <p id="presetHint">将保存当前灵巧手的关节角度，后续可直接一键选取。</p>
+      <form id="presetForm" class="presetForm">
+        <label>
+          手形名称
+          <input id="presetName" type="text" maxlength="64" required placeholder="例如：张开 / 捏取番茄 / 握拳" />
+        </label>
+        <label>
+          备注
+          <input id="presetNote" type="text" maxlength="200" placeholder="可选：记录适用场景或手势说明" />
+        </label>
+        <label id="presetSideWrap">
+          适用范围
+          <select id="presetSide">
+            <option value="left">仅左手（20 轴）</option>
+            <option value="right">仅右手（20 轴）</option>
+            <option value="any">左右通用（20 轴）</option>
+            <option value="both">双手组合（40 轴）</option>
+          </select>
+        </label>
+        <label id="presetRecaptureWrap" class="checkRow" hidden>
+          <input id="presetRecapture" type="checkbox" />
+          同时将关节角度更新为当前手形
+        </label>
+        <p id="presetFormError" role="alert"></p>
+        <div class="actions">
+          <button type="button" id="presetCancel">取消</button>
+          <button type="submit" class="primary" id="presetSaveBtn">保存预设</button>
+        </div>
+      </form>
+    </dialog>
+    <dialog id="presetManager">
+      <div class="managerHead">
+        <h2>手形预设管理</h2>
+        <button type="button" id="presetNewFromMgr" class="primary smallBtn">+ 保存当前手形</button>
+      </div>
+      <div id="presetList"></div>
+      <div class="actions">
+        <button type="button" id="presetMgrClose">关闭</button>
+      </div>
+    </dialog>
   </body>
 </html>

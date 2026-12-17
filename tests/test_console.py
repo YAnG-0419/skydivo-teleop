@@ -585,3 +585,96 @@ def test_live_servo_streaming_and_unlock(connected, monkeypatch):
         stop_res = ui.live_stop()
     assert stop_res["live"] is False and stop_res["locked"] is False
     assert not sink.joint_snapshot(tuple(GROUPS)).active_leases
+
+
+def test_hand_presets_persistence_and_http(tmp_path):
+    store_path = tmp_path / "hand_presets.json"
+    demo = demo_console()
+    q = demo.state()["positions_rad"]
+    left_q = {j: q[j] for j in GROUPS["left_hand"]}
+    unprefixed_q = {j.removeprefix("l_"): q[j] for j in GROUPS["left_hand"]}
+    with ConsoleServer(
+        0, demo, Cameras(None), "", "demo", hand_presets=store_path
+    ) as http:
+        t = threading.Thread(target=http.serve_forever, kwargs={"poll_interval": 0.01})
+        t.start()
+
+        def call(method, path, payload=None):
+            c = HTTPConnection("127.0.0.1", http.server_port, timeout=3)
+            try:
+                body = json.dumps(payload) if payload is not None else None
+                headers = {"Content-Type": "application/json"} if body else {}
+                c.request(method, "/api/v1/" + path, body=body, headers=headers)
+                res = c.getresponse()
+                return res.status, json.loads(res.read())
+            finally:
+                c.close()
+
+        try:
+            assert call("GET", "hand_presets") == (200, {"presets": []})
+            code, created = call(
+                "POST",
+                "hand_presets",
+                {
+                    "name": "捏取番茄",
+                    "note": "拇指食指对捏",
+                    "side": "left",
+                    "joints_rad": left_q,
+                },
+            )
+            assert code == 200
+            pid = created["preset"]["id"]
+            assert created["preset"]["name"] == "捏取番茄"
+            assert created["preset"]["note"] == "拇指食指对捏"
+            # Update note in place by id
+            code, updated = call(
+                "POST",
+                "hand_presets",
+                {
+                    "id": pid,
+                    "name": "捏取番茄",
+                    "note": "改用轻力对捏",
+                    "side": "left",
+                    "joints_rad": left_q,
+                },
+            )
+            assert code == 200 and len(updated["presets"]) == 1
+            assert updated["preset"]["note"] == "改用轻力对捏"
+            # Universal preset ("any")
+            code, univ = call(
+                "POST",
+                "hand_presets",
+                {
+                    "name": "张开",
+                    "note": "五指伸直",
+                    "side": "any",
+                    "joints_rad": unprefixed_q,
+                },
+            )
+            assert code == 200 and len(univ["presets"]) == 2
+            # Reject out-of-range joint values
+            bad_q = dict(left_q)
+            bad_q[GROUPS["left_hand"][0]] = 999.0
+            assert (
+                call(
+                    "POST",
+                    "hand_presets",
+                    {"name": "坏", "side": "left", "joints_rad": bad_q},
+                )[0]
+                == 409
+            )
+            # Delete one preset
+            code, deleted = call("DELETE", f"hand_presets/{pid}")
+            assert code == 200 and deleted["deleted"] == pid
+            assert len(deleted["presets"]) == 1
+        finally:
+            http.shutdown()
+            t.join()
+
+    # Reload from disk into a fresh server instance
+    with ConsoleServer(
+        0, demo_console(), Cameras(None), "", "demo", hand_presets=store_path
+    ) as http2:
+        reloaded = http2.hand_presets.list()
+        assert len(reloaded) == 1 and reloaded[0]["name"] == "张开"
+        assert reloaded[0]["note"] == "五指伸直"

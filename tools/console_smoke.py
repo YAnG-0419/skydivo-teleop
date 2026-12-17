@@ -109,6 +109,27 @@ def main() -> None:
             page.mouse.up()
             readout_after = page.locator(".left .joyReadout").text_content()
             assert readout_after != readout_before
+            # Hand presets: save with name & note, apply directly in live mode, manage & delete
+            page.locator("#r_pinky_dip").fill("10")
+            page.wait_for_timeout(120)
+            page.get_by_label("right 保存当前手形", exact=True).click()
+            expect(page.locator("#presetDialog")).to_be_visible()
+            page.locator("#presetName").fill("测试手形")
+            page.locator("#presetNote").fill("小指微弯备注")
+            page.locator("#presetSide").select_option("any")
+            page.locator("#presetSaveBtn").click()
+            expect(page.locator("#presetDialog")).to_be_hidden()
+            expect(page.get_by_label("left 手形预设", exact=True)).to_contain_text(
+                "测试手形 · 小指微弯备注"
+            )
+            page.get_by_label("left 应用手形预设", exact=True).click()
+            expect(page.locator("#message")).to_contain_text("已应用手形预设")
+            page.get_by_label("left 管理手形预设", exact=True).click()
+            expect(page.locator("#presetManager")).to_be_visible()
+            expect(page.locator("#presetList")).to_contain_text("小指微弯备注")
+            page.locator("#presetList .dangerBtn").first.click()
+            expect(page.locator("#presetList")).to_contain_text("还没有保存")
+            page.locator("#presetMgrClose").click()
             page.locator("#liveToggle").click()
             expect(page.locator("#liveToggle")).to_have_text("开始控制")
             for width, height in [(1280, 720), (390, 844)]:

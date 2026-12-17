@@ -84,6 +84,11 @@ def build_parser(*, handlers: Mapping[str, CommandHandler]) -> argparse.Argument
         type=Path,
         help="Head camera calibration YAML (car/offline bundled)",
     )
+    console.add_argument(
+        "--hand-presets",
+        type=Path,
+        help="Persistent Wuji hand presets JSON path (default: ~/.config/stator-teleop/hand_presets.json)",
+    )
     source = console.add_mutually_exclusive_group()
     source.add_argument(
         "--image-target",

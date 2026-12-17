@@ -21,9 +21,14 @@ from stator_teleop.cli.cmd_inspect import build_tls_settings
 from stator_teleop.core.console import CAMERAS, ControlPolicy, finite
 from stator_teleop.inputs.observations import Observations, listen
 from stator_teleop.session.console import JointConsole
+from stator_teleop.session.hand_presets import HandPresetStore
 from stator_teleop.session.poses import PoseFrames
 from stator_teleop.sink import StatorControlSink
 from stator_teleop.sink.stator.images import StatorImages
+
+DEFAULT_HAND_PRESETS_PATH = (
+    Path.home() / ".config" / "stator-teleop" / "hand_presets.json"
+)
 
 ROOT = Path(__file__).parent
 ASSETS = {
@@ -127,6 +132,7 @@ class ConsoleServer(ThreadingHTTPServer):
         target: str,
         observations: Observations | None = None,
         calibration: Path | None = None,
+        hand_presets: Path | None = None,
     ):
         if observations is not None and console is not None:
             raise ValueError("Observation inputs are preview only")
@@ -134,6 +140,7 @@ class ConsoleServer(ThreadingHTTPServer):
         self.frames = (
             console.frames if console else PoseFrames("observations", calibration)
         )
+        self.hand_presets = HandPresetStore(hand_presets)
         if console is None and not isinstance(cameras.sink, StatorImages):
             raise ValueError("Camera preview requires a live ImageService")
         if (
@@ -228,11 +235,18 @@ class Handler(BaseHTTPRequestHandler):
                 )
         elif get and self.path == "/api/v1/state":
             return self.reply(200, console.state() | {"cameras": CAMERAS})
+        if get and self.path == "/api/v1/hand_presets":
+            return self.reply(200, {"presets": self.server.hand_presets.list()})
+        if self.command == "DELETE" and self.path.startswith("/api/v1/hand_presets/"):
+            if console is None or console.mode == "monitor":
+                return self.reply(403, {"error": "Read-only mode"})
+            preset_id = self.path.removeprefix("/api/v1/hand_presets/")
+            return self.reply(200, self.server.hand_presets.delete(preset_id))
         if get and self.path.startswith("/api/v1/cameras/"):
             name = self.path.removeprefix("/api/v1/cameras/").removesuffix(".jpg")
             data, stamp = self.server.cameras.frame(name)
             return self.reply(200, data, "image/jpeg", stamp)
-        if not get and self.path in (
+        if self.command == "POST" and self.path in (
             "/api/v1/move",
             "/api/v1/stop",
             "/api/v1/unlock",
@@ -242,6 +256,7 @@ class Handler(BaseHTTPRequestHandler):
             "/api/v1/live/stop",
             "/api/v1/live/target",
             "/api/v1/live/jog",
+            "/api/v1/hand_presets",
         ):
             if (
                 self.headers.get_content_type() != "application/json"
@@ -255,6 +270,10 @@ class Handler(BaseHTTPRequestHandler):
             if len(raw) != size:
                 raise ValueError("Incomplete body")
             payload = json.loads(raw, object_pairs_hook=unique_keys)
+            if self.path == "/api/v1/hand_presets":
+                if console is None or console.mode == "monitor":
+                    return self.reply(403, {"error": "Read-only mode"})
+                return self.reply(200, self.server.hand_presets.save(payload))
             if self.path in ("/api/v1/ik", "/api/v1/move_pose"):
                 if (
                     not isinstance(payload, dict)
@@ -339,6 +358,7 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(409 if isinstance(exc, ValueError) else 503, {"error": str(exc)})
 
     do_POST = do_GET
+    do_DELETE = do_GET
 
 
 def cmd_console(args: argparse.Namespace) -> int:
@@ -433,6 +453,7 @@ def cmd_console(args: argparse.Namespace) -> int:
                 target or "demo",
                 observations,
                 args.calibration,
+                args.hand_presets or DEFAULT_HAND_PRESETS_PATH,
             )
         )
         print(
